@@ -1,0 +1,16 @@
+name: Bug Report
+description: 버그 또는 파싱 회귀 제보
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 증상
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 재현 방법 / 입력 문장
+    validations:
+      required: true

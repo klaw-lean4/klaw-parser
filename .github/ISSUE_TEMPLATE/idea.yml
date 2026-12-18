@@ -1,0 +1,10 @@
+name: Idea
+description: 아이디어 및 개선 제안
+labels: ["idea"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 아이디어 설명
+    validations:
+      required: true

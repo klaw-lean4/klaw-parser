@@ -1,0 +1,16 @@
+name: Spec / RFC
+description: 문법·IR·CLI 계약 변경 제안
+labels: ["spec"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 제안 내용
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: 호환성 및 영향 범위
+    validations:
+      required: true

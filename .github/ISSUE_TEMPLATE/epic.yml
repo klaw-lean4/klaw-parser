@@ -1,0 +1,16 @@
+name: Epic
+description: 여러 하위 작업으로 구성된 마일스톤 단위 목표
+labels: ["epic"]
+body:
+  - type: textarea
+    id: scope
+    attributes:
+      label: 범위 및 배경
+    validations:
+      required: true
+  - type: textarea
+    id: checklist
+    attributes:
+      label: 하위 작업
+    validations:
+      required: true
