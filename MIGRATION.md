@@ -23,5 +23,5 @@
 
 ## 테스트 및 `libkiwi` 게이트 현황
 
-- `cargo test --locked --workspace`: 전체 192개 테스트 통과, 1개 `#[ignore]` (`grammar::tests::compute_tags_500k_unique_words_zero_diff_and_speedup` — 50만 어절 대량 벤치마크, `--ignored --release` 전용).
+- `cargo test --locked --workspace`: 전체 193개 테스트 통과 ( 누락  복구 포함), 1개 `#[ignore]` (`grammar::tests::compute_tags_500k_unique_words_zero_diff_and_speedup` — 50만 어절 대량 벤치마크, `--ignored --release` 전용).
 - `libkiwi` 의존 실행 스모크(`klaw-knp tokens`): `KLAW_KIWI_LIB` 및 `KLAW_KIWI_MODEL`이 없는 CI 환경에서는 조용히 생략하지 않고 `SKIPPED (kiwi 없음: 1개 — klaw-knp libkiwi 실행 스모크)`를 명시 출력한다. `KLAW_REQUIRE_KIWI=1` 지정 시 미설치 환경에서 즉시 실패한다.

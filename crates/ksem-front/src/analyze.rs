@@ -1662,6 +1662,7 @@ mod tests {
         };
         assert!(!excl.is_empty(), "paren_excl 비어 있음: {res:?}");
     }
+    #[test]
     fn issue_640_def_scope_prefix_and_multi_sentence_item() {
         // 1) 범위 접두어 + 따옴표 정의
         let out1 = analyze_text(r#"이 법에서 "전역용어"란 국가 전력망 설비를 말한다."#, false);
