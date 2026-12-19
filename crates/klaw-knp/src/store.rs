@@ -62,71 +62,429 @@ fn verify_sig(ns: &str, k: &str, raw: &str) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(m))
 }
 
-/// Rust 소스에서 주석·불필요 공백·`#[cfg(test)]` 꼬리를 제거해 의미 토큰 기준으로 정규화한다 (#20).
+/// Rust 소스에서 주석·비의미 공백·`#[cfg(test)]`/`#[cfg(all(test, ...))]` 아이템을 토큰 단위로 제거하고,
+/// 모든 토큰 경계를 단일 공백으로 분리해 정규화한다 (`INV-06`, #20).
+/// 미종료 주석·리터럴·괄호 불일치 시 절단 없이 원문 바이트(`RAW\0...`)로 폴백한다.
 fn strip_rust_for_hash(src: &str) -> String {
-    let code = src.split_once("#[cfg(test)]").map(|(a, _)| a).unwrap_or(src);
-    let bytes = code.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0usize;
-    let mut prev_ws = false;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            let mut esc = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    i += 1;
-                    break;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tok<'a> {
+        Ident(&'a str),
+        Punct(&'a str),
+        Literal(&'a str),
+    }
+    impl<'a> Tok<'a> {
+        fn as_str(self) -> &'a str {
+            match self {
+                Tok::Ident(s) | Tok::Punct(s) | Tok::Literal(s) => s,
+            }
+        }
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let prev_is_ident_byte = |bytes: &[u8], i: usize| -> bool {
+        if i == 0 {
+            return false;
+        }
+        let b = bytes[i - 1];
+        b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    };
+    fn match_raw_str(bytes: &[u8], i: usize) -> Result<Option<usize>, ()> {
+        let mut j = i;
+        if bytes[j] == b'b' || bytes[j] == b'c' {
+            j += 1;
+            if j >= bytes.len() {
+                return Ok(None);
+            }
+        }
+        if bytes[j] != b'r' {
+            return Ok(None);
+        }
+        j += 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            return Ok(None);
+        }
+        j += 1;
+        while j < bytes.len() {
+            if bytes[j] == b'"' {
+                let mut ok = true;
+                for k in 0..hashes {
+                    if j + 1 + k >= bytes.len() || bytes[j + 1 + k] != b'#' {
+                        ok = false;
+                        break;
+                    }
                 }
-                i += 1;
-            }
-            out.push_str(&code[start..i]);
-            prev_ws = false;
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            prev_ws = true;
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1i32;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+                if ok {
+                    return Ok(Some(j + 1 + hashes));
                 }
             }
-            prev_ws = true;
-            continue;
+            j += 1;
         }
-        let ch = code[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            prev_ws = true;
+        Err(())
+    }
+    fn match_char_lit(bytes: &[u8], i: usize) -> Option<usize> {
+        if i + 2 >= bytes.len() {
+            return None;
+        }
+        if bytes[i + 1] == b'\\' {
+            let mut j = i + 2;
+            while j < bytes.len() && j <= i + 16 {
+                if bytes[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                    return None;
+                }
+                j += 1;
+            }
+            None
         } else {
-            let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-            if prev_ws && out.chars().last().is_some_and(is_ident) && is_ident(ch) {
-                out.push(' ');
+            let s = std::str::from_utf8(&bytes[i + 1..]).ok()?;
+            let ch = s.chars().next()?;
+            if ch == '\'' || ch == '\n' || ch == '\r' {
+                return None;
             }
-            out.push(ch);
-            prev_ws = false;
+            let after = i + 1 + ch.len_utf8();
+            (after < bytes.len() && bytes[after] == b'\'').then_some(after + 1)
         }
-        i += ch.len_utf8();
+    }
+
+    let lex = || -> Result<Vec<Tok<'_>>, ()> {
+        let s = src.strip_prefix('\u{feff}').unwrap_or(src);
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1i32;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err(());
+                }
+                continue;
+            }
+            if !prev_is_ident_byte(bytes, i) {
+                if let Some(end) = match_raw_str(bytes, i)? {
+                    out.push(Tok::Literal(&s[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
+            if !prev_is_ident_byte(bytes, i)
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'\''
+            {
+                let end = match_char_lit(bytes, i + 1).ok_or(())?;
+                out.push(Tok::Literal(&s[i..end]));
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'"'
+                || (!prev_is_ident_byte(bytes, i)
+                    && (bytes[i] == b'b' || bytes[i] == b'c')
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'"')
+            {
+                let start = i;
+                if bytes[i] != b'"' {
+                    i += 1;
+                }
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i >= bytes.len() {
+                            return Err(());
+                        }
+                        let ch = s[i..].chars().next().ok_or(())?;
+                        i += ch.len_utf8();
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let ch = s[i..].chars().next().ok_or(())?;
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(());
+                }
+                out.push(Tok::Literal(&s[start..i]));
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if let Some(end) = match_char_lit(bytes, i) {
+                    out.push(Tok::Literal(&s[i..end]));
+                    i = end;
+                    continue;
+                }
+                if let Some(ch) = s[i + 1..].chars().next() {
+                    if ch.is_alphabetic() || ch == '_' {
+                        let mut j = i + 1 + ch.len_utf8();
+                        while j < bytes.len() {
+                            let c = s[j..].chars().next().unwrap();
+                            if is_ident_char(c) {
+                                j += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push(Tok::Literal(&s[i..j]));
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push(Tok::Punct("'"));
+                i += 1;
+                continue;
+            }
+            let ch = s[i..].chars().next().ok_or(())?;
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            if is_ident_char(ch) {
+                let start = i;
+                i += ch.len_utf8();
+                while i < bytes.len() {
+                    let c = s[i..].chars().next().unwrap();
+                    if is_ident_char(c) {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(Tok::Ident(&s[start..i]));
+                continue;
+            }
+            let rem = &s[i..];
+            let multi = [
+                "<<=", ">>=", "..=", "...", "&&", "||", "<<", ">>", "<=", ">=", "==", "!=", "->",
+                "=>", "::", "..", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+            ];
+            if let Some(op) = multi.into_iter().find(|op| rem.starts_with(op)) {
+                out.push(Tok::Punct(op));
+                i += op.len();
+            } else {
+                let len = ch.len_utf8();
+                out.push(Tok::Punct(&s[i..i + len]));
+                i += len;
+            }
+        }
+        Ok(out)
+    };
+
+    let filter = |tokens: &[Tok<'_>]| -> Result<Vec<Tok<'_>>, ()> {
+        let match_outer = |idx: usize| -> Result<Option<usize>, ()> {
+            if idx + 2 >= tokens.len()
+                || tokens[idx] != Tok::Punct("#")
+                || tokens[idx + 1] != Tok::Punct("[")
+            {
+                return Ok(None);
+            }
+            let mut d = 0i32;
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                match tokens[j] {
+                    Tok::Punct("[") => d += 1,
+                    Tok::Punct("]") => {
+                        d -= 1;
+                        if d == 0 {
+                            return Ok(Some(j + 1));
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            Err(())
+        };
+        let is_test_cfg = |inner: &[Tok<'_>]| -> bool {
+            if inner.len() < 4
+                || inner[0] != Tok::Ident("cfg")
+                || inner[1] != Tok::Punct("(")
+                || inner[inner.len() - 1] != Tok::Punct(")")
+            {
+                return false;
+            }
+            let args = &inner[2..inner.len() - 1];
+            if args == [Tok::Ident("test")] {
+                return true;
+            }
+            if args.len() >= 4
+                && args[0] == Tok::Ident("all")
+                && args[1] == Tok::Punct("(")
+                && args[args.len() - 1] == Tok::Punct(")")
+            {
+                let mut depth = 0i32;
+                for sl in args[2..args.len() - 1].split(|t| match t {
+                    Tok::Punct("(") => {
+                        depth += 1;
+                        false
+                    }
+                    Tok::Punct(")") => {
+                        depth -= 1;
+                        false
+                    }
+                    Tok::Punct(",") if depth == 0 => true,
+                    _ => false,
+                }) {
+                    if sl == [Tok::Ident("test")] {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if let Some(attr_end) = match_outer(i)? {
+                if is_test_cfg(&tokens[i + 2..attr_end - 1]) {
+                    let mut j = attr_end;
+                    while let Some(next_end) = match_outer(j)? {
+                        j = next_end;
+                    }
+                    if j < tokens.len() && tokens[j] == Tok::Ident("pub") {
+                        j += 1;
+                        if j < tokens.len() && tokens[j] == Tok::Punct("(") {
+                            let mut d = 0i32;
+                            while j < tokens.len() {
+                                match tokens[j] {
+                                    Tok::Punct("(") => d += 1,
+                                    Tok::Punct(")") => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            j += 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                        }
+                    }
+                    while j < tokens.len() {
+                        match tokens[j] {
+                            Tok::Ident("default") | Tok::Ident("async") | Tok::Ident("unsafe") => {
+                                j += 1
+                            }
+                            Tok::Ident("extern") => {
+                                j += 1;
+                                if j < tokens.len() && matches!(tokens[j], Tok::Literal(_)) {
+                                    j += 1;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if j >= tokens.len() {
+                        return Err(());
+                    }
+                    let must_semi = match tokens[j] {
+                        Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") => true,
+                        Tok::Ident("const") => !matches!(
+                            tokens.get(j + 1).copied(),
+                            Some(Tok::Ident("fn"))
+                                | Some(Tok::Ident("unsafe"))
+                                | Some(Tok::Ident("async"))
+                                | Some(Tok::Ident("extern"))
+                        ),
+                        _ => false,
+                    };
+                    let is_macro = tokens[j] == Tok::Ident("macro_rules");
+                    let (mut p, mut b, mut c) = (0i32, 0i32, 0i32);
+                    let mut k = j;
+                    let mut done = None;
+                    while k < tokens.len() {
+                        match tokens[k] {
+                            Tok::Punct("(") => p += 1,
+                            Tok::Punct(")") => {
+                                p -= 1;
+                                if p < 0 {
+                                    return Err(());
+                                }
+                            }
+                            Tok::Punct("[") => b += 1,
+                            Tok::Punct("]") => {
+                                b -= 1;
+                                if b < 0 {
+                                    return Err(());
+                                }
+                            }
+                            Tok::Punct("{") => c += 1,
+                            Tok::Punct("}") => {
+                                c -= 1;
+                                if c < 0 {
+                                    return Err(());
+                                }
+                                if !must_semi && c == 0 && p == 0 && b == 0 {
+                                    done = Some(
+                                        if is_macro && tokens.get(k + 1) == Some(&Tok::Punct(";")) {
+                                            k + 2
+                                        } else {
+                                            k + 1
+                                        },
+                                    );
+                                    break;
+                                }
+                            }
+                            Tok::Punct(";") if p == 0 && b == 0 && c == 0 => {
+                                done = Some(k + 1);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    i = done.ok_or(())?;
+                    continue;
+                }
+            }
+            out.push(tokens[i]);
+            i += 1;
+        }
+        Ok(out)
+    };
+
+    let Ok(tokens) = lex() else {
+        return format!("RAW\0{src}");
+    };
+    let Ok(filtered) = filter(&tokens) else {
+        return format!("RAW\0{src}");
+    };
+    let mut out = String::with_capacity(src.len());
+    for (idx, tok) in filtered.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok.as_str());
     }
     out
 }
