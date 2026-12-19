@@ -14,7 +14,7 @@ name = "ksem-front"
 path = "src/main.rs"
 
 [dependencies]
-klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.0" }
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
 ksem-earley = { path = "../ksem-earley" }
 fancy-regex = "0.14"
 num-bigint = "0.4"
