@@ -1561,7 +1561,7 @@ pub fn run_gate(
     table.nouns.sort_by(|a, b| a.noun.cmp(&b.noun));
     table.substitutions.sort_by(|a, b| a.find.cmp(&b.find));
 
-    // 3. 최종 표 전체(명사 단독 다건·치환 다건·명사+치환 전체 조합) 재검증 (#12).
+    // 3. 최종 표 전체(명사·치환 단독 포함 전체 조합) 재검증 (#12).
     reverify_combined_table(&mut table, &mut verdicts, &active_fails, &sub_fails, min_gain);
 
     (table, verdicts)
@@ -1576,7 +1576,7 @@ pub fn reverify_combined_table(
     sub_fails: &[&FailureRecord],
     min_gain: u64,
 ) {
-    if table.nouns.len() + table.substitutions.len() <= 1 {
+    if table.nouns.is_empty() && table.substitutions.is_empty() {
         return;
     }
     loop {
@@ -1678,9 +1678,6 @@ pub fn reverify_combined_table(
                     v.gain = 0;
                     v.examples.clear();
                 }
-                if table.nouns.len() + table.substitutions.len() <= 1 {
-                    break;
-                }
                 continue;
             }
         }
@@ -1693,9 +1690,6 @@ pub fn reverify_combined_table(
                     v.why = Some("최종 조합 표 간섭으로 재검증 탈락".to_string());
                     v.gain = 0;
                     v.examples.clear();
-                }
-                if table.nouns.len() + table.substitutions.len() <= 1 {
-                    break;
                 }
                 continue;
             }
