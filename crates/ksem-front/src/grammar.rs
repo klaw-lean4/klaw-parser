@@ -840,6 +840,7 @@ mod tests {
             "하는", "되는", "있는", "없는", "받는", "않는", "아니하는", "하던", "되던", "된", "될",
             "하였던", "아니한", "않은", "이라는", "라는", "한", "인", "던", "을", "를", "은", "이", "가",
             "과", "와", "도", "만", "로", "의", "으로", "에서", "에서는", "으로부터", "여", "어", "아", "게", "고", "며",
+            "든지", "이든지",
         ];
         for s in stems {
             for t in tails {
@@ -951,6 +952,8 @@ mod tests {
         assert_eq!(compute_tags(""), compute_tags_regex_ref(""));
         assert_eq!(compute_tags("이든지"), compute_tags_regex_ref("이든지"));
         assert_eq!(compute_tags("거나"), compute_tags_regex_ref("거나"));
+        // 선행 공백 " 거나"는 레퍼런스 정규식 동작과 일치하며 CONVW 오분류를 방지한다.
+        assert_eq!(compute_tags(" 거나"), compute_tags_regex_ref(" 거나"));
         assert!(TABLES.sym_id.len() <= u64::BITS as usize);
     }
 }
