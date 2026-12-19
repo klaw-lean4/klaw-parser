@@ -10,6 +10,7 @@ use crate::kiwi::KIWI_LIB_VERSION;
 use crate::np::{Res, K};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,11 +18,6 @@ const FLUSH_BATCH: usize = 512;
 /// 공유 캐시 파일의 전체 행 수 상한. 넘으면 옛 이름공간(다른 판·다른 모델)의 행부터 지우고,
 /// 그래도 넘으면 이 이름공간에서 열쇠가 작은 행부터 지운다. 캐시는 언제든 버릴 수 있는 값이다(#815).
 const MAX_ROWS: i64 = 400_000;
-
-fn sha16(parts: &[&str]) -> String {
-    let d = sha_full(parts);
-    d[..16].to_string()
-}
 
 /// 전체 SHA-256(hex). 파일 내용·값 지문에 쓴다. 앞 8바이트만 쓰면 서로 다른 내용이 같은 지문이
 /// 될 수 있어(생일 한계) 캐시 이름공간이 다른 모델을 같은 판으로 보게 된다(#815).
@@ -74,8 +70,8 @@ fn namespaces_for_src(model_path: &str, kiwi_src: &str, np_src: &str) -> (String
         Some((a, _)) => a,
         None => np_src,
     };
-    let morph = sha16(&["rmorph", KIWI_LIB_VERSION, model_path, kiwi_src, morph_src]);
-    let gram = sha16(&["rgram", np_src]);
+    let morph = sha_full(&["rmorph", KIWI_LIB_VERSION, model_path, kiwi_src, morph_src]);
+    let gram = sha_full(&["rgram", np_src]);
     (format!("rm{morph}"), format!("rg{gram}"))
 }
 
@@ -344,7 +340,7 @@ pub struct Store {
     conn: Connection,
     ns_morph: String,
     ns_gram: String,
-    pending: Vec<(String, String, String)>,
+    pending: BTreeMap<(String, String), String>,
     /// 캐시를 더 쓰지 않게 된 까닭(스키마 불일치·쓰기 실패 등). 한 번만 알리고 이후 입출력을 건너뛴다.
     broken: Option<String>,
 }
@@ -375,7 +371,7 @@ impl Store {
             conn,
             ns_morph,
             ns_gram,
-            pending: Vec::new(),
+            pending: BTreeMap::new(),
             broken: None,
         };
         // 옛 이름공간(다른 판·다른 모델)의 행이 영구히 남아 캐시 파일이 끝없이 자라고,
@@ -419,12 +415,7 @@ impl Store {
         if self.broken.is_some() {
             return None;
         }
-        if let Some((_, _, v)) = self
-            .pending
-            .iter()
-            .rev()
-            .find(|(pns, pk, _)| pns == ns && pk == k)
-        {
+        if let Some(v) = self.pending.get(&(ns.to_string(), k.to_string())) {
             return Some(v.clone());
         }
         // 조회 오류를 `None`(캐시 없음)으로 접으면 스키마가 다른 캐시에서 매번 조용히 다시 계산하고
@@ -529,7 +520,7 @@ impl Store {
         let Some(v) = Self::signed(&self.ns_morph.clone(), &k, body_json) else {
             return;
         };
-        self.pending.push((self.ns_morph.clone(), k, v));
+        self.pending.insert((self.ns_morph.clone(), k), v);
         if self.pending.len() >= FLUSH_BATCH {
             self.flush_or_degrade();
         }
@@ -574,7 +565,7 @@ impl Store {
         let Some(v) = Self::signed(&self.ns_gram.clone(), &k, res.to_json()) else {
             return;
         };
-        self.pending.push((self.ns_gram.clone(), k, v));
+        self.pending.insert((self.ns_gram.clone(), k), v);
         if self.pending.len() >= FLUSH_BATCH {
             self.flush_or_degrade();
         }
@@ -605,7 +596,7 @@ impl Store {
         Ok(n)
     }
 
-    fn flush_inner(&mut self, batch: &[(String, String, String)]) -> Result<(), String> {
+    fn flush_inner(&mut self, batch: &BTreeMap<(String, String), String>) -> Result<(), String> {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| e.to_string())?;
@@ -613,7 +604,7 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare_cached("INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)")?;
-            for (ns, k, v) in batch {
+            for ((ns, k), v) in batch {
                 stmt.execute(params![ns, k, v])?;
             }
             Ok(())
