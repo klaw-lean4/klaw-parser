@@ -237,6 +237,13 @@ fn followed_by_bare_deung(words: &[&str], i: usize) -> bool {
         .is_some_and(|n| n.trim_end_matches([',', ';']) == "등")
 }
 
+/// 조사 결합의 받침 조화 검사 (#11 보강 전용): 받침 어간에는 받침 조사를, 무받침(또는 판정 불능 `-1`) 어간에는
+/// 무받침 조사를 허용한다. 판정 불능(`-1`)은 기존 태거와 같이 제한하지 않는다.
+fn particle_harmony_ok(suf: &str, stem_pb: i32) -> bool {
+    !((matches!(suf, "과" | "은" | "이" | "을") && stem_pb == 0)
+        || (matches!(suf, "와" | "는" | "가" | "를") && stem_pb > 0))
+}
+
 fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
     let t0 = std::time::Instant::now();
     let out = words
@@ -257,14 +264,21 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
                 tags = set.into_iter().collect();
             } else if !nouns.is_empty() {
                 // `nouns`에 등재된 명사 어간에 조사가 붙은 어절(예: 용언 어미 오인으로 ADNW만 남던 경우)에 조사 격 태그를 보강한다 (#11).
+                //
+                // 범위 결정 (#11 리뷰 잔여): 이 보강은 **가산(additive)** 이며, 받침 조화가 맞는 조사 결합에만
+                // 태그를 더한다(`particle_harmony_ok`). 어긋나는 결합(예: 받침 있는 명사 `새밝` + `는`·`가`·`를`)에는
+                // 아무것도 더하지 않고, 일반 태거 `compute_tags`가 이미 낸 태그는 제거하지 않는다.
+                // - 근거 1: 이 크레이트는 파이썬 `ksem` 태거와의 동치 계약을 지킨다. `compute_tags`는 `가`·`를`·`이`
+                //   같은 조사의 받침 조화를 검사하지 않으므로(예: 미등재 `새밝가`도 `NOM`/`새밝를`도 `OBJ`로 읽힘),
+                //   여기서 태그를 깎거나 일반 태거에 검사를 넣으면 말뭉치 전반의 분석 결과가 파이썬 기준과 달라진다.
+                // - 근거 2: 이슈 #11의 요구는 "등재 명사 어간에 조사가 붙은 어절에 격 조사 태그를 보강"이고,
+                //   기존 태거·폴백 경로의 비문 통과를 막는 것은 이 PR 범위 밖이다(미등재 명사와 동일 동작 유지).
                 for &(suf, ptag) in crate::grammar::PARTICLES {
                     if let Some(stem) = w.strip_suffix(suf) {
                         if !stem.is_empty() && nouns.contains(stem) {
                             let stem_last = stem.chars().next_back().unwrap();
                             let stem_pb = crate::grammar::batchim_phonetic(stem_last);
-                            if (matches!(suf, "과" | "은" | "이" | "을") && stem_pb == 0)
-                                || (matches!(suf, "와" | "는" | "가" | "를") && stem_pb > 0)
-                            {
+                            if !particle_harmony_ok(suf, stem_pb) {
                                 continue;
                             }
                             let mut set: BTreeSet<(&'static str, String)> = tags.into_iter().collect();
@@ -1893,6 +1907,54 @@ mod tests {
         assert!(!is_ref_only_token("⟦E0⟧"));
         assert!(is_ref_only_token("⟦R0⟧"));
         assert!(is_ref_only_token("⟦R12⟧"));
+    }
+
+    #[test]
+    fn lattice_registered_noun_particle_supplement_positive_and_negative() {
+        // 양성: 등재 명사 `새밝`(받침 ㄱ) + `은`(받침 조사)은 보강된다. 미등재면 보강 태그가 없다.
+        let mut nouns = HashSet::new();
+        nouns.insert("새밝".to_string());
+        let empty = HashSet::new();
+        let has = |lat: &[Vec<(&'static str, String)>], tag: &str, stem: &str| -> bool {
+            lat.iter().flatten().any(|(t, s)| *t == tag && s == stem)
+        };
+        let lat_ok = lattice(&["새밝은", "위원회가"], &nouns);
+        assert!(has(&lat_ok, "TOP", "새밝"), "등재 명사 보강 누락: {lat_ok:?}");
+        let lat_ok_plain = lattice(&["새밝은", "위원회가"], &empty);
+        assert!(!has(&lat_ok_plain, "TOP", "새밝"), "미등재인데 보강됨: {lat_ok_plain:?}");
+        assert_eq!(
+            lat_ok[0].iter().filter(|(t, s)| *t != "TOP" || s != "새밝").cloned().collect::<Vec<_>>(),
+            lat_ok_plain[0].clone(),
+            "보강은 기존 태거 태그를 바꾸지 않고 더하기만 해야 함"
+        );
+
+        // 음성 대조: 받침 어긋나는 결합(`새밝`+`는`/`가`/`를`)은 보강하지 않는다 → 등재/미등재 격자 태그가 동일.
+        // (일반 태거 `compute_tags`의 기존 판정은 그대로이며, 이 보강이 새 태그를 만들지 않음을 고정한다.)
+        for w in ["새밝는", "새밝가", "새밝를"] {
+            let with_nouns = lattice(&[w], &nouns);
+            let without = lattice(&[w], &empty);
+            assert_eq!(
+                with_nouns, without,
+                "{w}: 받침과 어긋나는 조사 결합에 보강 태그가 붙음"
+            );
+        }
+
+        // 음성 대조 2: 받침 없는 명사 `세미나` + 받침 조사 `은`/`이`/`을`/`과`도 보강하지 않는다.
+        let mut nouns2 = HashSet::new();
+        nouns2.insert("세미나".to_string());
+        for (w, bad_tag) in [("세미나은", "TOP"), ("세미나이", "NOM"), ("세미나을", "OBJ"), ("세미나과", "CONJN")] {
+            let with_nouns = lattice(&[w], &nouns2);
+            let without = lattice(&[w], &empty);
+            assert_eq!(with_nouns, without, "{w}: 무받침 명사에 받침 조사 보강이 붙음 ({bad_tag})");
+        }
+        // 양성 대조 2: 받침 없는 명사 + 무받침 조사(`는`/`가`/`를`/`와`)는 보강된다.
+        for (w, want_tag) in [("세미나는", "TOP"), ("세미나가", "NOM"), ("세미나를", "OBJ"), ("세미나와", "CONJN")] {
+            let lat = lattice(&[w], &nouns2);
+            assert!(
+                has(&lat, want_tag, "세미나"),
+                "{w}: 무받침 명사 + 무받침 조사 보강 누락 {lat:?}"
+            );
+        }
     }
 }
 
