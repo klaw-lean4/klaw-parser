@@ -62,16 +62,98 @@ fn verify_sig(ns: &str, k: &str, raw: &str) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(m))
 }
 
-/// 형태소 층·문법 층 이름공간.
-/// 형태소 층(`rm`)은 `// ── CYK` 앞쪽(단위 변환)과 `kiwi.rs`를 해시해 문법만 바뀌면 재사용한다.
-/// 문법 층(`rg`)은 앞쪽의 `MAX_READINGS`·`Ir`·`K`·`np_key` 변경도 놓치지 않도록 `np.rs` 전체를 해시한다.
-fn namespaces_for_src(model_path: &str, kiwi_src: &str, np_src: &str) -> (String, String) {
+/// Rust 소스에서 주석·불필요 공백·`#[cfg(test)]` 꼬리를 제거해 의미 토큰 기준으로 정규화한다 (#20).
+fn strip_rust_for_hash(src: &str) -> String {
+    let code = src.split_once("#[cfg(test)]").map(|(a, _)| a).unwrap_or(src);
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut prev_ws = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&code[start..i]);
+            prev_ws = false;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            prev_ws = true;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1i32;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            prev_ws = true;
+            continue;
+        }
+        let ch = code[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            prev_ws = true;
+        } else {
+            let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+            if prev_ws && out.chars().last().is_some_and(is_ident) && is_ident(ch) {
+                out.push(' ');
+            }
+            out.push(ch);
+            prev_ws = false;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 형태소 층·문법 층 이름공간 (#20).
+/// - 주석·공백·`#[cfg(test)]` 변경이 캐시를 깨지 않도록 정규화 해시 사용
+/// - `libkiwi_sha`가 주어지면 `rm`에 동적 라이브러리 내용 SHA-256을 포함
+#[cfg(test)]
+fn namespaces_for_src(model_fp: &str, kiwi_src: &str, np_src: &str) -> (String, String) {
+    namespaces_for_src_with_lib(model_fp, "", kiwi_src, np_src)
+}
+
+fn namespaces_for_src_with_lib(
+    model_fp: &str,
+    libkiwi_sha: &str,
+    kiwi_src: &str,
+    np_src: &str,
+) -> (String, String) {
     let morph_src = match np_src.split_once("// ── CYK") {
         Some((a, _)) => a,
         None => np_src,
     };
-    let morph = sha_full(&["rmorph", KIWI_LIB_VERSION, model_path, kiwi_src, morph_src]);
-    let gram = sha_full(&["rgram", np_src]);
+    let kiwi_norm = strip_rust_for_hash(kiwi_src);
+    let morph_norm = strip_rust_for_hash(morph_src);
+    let np_norm = strip_rust_for_hash(np_src);
+    let morph = sha_full(&["rmorph", KIWI_LIB_VERSION, libkiwi_sha, model_fp, &kiwi_norm, &morph_norm]);
+    let gram = sha_full(&["rgram", &np_norm]);
     (format!("rm{morph}"), format!("rg{gram}"))
 }
 
@@ -244,15 +326,16 @@ fn file_mtime(md: &std::fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
+/// 모델 지문은 절대 경로와 mtime 을 배제하고 상대 구조·바이트 길이·내용 SHA-256 만 반영한다 (#20).
+/// 폴더 이동이나 `touch` 만으로 SQLite 형태소 캐시 이름공간(`rm`)이 깨지지 않게 한다.
 fn model_fingerprint(model_path: &str) -> String {
     let p = Path::new(model_path);
     let Ok(md) = std::fs::metadata(p) else {
         return model_path.to_string();
     };
     if md.is_file() {
-        let mtime = file_mtime(&md);
         let digest = hash_file_sha16(p).unwrap_or_else(|| "io_err".to_string());
-        return format!("{model_path}:f:{}:{mtime}:{digest}", md.len());
+        return format!("f:{}:{digest}", md.len());
     }
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -263,17 +346,25 @@ fn model_fingerprint(model_path: &str) -> String {
     if entries.is_empty() {
         return model_path.to_string();
     }
-    entries.sort();
-    let mut fp = format!("{model_path}:d");
-    for (n, len, mt, dg) in entries {
-        fp.push_str(&format!("|{n}:{len}:{mt}:{dg}"));
+    entries.sort_by(|a, b| (&a.0, a.1, &a.3).cmp(&(&b.0, b.1, &b.3)));
+    let mut fp = String::from("d");
+    for (n, len, _mt, dg) in entries {
+        fp.push_str(&format!("|{n}:{len}:{dg}"));
     }
     fp
 }
 
 pub fn namespaces(model_path: &str) -> (String, String) {
+    namespaces_with_lib(model_path, None)
+}
+
+/// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산한다 (#20).
+pub fn namespaces_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> (String, String) {
     let fp = model_fingerprint(model_path);
-    namespaces_for_src(&fp, include_str!("kiwi.rs"), include_str!("np.rs"))
+    let lib_sha = libkiwi_path
+        .and_then(hash_file_sha16)
+        .unwrap_or_default();
+    namespaces_for_src_with_lib(&fp, &lib_sha, include_str!("kiwi.rs"), include_str!("np.rs"))
 }
 
 /// `KLAW_KNP_CACHE` 의 끄는 값인가. 대소문자를 가리지 않는다(#903: `false` 가 상대 경로 `false` 가 됐다).
@@ -758,7 +849,7 @@ mod tests {
         assert_ne!(g0, g1, "MAX_READINGS 변경은 문법 층 이름공간을 바꿔야 함");
         assert_ne!(m0, m1);
 
-        let np_cyk_changed = format!("{np_src}\n// cyk-only change\n");
+        let np_cyk_changed = np_src.replacen("// ── CYK", "// ── CYK\nconst _CYK_ONLY_CHANGE: usize = 1;", 1);
         let (m2, g2) = namespaces_for_src("m", kiwi_src, &np_cyk_changed);
         assert_eq!(m0, m2, "CYK 뒤쪽 변경은 형태소 층 이름공간을 유지해야 함");
         assert_ne!(g0, g2, "CYK 뒤쪽 변경은 문법 층 이름공간을 바꿔야 함");
@@ -1307,6 +1398,58 @@ mod fix815_tests {
         assert_eq!(st.flush().unwrap(), 2);
         assert_eq!(st.pending_len(), 0);
         assert_eq!(st.flush().unwrap(), 0, "저장한 것을 다시 세었습니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_positive_libkiwi_bytes_and_grammar_tokens_change_namespaces() {
+        let dir = tmpdir("inv10_pos");
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("dict.bin"), b"kiwi-model-v1").unwrap();
+        let lib = dir.join("libkiwi.so");
+        std::fs::write(&lib, b"libkiwi-bytes-v1").unwrap();
+
+        let (m1, np1) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
+        std::fs::write(&lib, b"libkiwi-bytes-v2").unwrap();
+        let (m2, np2) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
+        assert_ne!(m1, m2, "libkiwi 바이트 변경 시 morph 네임스페이스가 바뀌어야 합니다");
+        assert_eq!(np1, np2, "libkiwi 바이트 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
+
+        let (km1, knp1) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 1 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }");
+        let (km2, knp2) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 2 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }");
+        let (km3, knp3) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 1 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 2 }");
+        assert_ne!(km1, km2, "kiwi.rs 토큰 변경 시 morph 네임스페이스가 바뀌어야 합니다");
+        assert_eq!(knp1, knp2, "kiwi.rs 토큰 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
+        assert_eq!(km1, km3, "CYK 구간 np.rs 토큰 변경만으로 morph 네임스페이스가 바뀌면 안 됩니다");
+        assert_ne!(knp1, knp3, "np.rs 토큰 변경 시 np 네임스페이스가 바뀌어야 합니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_negative_comments_tests_and_model_move_touch_preserve_namespaces() {
+        let dir = tmpdir("inv10_neg");
+        let model_a = dir.join("model_a");
+        let model_b = dir.join("model_b");
+        std::fs::create_dir_all(&model_a).unwrap();
+        std::fs::create_dir_all(&model_b).unwrap();
+        std::fs::write(model_a.join("dict.bin"), b"same-model").unwrap();
+        std::fs::write(model_b.join("dict.bin"), b"same-model").unwrap();
+        let lib = dir.join("libkiwi.so");
+        std::fs::write(&lib, b"same-lib").unwrap();
+
+        let (m_a, np_a) = namespaces_with_lib(model_a.to_str().unwrap(), Some(&lib));
+        let (m_b, np_b) = namespaces_with_lib(model_b.to_str().unwrap(), Some(&lib));
+        assert_eq!(m_a, m_b, "모델 절대 경로가 달라도 내용이 같으면 morph 네임스페이스가 같아야 합니다");
+        assert_eq!(np_a, np_b, "모델 절대 경로가 달라도 내용이 같으면 np 네임스페이스가 같아야 합니다");
+
+        // 주석·테스트·비유의미 공백 변경은 정규화되어 동일 네임스페이스를 유지해야 합니다.
+        let src_a = "fn f(a: u32) -> u32 {\n  // comment\n  a + 1\n}\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }";
+        let src_b = "fn f(a:u32)->u32{ /* nested /* block */ */ a+1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }";
+        let (km1, knp1) = namespaces_for_src_with_lib("fp", "lib", src_a, src_a);
+        let (km2, knp2) = namespaces_for_src_with_lib("fp", "lib", src_b, src_b);
+        assert_eq!(km1, km2, "주석/테스트/공백 변경으로 morph 네임스페이스가 바뀌면 안 됩니다");
+        assert_eq!(knp1, knp2, "주석/테스트/공백 변경으로 np 네임스페이스가 바뀌면 안 됩니다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
