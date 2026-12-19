@@ -10,8 +10,15 @@ pub mod text;
 /// 기호 비트마스크가 `u64`이므로 기호 수의 상한은 64로 고정입니다.
 pub const MAX_SYMS: usize = 64;
 
-/// C판 상한. 기본값은 C판과 같고, 바꿔 쓸 수 있습니다.
-#[derive(Clone, Copy, Debug)]
+/// 세대 표(`Stamped`) 한 장의 최대 칸 수(67,108,864칸 = 256 MiB, `id_bits <= 26 <= 31`).
+pub const MAX_TABLE_CELLS: usize = 1 << 26;
+
+/// [`lean_closed_tables`]가 Lean 표 직렬화에 쓸 수 있는 할당 바이트 예산(64 MiB).
+/// `Vec` 머리글리(24바이트)·행 머리글리·항목 저장 공간을 합산한 보수 추정치로 검사합니다.
+pub const MAX_LEAN_TABLE_BYTES: usize = 64 << 20;
+
+/// C판 상한. 기본값은 C판과 같고, `MAX_TABLE_CELLS` 범위 안에서 바꿔 쓸 수 있습니다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_rules: usize,
     pub max_rhs: usize,
@@ -38,16 +45,23 @@ pub enum Error {
     LatticeLen(usize),
     StartSym,
     TagId(usize),
+    Limits,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub lhs: usize,
     pub rhs: Vec<usize>,
     /// 이 규칙을 끝까지 읽으려면 남은 입력에 있어야 하는 단말 기호 마스크.
+    /// 건전한 가지치기를 위해 우변에서 반드시 유도되는 단말 집합(`reqOk`)의 부분집합이어야 합니다.
     pub req: u64,
 }
 
+/// 검증된 문맥자유문법.
+///
+/// 불변식: `Grammar::new`로 생성한 값을 변조하지 않아야 `by_lhs`·`dot_off`·`nullable`·`req`
+/// 건전성이 보장됩니다(공개 질의 함수는 변조 시에도 패닉하지 않고 경계를 방어합니다).
+/// 규칙 목록은 `(lhs, rhs)` 중복 없는 집합이어야 합니다.
 #[derive(Clone, Debug)]
 pub struct Grammar {
     pub num_syms: usize,
@@ -62,6 +76,56 @@ pub struct Grammar {
     /// 우변 길이만큼만 칸을 두어 차트 표가 `max_rhs + 1` 배로 커지지 않게 한다.
     dot_off: Vec<usize>,
     dots: usize,
+}
+
+fn compute_sym_req(
+    num_syms: usize,
+    nonterm: u64,
+    nullable: u64,
+    rules: &[Rule],
+    by_lhs: &[Vec<usize>],
+    bound_by_rule_req: bool,
+) -> Vec<u64> {
+    let is_nt = |s: usize| s < num_syms && ((nonterm >> s) & 1 == 1);
+    let all_term: u64 = (0..num_syms).filter(|&s| !is_nt(s)).fold(0, |a, s| a | (1u64 << s));
+    let mut req: Vec<u64> = (0..num_syms)
+        .map(|s| {
+            if s < num_syms && ((nullable >> s) & 1 == 1) {
+                0
+            } else if is_nt(s) {
+                all_term
+            } else {
+                1u64 << s
+            }
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for s in 0..num_syms {
+            if !is_nt(s) {
+                continue;
+            }
+            let nm = if (nullable >> s) & 1 == 1 {
+                0
+            } else {
+                by_lhs.get(s).map_or(all_term, |rlist| {
+                    rlist.iter().fold(all_term, |a, &ri| {
+                        let Some(r) = rules.get(ri) else { return a };
+                        let rhs_u = r.rhs.iter().fold(0, |b, &x| b | req.get(x).copied().unwrap_or(0));
+                        let r_mask = if bound_by_rule_req { rhs_u & r.req } else { rhs_u };
+                        a & r_mask
+                    })
+                })
+            };
+            if nm != req[s] {
+                req[s] = nm;
+                changed = true;
+            }
+        }
+        if !changed {
+            return req;
+        }
+    }
 }
 
 impl Grammar {
@@ -81,8 +145,8 @@ impl Grammar {
         if (nonterm & !valid_mask) != 0 || (nullable & !valid_mask) != 0 || (nullable & !nonterm) != 0 {
             return Err(Error::Mask);
         }
-        if elems_sym.map_or(false, |s| s >= num_syms || (nonterm >> s) & 1 == 0)
-            || args_sym.map_or(false, |s| s >= num_syms || (nonterm >> s) & 1 == 0)
+        if elems_sym.is_some_and(|s| s >= num_syms || (nonterm >> s) & 1 == 0)
+            || args_sym.is_some_and(|s| s >= num_syms || (nonterm >> s) & 1 == 0)
             || (elems_sym.is_some() && elems_sym == args_sym)
         {
             return Err(Error::SpecialSym);
@@ -90,8 +154,11 @@ impl Grammar {
         if rules.is_empty() || rules.len() > limits.max_rules {
             return Err(Error::Rules);
         }
+        if limits.max_rules == 0 {
+            return Err(Error::Limits);
+        }
         let term_mask = valid_mask & !nonterm;
-        let mut by_lhs = vec![Vec::new(); num_syms];
+        let mut by_lhs = vec![Vec::<usize>::new(); num_syms];
         for (ri, r) in rules.iter().enumerate() {
             if r.lhs >= num_syms || r.rhs.len() > limits.max_rhs {
                 return Err(Error::RuleShape(ri));
@@ -104,6 +171,9 @@ impl Grammar {
             }
             if (r.req & !term_mask) != 0 {
                 return Err(Error::RuleReq(ri));
+            }
+            if by_lhs[r.lhs].iter().any(|&prev| rules[prev].rhs == r.rhs) {
+                return Err(Error::Rules);
             }
             by_lhs[r.lhs].push(ri);
         }
@@ -124,18 +194,36 @@ impl Grammar {
         if nullable != actual_null {
             return Err(Error::Mask);
         }
+        // Lean `EarleyCert.reqOk` 와 동치인 요구 마스크 건전성 검증:
+        // 규칙 요구 비트는 우변에서 반드시 유도되는 단말 집합 안에 있어야 하며,
+        // 빈 유도가 가능한 규칙이나 도달 불가능 단말을 요구하는 규칙은 거부한다.
+        let bounded_sr = compute_sym_req(num_syms, nonterm, nullable, &rules, &by_lhs, true);
+        for (ri, r) in rules.iter().enumerate() {
+            let rhs_req = r.rhs.iter().fold(0u64, |a, &x| a | bounded_sr[x]);
+            if (r.req & !rhs_req) != 0 {
+                return Err(Error::RuleReq(ri));
+            }
+        }
         let mut dot_off = Vec::with_capacity(rules.len());
-        let mut dots = 0;
+        let mut dots = 0usize;
         for r in &rules {
             dot_off.push(dots);
-            dots += r.rhs.len() + 1;
+            let step = r.rhs.len().checked_add(1).ok_or(Error::Limits)?;
+            dots = dots.checked_add(step).ok_or(Error::Limits)?;
+        }
+        let max_n1 = limits.max_len.checked_add(1).ok_or(Error::Limits)?;
+        let max_spans = max_n1.checked_mul(max_n1).ok_or(Error::Limits)?;
+        let max_chart_cells = max_spans.checked_mul(dots).ok_or(Error::Limits)?;
+        let max_sym_cells = num_syms.checked_mul(max_spans).ok_or(Error::Limits)?;
+        if max_chart_cells > MAX_TABLE_CELLS || max_sym_cells > MAX_TABLE_CELLS {
+            return Err(Error::Limits);
         }
         Ok(Grammar { num_syms, nonterm, nullable, rules, elems_sym, args_sym, by_lhs, limits, dot_off, dots })
     }
 
     #[inline]
-    fn is_nonterm(&self, s: usize) -> bool {
-        (self.nonterm >> s) & 1 == 1
+    pub fn is_nonterm(&self, s: usize) -> bool {
+        s < self.num_syms && s < MAX_SYMS && ((self.nonterm >> s) & 1 == 1)
     }
 }
 
@@ -162,11 +250,7 @@ pub struct Item {
 const NIL: u32 = u32::MAX;
 
 /// 세대 번호를 붙인 칸 표. 문장마다 표 전체를 다시 채우지 않고, 세대가 지금과 다른 칸은 빈 칸으로 본다.
-/// 스레드마다 하나씩 두고 다시 쓴다(`take`/`give`).
-///
-/// 칸은 `u32` 하나에 (세대, 값)을 담는다. 값은 표 칸 수보다 작으므로(항목 번호 ≤ 칸 수) 아래 `id_bits` 비트에,
-/// 세대는 나머지 비트에 둔다. C판 상한(규칙 256, 우변 5, 어절 63)에서 칸 수는 2^24 아래라 늘 24비트다.
-/// 세대가 한 바퀴 돌거나 `id_bits` 가 바뀌면 표를 0으로 비운다.
+/// 스레드마다 하나씩 두고 다시 쓴다(`try_take`/`give`).
 struct Stamped {
     cells: Vec<u32>,
     gen: u32,
@@ -174,11 +258,21 @@ struct Stamped {
 }
 
 impl Stamped {
-    /// `size` 칸 이상인 빈 표(세대를 하나 올림). 넣을 값은 `size` 보다 작아야 한다.
-    fn take(pool: &'static std::thread::LocalKey<std::cell::RefCell<Option<Stamped>>>, size: usize) -> Stamped {
-        let mut t = pool.with(|p| p.borrow_mut().take()).unwrap_or(Stamped { cells: Vec::new(), gen: 0, id_bits: 24 });
+    /// `size` 칸 이상인 빈 표(세대를 하나 올림). `size <= MAX_TABLE_CELLS` 여야 한다.
+    fn try_take(
+        pool: &'static std::thread::LocalKey<std::cell::RefCell<Option<Stamped>>>,
+        size: usize,
+    ) -> Result<Stamped, Error> {
+        if size > MAX_TABLE_CELLS {
+            return Err(Error::Limits);
+        }
+        let mut t = pool
+            .with(|p| p.borrow_mut().take())
+            .unwrap_or(Stamped { cells: Vec::new(), gen: 0, id_bits: 24 });
         let need = (usize::BITS - size.leading_zeros()).max(24);
-        assert!(need <= 31, "표가 너무 큼: {size}");
+        if need > 31 {
+            return Err(Error::Limits);
+        }
         if need != t.id_bits {
             t.cells.iter_mut().for_each(|c| *c = 0);
             t.id_bits = need;
@@ -192,25 +286,30 @@ impl Stamped {
         if t.cells.len() < size {
             t.cells.resize(size, 0);
         }
-        t
+        Ok(t)
     }
+
     fn give(self, pool: &'static std::thread::LocalKey<std::cell::RefCell<Option<Stamped>>>) {
         pool.with(|p| {
             let mut p = p.borrow_mut();
-            if p.as_ref().map_or(true, |o| o.cells.len() <= self.cells.len()) {
+            if p.as_ref().is_none_or(|o| o.cells.len() <= self.cells.len()) {
                 *p = Some(self);
             }
         });
     }
+
     #[inline]
     fn get(&self, i: usize) -> Option<u32> {
-        let v = self.cells[i];
+        let v = *self.cells.get(i)?;
         if v >> self.id_bits == self.gen { Some(v & ((1 << self.id_bits) - 1)) } else { None }
     }
+
     #[inline]
     fn set(&mut self, i: usize, x: u32) {
         debug_assert!(x >> self.id_bits == 0);
-        self.cells[i] = (self.gen << self.id_bits) | x;
+        if let Some(cell) = self.cells.get_mut(i) {
+            *cell = (self.gen << self.id_bits) | x;
+        }
     }
 }
 
@@ -221,6 +320,8 @@ thread_local! {
 }
 
 /// 인식이 끝난 차트. 항목 번호는 삽입 순서입니다.
+///
+/// 불변식: `recognize` / `recognize_with`가 만든 `g`·`n`·`items`를 변조하지 않아야 합니다.
 pub struct Chart<'g> {
     pub g: &'g Grammar,
     pub n: usize,
@@ -240,36 +341,50 @@ impl Drop for Chart<'_> {
 
 impl<'g> Chart<'g> {
     #[inline]
-    fn code(&self, k: usize, ri: usize, dot: usize, org: usize) -> usize {
-        (k * (self.n + 1) + org) * self.g.dots + self.g.dot_off[ri] + dot
+    fn code(&self, k: usize, ri: usize, dot: usize, org: usize) -> Option<usize> {
+        let n1 = self.n.checked_add(1)?;
+        let row = k.checked_mul(n1)?.checked_add(org)?;
+        let base = row.checked_mul(self.g.dots)?;
+        let off = *self.g.dot_off.get(ri)?;
+        base.checked_add(off)?.checked_add(dot)
     }
 
-    /// 항목 `id` 의 역포인터들(넣은 순서, 중복 없음).
+    /// 항목 `id` 의 역포인터들(넣은 순서, 중복 없음). 범위 밖 `id`는 빈 반복자를 돌려줍니다.
     pub fn bps(&self, id: usize) -> impl Iterator<Item = BackPtr> + '_ {
-        let mut at = self.items[id].bp_head;
+        let mut at = self.items.get(id).map_or(NIL, |it| it.bp_head);
         std::iter::from_fn(move || {
             if at == NIL {
                 return None;
             }
-            let (b, nx) = self.bp[at as usize];
+            let &(b, nx) = self.bp.get(at as usize)?;
             at = nx;
             Some(b)
         })
     }
 
     /// 항목 `(ri, dot, org)`가 위치 `k`에 있으면 그 번호.
+    /// `k > n`, `org > k`, `ri >= rules.len()`, `dot > |rhs|` 등 유효하지 않은 좌표는 `None`을 돌려줍니다.
     pub fn slot(&self, k: usize, ri: usize, dot: usize, org: usize) -> Option<usize> {
-        if dot > self.g.rules[ri].rhs.len() {
+        let r = self.g.rules.get(ri)?;
+        if k > self.n || org > k || dot > r.rhs.len() {
             return None;
         }
-        self.slots.as_ref().unwrap().get(self.code(k, ri, dot, org)).map(|v| v as usize)
+        let code = self.code(k, ri, dot, org)?;
+        let id = self.slots.as_ref()?.get(code)? as usize;
+        if id < self.items.len() { Some(id) } else { None }
     }
 
     fn complete_at(&self, sym: usize, i: usize, j: usize) -> bool {
-        self.g.by_lhs[sym].iter().any(|&ri| self.slot(j, ri, self.g.rules[ri].rhs.len(), i).is_some())
+        if i > j || j > self.n || !self.g.is_nonterm(sym) {
+            return false;
+        }
+        let Some(rlist) = self.g.by_lhs.get(sym) else { return false };
+        rlist.iter().any(|&ri| {
+            self.g.rules.get(ri).is_some_and(|r| self.slot(j, ri, r.rhs.len(), i).is_some())
+        })
     }
 
-    /// 시작 기호가 `[0, n)`을 덮었는가.
+    /// 시작 기호가 `[0, n)`을 덮었는가. 범위 밖이거나 단말인 기호는 `false`입니다.
     pub fn parsed(&self, start: usize) -> bool {
         self.complete_at(start, 0, self.n)
     }
@@ -277,8 +392,8 @@ impl<'g> Chart<'g> {
     /// 파싱되지 않았을 때 C판이 돌려주는 값: `Elems`나 `Args`가 `[0, k)`를 덮는 가장 큰 `k`.
     pub fn best_prefix(&self) -> usize {
         for k in (0..=self.n).rev() {
-            if self.g.elems_sym.map_or(false, |s| self.complete_at(s, 0, k))
-                || self.g.args_sym.map_or(false, |s| self.complete_at(s, 0, k))
+            if self.g.elems_sym.is_some_and(|s| self.complete_at(s, 0, k))
+                || self.g.args_sym.is_some_and(|s| self.complete_at(s, 0, k))
             {
                 return k;
             }
@@ -293,9 +408,16 @@ struct Builder<'g> {
 }
 
 impl<'g> Builder<'g> {
-    fn add(&mut self, k: usize, ri: usize, dot: usize, org: usize, bp: Option<BackPtr>,
-           agenda: Option<&mut Vec<usize>>) -> usize {
-        let code = self.chart.code(k, ri, dot, org);
+    fn add(
+        &mut self,
+        k: usize,
+        ri: usize,
+        dot: usize,
+        org: usize,
+        bp: Option<BackPtr>,
+        agenda: Option<&mut Vec<usize>>,
+    ) -> usize {
+        let code = self.chart.code(k, ri, dot, org).expect("유효한 차트 슬롯 좌표");
         let slots = self.chart.slots.as_mut().unwrap();
         let id = if let Some(v) = slots.get(code) {
             v as usize
@@ -330,27 +452,39 @@ impl<'g> Builder<'g> {
     }
 }
 
-/// 어절 격자: `lattice[m]`은 어절 `m`의 품사(기호 번호) 후보 목록입니다.
+/// 어절 격자: `lattice[m]`은 어절 `m`의 단말 품사(기호 번호) 후보 집합(중복 없는 목록)입니다.
 pub fn recognize<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize) -> Result<Chart<'g>, Error> {
     recognize_with(g, lattice, start, true)
 }
 
 /// `prune` 이 거짓이면 요구 마스크로 예측을 줄이지 않습니다. 닫힘 인증서(`closed`)는 이 차트로 냅니다.
-pub fn recognize_with<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize, prune: bool) -> Result<Chart<'g>, Error> {
+pub fn recognize_with<'g>(
+    g: &'g Grammar,
+    lattice: &[Vec<usize>],
+    start: usize,
+    prune: bool,
+) -> Result<Chart<'g>, Error> {
     let n = lattice.len();
     if n > g.limits.max_len {
         return Err(Error::LatticeLen(n));
     }
-    if start >= g.num_syms {
+    if start >= g.num_syms || !g.is_nonterm(start) {
         return Err(Error::StartSym);
+    }
+    if g.num_syms == 0 || g.num_syms > MAX_SYMS || g.by_lhs.len() != g.num_syms || g.dot_off.len() != g.rules.len() {
+        return Err(Error::Mask);
     }
     let mut pos = vec![0u64; n + 1];
     for (k, cell) in lattice.iter().enumerate() {
         for &t in cell {
-            if t >= g.num_syms {
+            if t >= g.num_syms || g.is_nonterm(t) {
                 return Err(Error::TagId(k));
             }
-            pos[k] |= 1u64 << t;
+            let bit = 1u64 << t;
+            if (pos[k] & bit) != 0 {
+                return Err(Error::TagId(k));
+            }
+            pos[k] |= bit;
         }
     }
     let mut suffix = vec![0u64; n + 1];
@@ -360,9 +494,11 @@ pub fn recognize_with<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize, 
     if !prune {
         suffix = vec![u64::MAX; n + 1];
     }
-    let size = (n + 1) * (n + 1) * g.dots;
+    let n1 = n.checked_add(1).ok_or(Error::Limits)?;
+    let size = n1.checked_mul(n1).and_then(|s| s.checked_mul(g.dots)).ok_or(Error::Limits)?;
+    let slots = Stamped::try_take(&SLOT_POOL, size)?;
     let mut b = Builder {
-        chart: Chart { g, n, items: Vec::new(), slots: Some(Stamped::take(&SLOT_POOL, size)), bp: Vec::new() },
+        chart: Chart { g, n, items: Vec::new(), slots: Some(slots), bp: Vec::new() },
         waits: vec![vec![Vec::new(); g.num_syms]; n + 1],
     };
 
@@ -377,8 +513,8 @@ pub fn recognize_with<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize, 
                 b.add(0, ri, 0, 0, None, Some(&mut agenda));
             }
         } else {
-            for id in next_pos_start..b.chart.items.len() {
-                if b.chart.items[id].k == k {
+            for (id, item) in b.chart.items.iter().enumerate().skip(next_pos_start) {
+                if item.k == k {
                     agenda.push(id);
                 }
             }
@@ -455,12 +591,22 @@ pub struct Dag {
 }
 
 /// `py_parse_dag`와 같은 순서로 시작 기호에서 닿는 노드만 꺼냅니다.
+/// 파싱되지 않았거나 유효하지 않은 시작 기호면 빈 `Dag`를 돌려줍니다.
 pub fn extract_dag(c: &Chart, start: usize) -> Dag {
+    if !c.parsed(start) {
+        return Dag::default();
+    }
     let g = c.g;
-    let n1 = c.n + 1;
+    let Some(n1) = c.n.checked_add(1) else { return Dag::default() };
+    let Some(sym_cap) = g.num_syms.checked_mul(n1).and_then(|x| x.checked_mul(n1)) else {
+        return Dag::default();
+    };
     // (기호, i, j) → 기호 노드 번호, 차트 항목 번호 → 항목 노드 번호. 세대 표라 비우는 비용이 없다.
-    let mut sym_map = Stamped::take(&SYM_POOL, g.num_syms * n1 * n1);
-    let mut item_map = Stamped::take(&ITEM_POOL, c.items.len());
+    let Ok(mut sym_map) = Stamped::try_take(&SYM_POOL, sym_cap) else { return Dag::default() };
+    let Ok(mut item_map) = Stamped::try_take(&ITEM_POOL, c.items.len()) else {
+        sym_map.give(&SYM_POOL);
+        return Dag::default();
+    };
     let skey = |sym: usize, i: usize, j: usize| (sym * n1 + i) * n1 + j;
     let mut sym_q: Vec<(usize, usize, usize)> = vec![(start, 0, c.n)];
     sym_map.set(skey(start, 0, c.n), 0);
@@ -483,21 +629,29 @@ pub fn extract_dag(c: &Chart, start: usize) -> Dag {
             let (sym, i, j) = sym_q[si];
             si += 1;
             let mut rl = Vec::new();
-            for &ri in &g.by_lhs[sym] {
-                let rlen = g.rules[ri].rhs.len();
-                let Some(slot) = c.slot(j, ri, rlen, i) else { continue };
-                let iid = if rlen > 0 { Some(item_id(slot, &mut item_map, &mut item_q)) } else { None };
-                rl.push((ri, iid));
+            if let Some(rlist) = g.by_lhs.get(sym) {
+                for &ri in rlist {
+                    let Some(rule) = g.rules.get(ri) else { continue };
+                    let rlen = rule.rhs.len();
+                    let Some(slot) = c.slot(j, ri, rlen, i) else { continue };
+                    let iid = if rlen > 0 { Some(item_id(slot, &mut item_map, &mut item_q)) } else { None };
+                    rl.push((ri, iid));
+                }
             }
             dag.sym_nodes.push(rl);
         }
         while ii < item_q.len() {
             let slot = item_q[ii];
             ii += 1;
-            let it = &c.items[slot];
+            let Some(it) = c.items.get(slot) else {
+                dag.item_nodes.push(Vec::new());
+                continue;
+            };
             let mut bl = Vec::new();
             for e in c.bps(slot) {
-                let e = &e;
+                if e.m > it.k || it.k > c.n {
+                    continue;
+                }
                 let prev = if it.dot >= 2 {
                     let Some(ps) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
                     Some(item_id(ps, &mut item_map, &mut item_q))
@@ -507,6 +661,9 @@ pub fn extract_dag(c: &Chart, start: usize) -> Dag {
                 let child = match e.stem {
                     Some(j) => Child::Term { m: e.m, stem: j },
                     None => {
+                        if e.sym >= g.num_syms {
+                            continue;
+                        }
                         let key = skey(e.sym, e.m, it.k);
                         Child::Sym(match sym_map.get(key) {
                             Some(v) => v as usize,
@@ -545,34 +702,35 @@ pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
     let nitems = c.items.len();
     let mut pos: Vec<Option<usize>> = vec![None; nitems];
     let mut out: Vec<(Item, Just)> = Vec::with_capacity(nitems);
-    // 완성 항목 찾기: (기호, 시작, 끝) → 차트 번호들
-    let completed = |sym: usize, i: usize, j: usize| -> Vec<usize> {
-        g.by_lhs[sym]
-            .iter()
-            .filter_map(|&ri| c.slot(j, ri, g.rules[ri].rhs.len(), i))
-            .collect()
+    let mut unresolved: Vec<usize> = (0..nitems).collect();
+    let completed = |sym: usize, i: usize, j: usize, pos_ref: &[Option<usize>]| -> Option<usize> {
+        g.by_lhs.get(sym)?.iter().find_map(|&ri| {
+            let rlen = g.rules.get(ri)?.rhs.len();
+            let slot = c.slot(j, ri, rlen, i)?;
+            pos_ref.get(slot).copied().flatten()
+        })
     };
     loop {
         let mut progress = false;
-        for id in 0..nitems {
-            if pos[id].is_some() {
-                continue;
-            }
+        unresolved.retain(|&id| {
             let it = &c.items[id];
             let just = if it.dot == 0 {
-                Some(Just::Pred)
+                if it.k == it.org && it.k <= c.n && g.rules.get(it.ri).is_some_and(|r| g.is_nonterm(r.lhs)) {
+                    Some(Just::Pred)
+                } else {
+                    None
+                }
             } else {
                 let mut found = None;
                 for e in c.bps(id) {
-                    let e = &e;
                     let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
-                    let Some(pp) = pos[p] else { continue };
+                    let Some(pp) = pos.get(p).copied().flatten() else { continue };
                     match e.stem {
                         Some(_) => {
                             found = Some(Just::Scan(pp));
                         }
                         None => {
-                            if let Some(cc) = completed(e.sym, e.m, it.k).into_iter().find_map(|x| pos[x]) {
+                            if let Some(cc) = completed(e.sym, e.m, it.k, &pos) {
                                 found = Some(Just::Comp(pp, cc));
                             }
                         }
@@ -587,9 +745,12 @@ pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
                 pos[id] = Some(out.len());
                 out.push((it.clone(), j));
                 progress = true;
+                false
+            } else {
+                true
             }
-        }
-        if !progress || out.len() == nitems {
+        });
+        if !progress || unresolved.is_empty() {
             break;
         }
     }
@@ -597,27 +758,40 @@ pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
     (out, missing)
 }
 
-/// Lean `okAt` 을 그대로 옮긴 검사(시험용, 신뢰 기반이 아님).
+/// Lean `okAt` + 위치 범위 불변식(`org <= k <= n`, `dot <= |rhs|`, 좌변 비단말)을 검사합니다.
 pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> Result<(), usize> {
+    let n = lattice.len();
     for (idx, (it, j)) in cert.iter().enumerate() {
         let Some(r) = g.rules.get(it.ri) else { return Err(idx) };
+        if !g.is_nonterm(r.lhs) || it.k > n || it.org > it.k || it.dot > r.rhs.len() {
+            return Err(idx);
+        }
         let ok = match *j {
             Just::Pred => it.dot == 0 && it.k == it.org,
             Just::Scan(p) => {
                 p < idx && {
                     let ep = &cert[p].0;
-                    ep.ri == it.ri && ep.org == it.org && ep.dot + 1 == it.dot && ep.k + 1 == it.k
-                        && r.rhs.get(ep.dot).map_or(false, |&s| {
-                            !g.is_nonterm(s) && lattice.get(ep.k).map_or(false, |cell| cell.contains(&s))
+                    ep.ri == it.ri
+                        && ep.org == it.org
+                        && ep.dot + 1 == it.dot
+                        && ep.k + 1 == it.k
+                        && r.rhs.get(ep.dot).is_some_and(|&s| {
+                            !g.is_nonterm(s) && lattice.get(ep.k).is_some_and(|cell| cell.contains(&s))
                         })
                 }
             }
             Just::Comp(p, cc) => {
                 p < idx && cc < idx && {
                     let (ep, ec) = (&cert[p].0, &cert[cc].0);
-                    ep.ri == it.ri && ep.org == it.org && ep.dot + 1 == it.dot && ec.org == ep.k && ec.k == it.k
-                        && g.rules.get(ec.ri).map_or(false, |rc| {
-                            ec.dot == rc.rhs.len() && r.rhs.get(ep.dot) == Some(&rc.lhs)
+                    ep.ri == it.ri
+                        && ep.org == it.org
+                        && ep.dot + 1 == it.dot
+                        && ec.org == ep.k
+                        && ec.k == it.k
+                        && g.rules.get(ec.ri).is_some_and(|rc| {
+                            g.is_nonterm(rc.lhs)
+                                && ec.dot == rc.rhs.len()
+                                && r.rhs.get(ep.dot) == Some(&rc.lhs)
                         })
                 }
             }
@@ -630,9 +804,12 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
 }
 
 /// 인증서에서 `root` 자리 항목이 기대는 항목만 남깁니다(순서와 근거 번호는 다시 매김).
-/// "파싱됐다"를 확인하는 데는 이것으로 충분합니다.
+/// `root`가 범위 밖이거나 도달 가능한 항목의 근거가 자기보다 앞(`p < idx`)이 아니면 빈 목록을 돌려줍니다.
 pub fn prune_certificate(cert: &[(Item, Just)], root: usize) -> Vec<(Item, Just)> {
-    let mut need = vec![false; cert.len()];
+    if root >= cert.len() {
+        return Vec::new();
+    }
+    let mut need = vec![false; root + 1];
     need[root] = true;
     for idx in (0..=root).rev() {
         if !need[idx] {
@@ -640,14 +817,22 @@ pub fn prune_certificate(cert: &[(Item, Just)], root: usize) -> Vec<(Item, Just)
         }
         match cert[idx].1 {
             Just::Pred => {}
-            Just::Scan(p) => need[p] = true,
+            Just::Scan(p) => {
+                if p >= idx {
+                    return Vec::new();
+                }
+                need[p] = true;
+            }
             Just::Comp(p, c) => {
+                if p >= idx || c >= idx {
+                    return Vec::new();
+                }
                 need[p] = true;
                 need[c] = true;
             }
         }
     }
-    let mut map = vec![usize::MAX; cert.len()];
+    let mut map = vec![usize::MAX; root + 1];
     let mut out = Vec::new();
     for idx in 0..=root {
         if need[idx] {
@@ -665,8 +850,13 @@ pub fn prune_certificate(cert: &[(Item, Just)], root: usize) -> Vec<(Item, Just)
 
 /// 시작 기호의 완성 항목 `(n, ri, |rhs|, 0)` 이 인증서 몇째 자리에 있는지.
 pub fn root_index(c: &Chart, cert: &[(Item, Just)], start: usize) -> Option<usize> {
+    if !c.g.is_nonterm(start) {
+        return None;
+    }
     cert.iter().position(|(it, _)| {
-        it.k == c.n && it.org == 0 && c.g.rules[it.ri].lhs == start && it.dot == c.g.rules[it.ri].rhs.len()
+        it.k == c.n
+            && it.org == 0
+            && c.g.rules.get(it.ri).is_some_and(|r| r.lhs == start && it.dot == r.rhs.len())
     })
 }
 
@@ -705,66 +895,86 @@ pub fn lean_cert(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> 
     (gs, ls, cs)
 }
 
-/// Lean `closed` 를 그대로 옮긴 검사(시험용). 실패하면 걸린 항목 번호.
+/// Lean `closed` 를 그대로 옮긴 검사(시험용). 실패하면 걸린 이유를 돌려줍니다.
 pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[Item]) -> Result<(), String> {
     check_closed_with(g, lattice, start, items, false)
 }
 
 /// `prune` 이면 Lean `closedT` 처럼, 남은 입력에 요구 품사가 없는 규칙의 예측은 요구하지 않는다.
-pub fn check_closed_with(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[Item], prune: bool) -> Result<(), String> {
-    if start >= g.num_syms {
-        return Err("범위 밖 시작 기호".into());
+pub fn check_closed_with(
+    g: &Grammar,
+    lattice: &[Vec<usize>],
+    start: usize,
+    items: &[Item],
+    prune: bool,
+) -> Result<(), String> {
+    if start >= g.num_syms || !g.is_nonterm(start) {
+        return Err("범위 밖이거나 단말인 시작 기호".into());
     }
     let n = lattice.len();
     let mut suffix = vec![0u64; n + 1];
     for k in (0..n).rev() {
         let mut cell_mask = 0u64;
         for &t in &lattice[k] {
-            if t >= g.num_syms {
-                return Err(format!("범위 밖 품사 번호: 어절 {k}"));
+            if t >= g.num_syms || g.is_nonterm(t) {
+                return Err(format!("유효하지 않은 품사 번호: 어절 {k}"));
             }
-            cell_mask |= 1u64 << t;
+            let bit = 1u64 << t;
+            if (cell_mask & bit) != 0 {
+                return Err(format!("중복 품사 번호: 어절 {k}"));
+            }
+            cell_mask |= bit;
         }
         suffix[k] = suffix[k + 1] | cell_mask;
     }
-    let need = |k: usize, rj: usize| !prune || g.rules[rj].req & !suffix.get(k).copied().unwrap_or(0) == 0;
-    use std::collections::HashSet;
-    let set: HashSet<(usize, usize, usize, usize)> = items.iter().map(|i| (i.k, i.ri, i.dot, i.org)).collect();
-    let has = |k, ri, dot, org| set.contains(&(k, ri, dot, org));
     if g.rules.iter().any(|r| !g.is_nonterm(r.lhs)) {
         return Err("좌변이 단말인 규칙".into());
     }
-    for (ri, r) in g.rules.iter().enumerate() {
-        if r.lhs == start && need(0, ri) && !has(0, ri, 0, 0) {
-            return Err(format!("시작 예측 없음: 규칙 {ri}"));
-        }
-    }
+    let need = |k: usize, rj: usize| !prune || g.rules[rj].req & !suffix.get(k).copied().unwrap_or(0) == 0;
+    // 1차 패스: 모든 항목의 규칙·위치·점 범위를 먼저 검증하고 위치별 색인(`by_k`)을 만든다.
+    // 이렇게 해야 완성 의무 검사에서 뒤쪽 항목의 잘못된 `p.ri`로 패닉하지 않는다.
+    let mut by_k: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    use std::collections::HashSet;
+    let mut set: HashSet<(usize, usize, usize, usize)> = HashSet::with_capacity(items.len());
     for (x, it) in items.iter().enumerate() {
-        if it.ri >= g.rules.len() {
+        let Some(r) = g.rules.get(it.ri) else {
             return Err(format!("범위 밖 규칙 번호: 항목 {x}"));
-        }
-        let r = &g.rules[it.ri];
+        };
         if it.k > n || it.org > it.k {
             return Err(format!("범위 밖 위치: 항목 {x}"));
         }
         if it.dot > r.rhs.len() {
             return Err(format!("범위 밖 점 위치: 항목 {x}"));
         }
+        by_k[it.k].push(x);
+        set.insert((it.k, it.ri, it.dot, it.org));
+    }
+    let has = |k, ri, dot, org| set.contains(&(k, ri, dot, org));
+    for (ri, r) in g.rules.iter().enumerate() {
+        if r.lhs == start && need(0, ri) && !has(0, ri, 0, 0) {
+            return Err(format!("시작 예측 없음: 규칙 {ri}"));
+        }
+    }
+    for (x, it) in items.iter().enumerate() {
+        let r = &g.rules[it.ri];
         match r.rhs.get(it.dot) {
             Some(&s) if g.is_nonterm(s) => {
-                for &rj in &g.by_lhs[s] {
-                    if need(it.k, rj) && !has(it.k, rj, 0, it.k) {
-                        return Err(format!("예측 빠짐: 항목 {x}"));
+                if let Some(rlist) = g.by_lhs.get(s) {
+                    for &rj in rlist {
+                        if rj < g.rules.len() && need(it.k, rj) && !has(it.k, rj, 0, it.k) {
+                            return Err(format!("예측 빠짐: 항목 {x}"));
+                        }
                     }
                 }
             }
             Some(&s) => {
-                if lattice.get(it.k).map_or(false, |c| c.contains(&s)) && !has(it.k + 1, it.ri, it.dot + 1, it.org) {
+                if lattice.get(it.k).is_some_and(|c| c.contains(&s)) && !has(it.k + 1, it.ri, it.dot + 1, it.org) {
                     return Err(format!("읽기 빠짐: 항목 {x}"));
                 }
             }
             None => {
-                for p in items.iter().filter(|p| p.k == it.org) {
+                for &pi in &by_k[it.org] {
+                    let p = &items[pi];
                     if g.rules[p.ri].rhs.get(p.dot) == Some(&r.lhs) && !has(it.k, p.ri, p.dot + 1, p.org) {
                         return Err(format!("완성 빠짐: 항목 {x}"));
                     }
@@ -776,19 +986,73 @@ pub fn check_closed_with(g: &Grammar, lattice: &[Vec<usize>], start: usize, item
 }
 
 /// Lean `closedT` 에 넣을 색인(`T`, `byLhs`, `W`)을 Lean 식으로 씁니다.
-pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, String, String) {
+///
+/// 표 행은 항목이 실제로 있는 최대 위치(`k`)까지만 만듭니다(뒤쪽 빈 행은 어차피 잘리므로 결과가 같습니다).
+/// 범위 밖 항목(`k > n`, `ri >= rules.len()`, `dot > |rhs|`, `org > k`, 범위 밖 우변 기호)은 조용히 버리지 않고
+/// `Err`로 알리며, `Vec` 머리글리를 포함한 바이트 추정치가 [`MAX_LEAN_TABLE_BYTES`]를 넘으면 할당 전에 `Err`로 거부합니다.
+pub fn lean_closed_tables(
+    g: &Grammar,
+    items: &[Item],
+    n: usize,
+) -> Result<(String, String, String), String> {
     let nr = g.rules.len();
-    let mut t = vec![vec![Vec::<(usize, usize)>::new(); nr]; n + 1];
-    let mut w = vec![vec![Vec::<(usize, usize, usize)>::new(); g.num_syms]; n + 1];
+    let nsym = g.num_syms;
+    if nr == 0 || nsym == 0 || nsym > MAX_SYMS {
+        return Err(format!("유효하지 않은 문법: 규칙 {nr}개, 기호 {nsym}개"));
+    }
+    let mut max_k: Option<usize> = None;
+    for (idx, it) in items.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else {
+            return Err(format!("범위 밖 규칙 번호: 항목 {idx}"));
+        };
+        if it.k > n || it.org > it.k || it.dot > r.rhs.len() {
+            return Err(format!("범위 밖 항목 좌표: 항목 {idx}"));
+        }
+        if r.rhs.get(it.dot).is_some_and(|&s| s >= nsym) {
+            return Err(format!("범위 밖 우변 기호: 항목 {idx}"));
+        }
+        max_k = Some(max_k.map_or(it.k, |m| m.max(it.k)));
+    }
+    let rows = match max_k {
+        None => 0,
+        Some(k) => k.checked_add(1).ok_or_else(|| "Lean 표 행 수 넘침".to_string())?,
+    };
+    // `Vec` 머리글리 기준 바이트 추정: 바깥 두 표의 행 머리글리 + 행마다 nr+nsym 칸 머리글리 + 항목 저장(양쪽 합 보수치).
+    let vec_hdr = std::mem::size_of::<Vec<()>>();
+    let row_bytes = vec_hdr
+        .checked_mul(2)
+        .and_then(|h| nr.checked_add(nsym)?.checked_mul(vec_hdr)?.checked_add(h))
+        .ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    let table_bytes = rows.checked_mul(row_bytes).ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    let entry_bytes = items
+        .len()
+        .checked_mul(vec_hdr.saturating_mul(2))
+        .ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    let total_bytes = table_bytes
+        .checked_add(entry_bytes)
+        .ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    if total_bytes > MAX_LEAN_TABLE_BYTES {
+        return Err(format!(
+            "Lean 표 상한 초과: 행 {rows}개, 칸 {}개, 추정 {total_bytes} bytes > {} bytes",
+            rows.saturating_mul(nr.saturating_add(nsym)),
+            MAX_LEAN_TABLE_BYTES
+        ));
+    }
+    if rows == 0 {
+        return Ok(("[]".to_string(), format!("{:?}", g.by_lhs), "[]".to_string()));
+    }
+    let mut t = vec![vec![Vec::<(usize, usize)>::new(); nr]; rows];
+    let mut w = vec![vec![Vec::<(usize, usize, usize)>::new(); nsym]; rows];
     for it in items {
+        let r = &g.rules[it.ri];
         t[it.k][it.ri].push((it.dot, it.org));
-        if let Some(&s) = g.rules[it.ri].rhs.get(it.dot) {
+        if let Some(&s) = r.rhs.get(it.dot) {
             w[it.k][s].push((it.ri, it.dot, it.org));
         }
     }
     // 뒤쪽 빈 칸은 잘라 식을 줄인다(getD 가 [] 를 돌려주므로 뜻은 같다).
     fn trim<T: Clone>(v: &mut Vec<Vec<T>>) {
-        while v.last().map_or(false, |x| x.is_empty()) {
+        while v.last().is_some_and(|x| x.is_empty()) {
             v.pop();
         }
     }
@@ -810,38 +1074,12 @@ pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, Str
         ws.push_str(&format!("{:?}", row));
     }
     ws.push(']');
-    let bl: Vec<Vec<usize>> = g.by_lhs.clone();
-    (ts, format!("{:?}", bl), ws)
+    Ok((ts, format!("{:?}", g.by_lhs), ws))
 }
 
 /// 파이썬 `_SYM_REQ` 와 같은 고정점: 기호를 어떻게 펼쳐도 반드시 나오는 단말 품사 마스크.
 pub fn sym_req(g: &Grammar) -> Vec<u64> {
-    let all_term: u64 = (0..g.num_syms).filter(|&s| !g.is_nonterm(s)).fold(0, |a, s| a | (1u64 << s));
-    let mut req: Vec<u64> = (0..g.num_syms)
-        .map(|s| {
-            if (g.nullable >> s) & 1 == 1 { 0 } else if g.is_nonterm(s) { all_term } else { 1u64 << s }
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for s in 0..g.num_syms {
-            if !g.is_nonterm(s) {
-                continue;
-            }
-            let nm = if (g.nullable >> s) & 1 == 1 {
-                0
-            } else {
-                g.by_lhs[s].iter().fold(all_term, |a, &ri| a & g.rules[ri].rhs.iter().fold(0, |b, &x| b | req[x]))
-            };
-            if nm != req[s] {
-                req[s] = nm;
-                changed = true;
-            }
-        }
-        if !changed {
-            return req;
-        }
-    }
+    compute_sym_req(g.num_syms, g.nonterm, g.nullable, &g.rules, &g.by_lhs, false)
 }
 
 fn bits(m: u64) -> Vec<usize> {
@@ -850,71 +1088,248 @@ fn bits(m: u64) -> Vec<usize> {
 
 /// Lean `reqOk` 에 넣을 `symReq`, `ruleReq` 를 Lean 식으로.
 pub fn lean_req(g: &Grammar) -> (String, String) {
-    let sr: Vec<Vec<usize>> = sym_req(g).into_iter().map(bits).collect();
+    let sr: Vec<Vec<usize>> =
+        compute_sym_req(g.num_syms, g.nonterm, g.nullable, &g.rules, &g.by_lhs, true)
+            .into_iter()
+            .map(bits)
+            .collect();
     let rr: Vec<Vec<usize>> = g.rules.iter().map(|r| bits(r.req)).collect();
     (format!("{:?}", sr), format!("{:?}", rr))
 }
 
-/// 공유 포리스트가 나타내는 파스 트리(유도) 수. 순환이나 넘침이 있으면 `u128::MAX` 로 포화시킨다 (#627).
-/// 의미값은 서로 다른 트리가 같은 값을 낼 수 있으므로 이 수는 서로 다른 읽기 수의 상한이다.
+/// 공유 포리스트가 나타내는 파스 트리(유도) 수.
+///
+/// 1단계에서 유한 유도 트리가 1개 이상 존재하는 생산적(productive) 노드만 바텀업 작업 큐로 추려
+/// 죽은 가지(`0` 곱) 뒤 순환이 메모를 `u128::MAX`로 오염시키는 문제를 원천 차단하고,
+/// 2단계에서 명시적 힙 스택 기반 3색 DFS로 깊은 사슬 DAG의 호출 스택 오버플로 없이 계수합니다.
+/// 생산적 순환이나 넘침이 있으면 `u128::MAX`로 포화시킵니다.
 pub fn count_trees(d: &Dag) -> u128 {
-    #[derive(Clone, Copy)]
-    enum Visit {
-        Unseen,
-        Active,
-        Done(u128),
-    }
-    fn sym(d: &Dag, s: usize, ms: &mut [Visit], mi: &mut [Visit]) -> u128 {
-        match ms[s] {
-            Visit::Done(v) => return v,
-            Visit::Active => return u128::MAX,
-            Visit::Unseen => {}
-        }
-        ms[s] = Visit::Active;
-        let mut t: u128 = 0;
-        for &(_, iid) in &d.sym_nodes[s] {
-            let c = match iid {
-                None => 1,
-                Some(i) => item(d, i, ms, mi),
-            };
-            t = t.saturating_add(c);
-        }
-        ms[s] = Visit::Done(t);
-        t
-    }
-    fn item(d: &Dag, i: usize, ms: &mut [Visit], mi: &mut [Visit]) -> u128 {
-        match mi[i] {
-            Visit::Done(v) => return v,
-            Visit::Active => return u128::MAX,
-            Visit::Unseen => {}
-        }
-        mi[i] = Visit::Active;
-        let mut t: u128 = 0;
-        for &(p, ch) in &d.item_nodes[i] {
-            let a = match p {
-                None => 1,
-                Some(p) => item(d, p, ms, mi),
-            };
-            let b = match ch {
-                Child::Term { .. } => 1,
-                Child::Sym(s) => sym(d, s, ms, mi),
-            };
-            let prod = if a == 0 || b == 0 {
-                0
-            } else if a == u128::MAX || b == u128::MAX {
-                u128::MAX
-            } else {
-                a.saturating_mul(b)
-            };
-            t = t.saturating_add(prod);
-        }
-        mi[i] = Visit::Done(t);
-        t
-    }
-    if d.sym_nodes.is_empty() {
+    let ns = d.sym_nodes.len();
+    let ni = d.item_nodes.len();
+    if ns == 0 {
         return 0;
     }
-    let mut ms = vec![Visit::Unseen; d.sym_nodes.len()];
-    let mut mi = vec![Visit::Unseen; d.item_nodes.len()];
-    sym(d, 0, &mut ms, &mut mi)
+    let nv = match ns.checked_add(ni) {
+        Some(v) => v,
+        None => return u128::MAX,
+    };
+
+    // 1단계: 유한 파스 트리가 존재하는 생산적 노드(`count >= 1`) 판별 (비재귀 O(V + E))
+    let mut prod = vec![false; nv];
+    let mut q: Vec<usize> = Vec::new();
+    let mut watchers: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut alt_owner: Vec<usize> = Vec::new();
+    let mut alt_rem: Vec<u8> = Vec::new();
+
+    for (s, alts) in d.sym_nodes.iter().enumerate() {
+        for &(_, iid) in alts {
+            match iid {
+                None => {
+                    if !prod[s] {
+                        prod[s] = true;
+                        q.push(s);
+                    }
+                }
+                Some(i) if i < ni => {
+                    let aid = alt_owner.len();
+                    alt_owner.push(s);
+                    alt_rem.push(1);
+                    watchers[ns + i].push(aid);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    for (i, alts) in d.item_nodes.iter().enumerate() {
+        let owner = ns + i;
+        for &(p, ch) in alts {
+            if p.is_some_and(|pi| pi >= ni) {
+                continue;
+            }
+            if let Child::Sym(cs) = ch {
+                if cs >= ns {
+                    continue;
+                }
+            }
+            let mut rem = 0u8;
+            if p.is_some() {
+                rem += 1;
+            }
+            if matches!(ch, Child::Sym(_)) {
+                rem += 1;
+            }
+            if rem == 0 {
+                if !prod[owner] {
+                    prod[owner] = true;
+                    q.push(owner);
+                }
+            } else {
+                let aid = alt_owner.len();
+                alt_owner.push(owner);
+                alt_rem.push(rem);
+                if let Some(pi) = p {
+                    watchers[ns + pi].push(aid);
+                }
+                if let Child::Sym(cs) = ch {
+                    watchers[cs].push(aid);
+                }
+            }
+        }
+    }
+
+    let mut qi = 0usize;
+    while qi < q.len() {
+        let u = q[qi];
+        qi += 1;
+        for &aid in &watchers[u] {
+            if alt_rem[aid] > 0 {
+                alt_rem[aid] -= 1;
+                if alt_rem[aid] == 0 {
+                    let ow = alt_owner[aid];
+                    if !prod[ow] {
+                        prod[ow] = true;
+                        q.push(ow);
+                    }
+                }
+            }
+        }
+    }
+    drop(watchers);
+    drop(alt_owner);
+    drop(alt_rem);
+    drop(q);
+
+    if !prod[0] {
+        return 0;
+    }
+
+    // 2단계: 생산적 부분그래프 위에서 명시적 스택 3색 DFS + 포화 DP (0=Unseen, 1=Active, 2=Done)
+    let mut state = vec![0u8; nv];
+    let mut val = vec![0u128; nv];
+    struct Frame {
+        u: usize,
+        alt_idx: usize,
+        step: u8,
+    }
+    let mut stack = vec![Frame { u: 0, alt_idx: 0, step: 0 }];
+    state[0] = 1;
+
+    while let Some(top) = stack.last_mut() {
+        let u = top.u;
+        if u < ns {
+            let alts = &d.sym_nodes[u];
+            let mut pushed = false;
+            while top.alt_idx < alts.len() {
+                let (_, iid) = alts[top.alt_idx];
+                top.alt_idx += 1;
+                if let Some(i) = iid {
+                    if i < ni && prod[ns + i] {
+                        let v = ns + i;
+                        if state[v] == 0 {
+                            state[v] = 1;
+                            stack.push(Frame { u: v, alt_idx: 0, step: 0 });
+                            pushed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if pushed {
+                continue;
+            }
+            let mut t = 0u128;
+            for &(_, iid) in alts {
+                let c = match iid {
+                    None => 1,
+                    Some(i) if i < ni && prod[ns + i] => {
+                        let v = ns + i;
+                        if state[v] == 1 { u128::MAX } else { val[v] }
+                    }
+                    Some(_) => 0,
+                };
+                t = t.saturating_add(c);
+            }
+            val[u] = t;
+            state[u] = 2;
+            stack.pop();
+        } else {
+            let i = u - ns;
+            let alts = &d.item_nodes[i];
+            let mut pushed = false;
+            while top.alt_idx < alts.len() {
+                let (p, ch) = alts[top.alt_idx];
+                let p_ok = match p {
+                    None => true,
+                    Some(pi) => pi < ni && prod[ns + pi],
+                };
+                let c_ok = match ch {
+                    Child::Term { .. } => true,
+                    Child::Sym(cs) => cs < ns && prod[cs],
+                };
+                if !p_ok || !c_ok {
+                    top.alt_idx += 1;
+                    top.step = 0;
+                    continue;
+                }
+                if top.step == 0 {
+                    top.step = 1;
+                    if let Some(pi) = p {
+                        let v = ns + pi;
+                        if state[v] == 0 {
+                            state[v] = 1;
+                            stack.push(Frame { u: v, alt_idx: 0, step: 0 });
+                            pushed = true;
+                            break;
+                        }
+                    }
+                }
+                if top.step == 1 {
+                    top.alt_idx += 1;
+                    top.step = 0;
+                    if let Child::Sym(cs) = ch {
+                        if state[cs] == 0 {
+                            state[cs] = 1;
+                            stack.push(Frame { u: cs, alt_idx: 0, step: 0 });
+                            pushed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if pushed {
+                continue;
+            }
+            let mut t = 0u128;
+            for &(p, ch) in alts {
+                let a = match p {
+                    None => 1,
+                    Some(pi) if pi < ni && prod[ns + pi] => {
+                        let v = ns + pi;
+                        if state[v] == 1 { u128::MAX } else { val[v] }
+                    }
+                    Some(_) => 0,
+                };
+                let b = match ch {
+                    Child::Term { .. } => 1,
+                    Child::Sym(cs) if cs < ns && prod[cs] => {
+                        if state[cs] == 1 { u128::MAX } else { val[cs] }
+                    }
+                    Child::Sym(_) => 0,
+                };
+                let prod_ab = if a == 0 || b == 0 {
+                    0
+                } else if a == u128::MAX || b == u128::MAX {
+                    u128::MAX
+                } else {
+                    a.saturating_mul(b)
+                };
+                t = t.saturating_add(prod_ab);
+            }
+            val[u] = t;
+            state[u] = 2;
+            stack.pop();
+        }
+    }
+
+    val[0]
 }
