@@ -309,10 +309,14 @@ impl Kiwi {
                         ));
                     }
                 };
-                // 빈 표기는 뒤에서 조용히 버려져 본문 글자 하나가 단위 열에서 사라진다(#815).
+                // 빈 표기나 빈 태그는 뒤에서 조용히 버려져 본문 글자 하나가 단위 열에서 사라진다(#815).
                 if form.is_empty() {
                     (self.res_close)(res);
                     return Err(format!("kiwi 토큰의 표기가 비었습니다(위치 {p})"));
+                }
+                if tag.is_empty() {
+                    (self.res_close)(res);
+                    return Err(format!("kiwi 토큰의 태그가 비었습니다(위치 {p})"));
                 }
                 let b = cp_floor[p];
                 let e = cp_ceil[p + l];

@@ -313,10 +313,36 @@ impl Sink {
             };
             backups.push(backup);
         }
-        // 임시 파일을 제자리에 놓는다.
+        // 임시 파일을 제자리에 놓는다. 기존 일반 파일의 권한은 보존하고, 심볼릭 링크·하드링크 교체는 알린다.
         let mut placed: Vec<usize> = Vec::new();
         for (i, s) in sinks.iter().enumerate() {
             if let Some((tmp, dst)) = &s.tmp {
+                #[cfg(unix)]
+                if let Some(bak) = &backups[i] {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(bm) = std::fs::symlink_metadata(bak) {
+                        if bm.file_type().is_symlink() {
+                            eprintln!(
+                                "[주의] 심볼릭 링크 자체를 새 파일로 교체합니다: {}",
+                                dst.display()
+                            );
+                        } else if bm.is_file() {
+                            if bm.nlink() > 1 {
+                                eprintln!(
+                                    "[주의] 하드링크({})의 다른 이름은 이전 내용을 유지합니다: {}",
+                                    bm.nlink(),
+                                    dst.display()
+                                );
+                            }
+                            if let Err(e) = std::fs::set_permissions(tmp, bm.permissions()) {
+                                eprintln!(
+                                    "[주의] 기존 파일 권한을 보존하지 못했습니다({}): {e}",
+                                    dst.display()
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Err(e) = std::fs::rename(tmp, dst) {
                     rollback(&sinks, &backups, &placed);
                     return Err(format!("{}: {e}", dst.display()));
@@ -422,6 +448,8 @@ fn run() -> Result<(), String> {
     let window = parse_window(opt.get("window"))?;
     check_explicit_path(&opt, "kiwi-lib")?;
     check_explicit_path(&opt, "kiwi-model")?;
+    check_explicit_path(&opt, "out")?;
+    check_explicit_path(&opt, "templates")?;
 
     let texts_path = PathBuf::from(opt.get("texts").ok_or(USAGE)?);
     let out_path = opt.get("out").map(PathBuf::from);
@@ -649,6 +677,10 @@ mod tests {
         assert!(check_explicit_path(&opt2, "kiwi-model").is_err(), "공백뿐인 --kiwi-model 은 오류여야 함(#815)");
         let opt3 = parse(&["--texts", "a"]).unwrap();
         assert!(check_explicit_path(&opt3, "kiwi-model").is_ok());
+        let opt4 = parse(&["--texts", "a", "--out", ""]).unwrap();
+        assert!(check_explicit_path(&opt4, "out").is_err(), "빈 --out 은 오류여야 함");
+        let opt5 = parse(&["--texts", "a", "--templates", "  "]).unwrap();
+        assert!(check_explicit_path(&opt5, "templates").is_err(), "공백뿐인 --templates 는 오류여야 함");
     }
 
     #[test]
@@ -712,6 +744,27 @@ mod tests {
         s.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
         assert_eq!(std::fs::read_to_string(&planted).unwrap(), "심어 둔 파일\n", "예측 가능 이름의 파일을 덮었습니다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sink_commit_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("klaw_knp_sink_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.jsonl");
+        std::fs::write(&p, "이전 산출물\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let mut s = Sink::open(Some(&p), "out").unwrap();
+        s.write_line("새 줄").unwrap();
+        s.commit().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "기존 산출물 권한이 바뀌었습니다: {mode:o}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

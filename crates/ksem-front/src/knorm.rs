@@ -7,10 +7,20 @@ use std::sync::LazyLock;
 
 const NORM_RULES_JSON: &str = include_str!("../norm_rules.json");
 
+/// `knorm` 규칙 표 적재 결과 및 탈락 항목 집계 (#11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoadReport {
+    pub loaded_nouns: usize,
+    pub dropped_nouns: usize,
+    pub loaded_rules: usize,
+    pub dropped_rules: usize,
+}
+
 pub struct Table {
     pub nouns: HashSet<String>,
     to: BTreeMap<String, String>,
     rx: Option<Regex>,
+    pub report: LoadReport,
 }
 
 fn is_han(c: char) -> bool {
@@ -18,31 +28,55 @@ fn is_han(c: char) -> bool {
 }
 
 impl Table {
-    fn from_json(raw: &str) -> Self {
+    pub fn try_from_json(raw: &str) -> Result<Self, String> {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let v: serde_json::Value = serde_json::from_str(raw).expect("ksem/norm_rules.json 파싱 실패");
+        let v: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| format!("ksem/norm_rules.json 파싱 실패: {e}"))?;
+        let Some(obj) = v.as_object() else {
+            return Err("ksem/norm_rules.json 최상위는 JSON 객체여야 합니다".into());
+        };
+        let mut report = LoadReport::default();
         let mut nouns = HashSet::new();
-        if let Some(arr) = v.get("nouns").and_then(|x| x.as_array()) {
-            for item in arr {
-                if let Some(n) = item.get("noun").and_then(|x| x.as_str()) {
+        match obj.get("nouns") {
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    let Some(item_obj) = item.as_object() else {
+                        return Err("norm_rules.json nouns 항목은 JSON 객체여야 합니다".into());
+                    };
+                    let Some(n) = item_obj.get("noun").and_then(|x| x.as_str()) else {
+                        return Err("norm_rules.json nouns 항목에 문자열 noun 필드가 없습니다".into());
+                    };
                     if !n.trim().is_empty()
                         && !py::strip(n).is_empty()
                         && !n
                             .chars()
                             .any(|c| c.is_whitespace() || py::is_space(c) || c == ',')
                     {
-                        nouns.insert(n.to_string());
+                        if !nouns.insert(n.to_string()) {
+                            return Err(format!("norm_rules.json 중복 noun: {n:?}"));
+                        }
+                        report.loaded_nouns += 1;
+                    } else {
+                        report.dropped_nouns += 1;
                     }
                 }
             }
+            Some(_) => return Err("norm_rules.json nouns 필드는 배열이어야 합니다".into()),
+            None => return Err("norm_rules.json nouns 필드가 없습니다".into()),
         }
         let mut to: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(arr) = v.get("rules").and_then(|x| x.as_array()) {
-            for item in arr {
-                if let (Some(f), Some(t)) = (
-                    item.get("find").and_then(|x| x.as_str()),
-                    item.get("to").and_then(|x| x.as_str()),
-                ) {
+        match obj.get("rules") {
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    let Some(item_obj) = item.as_object() else {
+                        return Err("norm_rules.json rules 항목은 JSON 객체여야 합니다".into());
+                    };
+                    let (Some(f), Some(t)) = (
+                        item_obj.get("find").and_then(|x| x.as_str()),
+                        item_obj.get("to").and_then(|x| x.as_str()),
+                    ) else {
+                        return Err("norm_rules.json rules 항목에 문자열 find/to 필드가 없습니다".into());
+                    };
                     // 빈 find 는 전 위치 빈 매치를 만들고, find == to 는 쓴 규칙으로 기록되며
                     // 공백 정규화까지 유발한다. 앞뒤 공백 포함 find·to 도 항등 치환·경계
                     // 검사 누락으로 같은 오작동을 하므로 `kterm`과 같은 조건으로 거른다
@@ -55,11 +89,20 @@ impl Table {
                         || t != py::strip(t)
                         || f == t
                     {
+                        report.dropped_rules += 1;
                         continue;
                     }
+                    if let Some(prev) = to.get(f) {
+                        return Err(format!(
+                            "norm_rules.json 중복 find: {f:?} (기존 {prev:?}, 신규 {t:?})"
+                        ));
+                    }
                     to.insert(f.to_string(), t.to_string());
+                    report.loaded_rules += 1;
                 }
             }
+            Some(_) => return Err("norm_rules.json rules 필드는 배열이어야 합니다".into()),
+            None => return Err("norm_rules.json rules 필드가 없습니다".into()),
         }
         // `…외에` 띄어쓰기 규칙은 어간마다 코퍼스에서 본 꼬리(`는`/`도`)만 열거돼 있어
         // 같은 어간의 다른 꼬리 조합이 샌다 (#835, #885). 표에 있는 어간에 한해
@@ -106,13 +149,22 @@ impl Table {
                 .iter()
                 .map(|f| {
                     let prefix = if f.chars().count() == 1 { "(?<=[가-힣])" } else { "" };
-                    let suffix = if f.chars().last().map_or(false, is_han) { "(?![가-힣])" } else { "" };
+                    let suffix = if f.chars().last().is_some_and(is_han) { "(?![가-힣])" } else { "" };
                     format!("{prefix}{}{suffix}", fancy_regex::escape(f))
                 })
                 .collect();
             Some(re(&pats.join("|")))
         };
-        Self { nouns, to, rx }
+        Ok(Self {
+            nouns,
+            to,
+            rx,
+            report,
+        })
+    }
+
+    fn from_json(raw: &str) -> Self {
+        Self::try_from_json(raw).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `(바꾼 글, 쓴 규칙의 find 목록)`. 걸리는 것이 없으면 `(s, [])`.
@@ -135,7 +187,12 @@ impl Table {
             return (s.to_string(), Vec::new());
         }
         out.push_str(&s[last..]);
-        (py::join_ws(&out), used.into_iter().collect())
+        (out, used.into_iter().collect())
+    }
+
+    /// 문장에 포함된 `nouns` 후보 어절(조사 부착 형태 포함)을 돌려준다 (#11).
+    pub fn match_nouns(&self, s: &str) -> HashSet<String> {
+        crate::kterm::match_noun_set(&self.nouns, s)
     }
 }
 
