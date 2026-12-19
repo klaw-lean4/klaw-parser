@@ -91,6 +91,76 @@ fn url_encode_form(s: &str) -> String {
     out
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `hay[pos..]` 앞부분이 원문 또는 대소문자 혼합 percent-encoding / `+` 공백 인코딩된
+/// `secret` 과 일치하면 소비 바이트 길이를 돌려준다 (#12).
+fn match_encoded_secret_at(hay: &[u8], pos: usize, secret: &[u8]) -> Option<usize> {
+    let mut cur = pos;
+    let mut encoded_ok = true;
+    for &sb in secret {
+        if cur >= hay.len() {
+            encoded_ok = false;
+            break;
+        }
+        if hay[cur] == b'%' && cur + 3 <= hay.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(hay[cur + 1]), hex_val(hay[cur + 2])) {
+                if ((hi << 4) | lo) == sb {
+                    cur += 3;
+                    continue;
+                }
+            }
+        }
+        if sb == b' ' && hay[cur] == b'+' {
+            cur += 1;
+            continue;
+        }
+        if hay[cur] == sb {
+            cur += 1;
+            continue;
+        }
+        encoded_ok = false;
+        break;
+    }
+    if encoded_ok && cur > pos {
+        Some(cur - pos)
+    } else if pos + secret.len() <= hay.len() && &hay[pos..pos + secret.len()] == secret {
+        Some(secret.len())
+    } else {
+        None
+    }
+}
+
+fn redact_secret_all_encodings(s: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return s.to_string();
+    }
+    let hay = s.as_bytes();
+    let sec = secret.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < hay.len() {
+        if let Some(len) = match_encoded_secret_at(hay, i, sec) {
+            if s.is_char_boundary(i + len) {
+                out.push_str("<REDACTED>");
+                i += len;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// `--rps` 값을 검증한다. 유한하지 않거나 허용 구간을 벗어나면 오류다.
 pub fn validate_rps(rps: f64) -> Result<f64, String> {
     if !rps.is_finite() {
@@ -173,7 +243,7 @@ impl KbClient {
             .user_agent("klaw-kb/0.1 (+https://github.com/klaw-lean4/klaw-parser)")
             .build();
         Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
             oc,
             min_interval,
             last_req: None,
@@ -184,29 +254,10 @@ impl KbClient {
 
     /// 오류/로그 문자열에서 인증키(`OC`)를 `<REDACTED>`로 가린다.
     ///
-    /// 원문뿐 아니라 대문자·소문자 percent-encoding 과 `+` 인코딩으로 되돌아온 값도 가린다 (#756).
+    /// 원문뿐 아니라 대소문자가 자리마다 섞인 percent-encoding(`%2F%3a`)과 `+` 인코딩도 가린다 (#756, #12).
     pub fn redact(&self, s: &str) -> String {
-        if self.oc.is_empty() {
-            return s.to_string();
-        }
-        let encoded = url_encode(&self.oc);
-        let mut variants = vec![
-            self.oc.clone(),
-            encoded.clone(),
-            encoded.to_ascii_lowercase(),
-            url_encode_form(&self.oc),
-            url_encode_form(&self.oc).to_ascii_lowercase(),
-        ];
-        variants.retain(|v| !v.is_empty());
-        variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        variants.dedup();
-        let mut out = s.to_string();
-        for v in variants {
-            if out.contains(&v) {
-                out = out.replace(&v, "<REDACTED>");
-            }
-        }
-        out
+        let _ = url_encode_form;
+        redact_secret_all_encodings(s, &self.oc)
     }
 
     fn wait_rate_limit(&mut self) {
@@ -413,6 +464,20 @@ fn note_is_homonym(note: &str) -> bool {
     crate::gate::note_marks_homonym(note)
 }
 
+const HOMONYM_KEYS: &[&str] = &["동음이의어 존재여부", "동음이의어존재여부", "동음이의어여부"];
+
+fn json_any_homonym(map: &serde_json::Map<String, Value>) -> bool {
+    HOMONYM_KEYS
+        .iter()
+        .any(|k| map.get(*k).is_some_and(value_is_true))
+}
+
+fn xml_any_homonym(map: &BTreeMap<String, String>) -> bool {
+    HOMONYM_KEYS
+        .iter()
+        .any(|k| map.get(*k).is_some_and(|v| is_homonym_flag(v)))
+}
+
 fn map_str(map: &BTreeMap<String, String>, keys: &[&str]) -> String {
     for k in keys {
         if let Some(v) = map.get(*k) {
@@ -445,7 +510,7 @@ fn normalize_id(s: &str) -> String {
 /// - `?mst=123` → `123`
 /// - `?XMST=123` → 빈 값 (다른 파라미터 이름)
 fn extract_mst_id(link: &str) -> String {
-    for part in link.split(|c: char| matches!(c, '?' | '&' | '#' | ';')) {
+    for part in link.split(['?', '&', '#', ';']) {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
@@ -554,13 +619,18 @@ const TOTAL_KEYS: &[&str] = &["검색결과개수", "totalCnt", "totalCount"];
 /// 봉투로 인정하는 최상위 키. 값이 객체·배열일 때만 봉투로 본다.
 const ENVELOPE_KEYS: &[&str] = &[
     "LsTrmSearch",
+    "LsTrmAISearch",
     "LsTrmAIService",
     "LsTrmService",
     "DlytrmSearch",
     "DlytrmService",
+    "DlytrmRltSearch",
     "DlytrmRltService",
+    "LstrmRltSearch",
     "LstrmRltService",
+    "LstrmRltJoSearch",
     "LstrmRltJoService",
+    "JoRltLstrmSearch",
     "JoRltLstrmService",
     "LawSearch",
     "LawService",
@@ -636,8 +706,11 @@ fn total_from_value(key: &str, v: &Value) -> Result<u64, String> {
         Value::Number(n) => {
             if let Some(u) = n.as_u64() {
                 Ok(u)
+            } else if n.as_i64().is_some() {
+                Err(format!("유효하지 않은 {key} 숫자 값: {n}"))
             } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+                const MAX_EXACT_F64_UINT: f64 = (1u64 << 53) as f64;
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_EXACT_F64_UINT {
                     Ok(f as u64)
                 } else {
                     Err(format!("유효하지 않은 {key} 숫자 값: {n}"))
@@ -686,10 +759,8 @@ fn check_status(scope: &Value) -> Result<(), String> {
                     return Err(format!("API 오류 응답 ({key}): {t}"));
                 }
             }
-            Value::Number(n) => {
-                if n.as_i64() != Some(0) {
-                    return Err(format!("API 오류 응답 ({key}): {n}"));
-                }
+            Value::Number(n) if n.as_i64() != Some(0) => {
+                return Err(format!("API 오류 응답 ({key}): {n}"));
             }
             _ => {}
         }
@@ -727,23 +798,29 @@ fn check_status(scope: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// JSON 응답의 봉투 범위를 정하고, 인식할 수 없는 스키마면 오류를 돌려준다.
-fn json_scope<'a>(root: &'a Value, item_keys: &[&str]) -> Result<&'a Value, String> {
+/// JSON 응답의 봉투 범위를 정하고, 루트 상태 오류나 다른 타깃의 봉투면 오류를 돌려준다 (#12).
+fn json_scope_for<'a>(
+    root: &'a Value,
+    allowed_envelopes: &[&str],
+    item_keys: &[&str],
+) -> Result<&'a Value, String> {
     let Some(obj) = root.as_object() else {
         return Err("JSON 최상위 구조가 객체가 아닙니다".to_string());
     };
     if obj.is_empty() {
         return Err("빈 JSON 객체 응답".to_string());
     }
-    // 1) 알려진 봉투 이름이 1단계에 있고 값이 객체·배열이면 그 값이 봉투 범위다.
+    check_status(root)?;
     for key in ENVELOPE_KEYS {
         if let Some(v) = obj.get(*key) {
             if v.is_object() || v.is_array() {
+                if !allowed_envelopes.iter().any(|a| a.eq_ignore_ascii_case(key)) {
+                    return Err(format!("다른 타깃의 API JSON 응답 봉투입니다: {key}"));
+                }
                 return Ok(v);
             }
         }
     }
-    // 2) 루트 자체가 봉투인 경우: 1단계에 항목 키나 총건수 키가 있어야 한다.
     let has_item = item_keys.iter().any(|k| obj.contains_key(*k));
     let has_total = TOTAL_KEYS.iter().any(|k| obj.contains_key(*k));
     if has_item || has_total {
@@ -782,12 +859,26 @@ fn unknown_structural_key(scope: &Value, extra_allowed: &[&str]) -> Option<Strin
 }
 
 fn scope_items<'a>(scope: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let mut fallback: Option<&'a Value> = None;
     for key in keys {
         if let Some(v) = scope_direct(scope, key) {
-            return Some(v);
+            if v.is_null() {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                if s.trim().is_empty() {
+                    continue;
+                }
+            }
+            if v.is_array() || v.is_object() {
+                return Some(v);
+            }
+            if fallback.is_none() {
+                fallback = Some(v);
+            }
         }
     }
-    None
+    fallback
 }
 
 fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) {
@@ -851,7 +942,7 @@ const XML_ROOTS: &[&str] = &[
     "response",
 ];
 
-fn is_known_xml_root(root: &str) -> bool {
+fn is_allowed_xml_root(root: &str, allowed_roots: &[&str]) -> bool {
     let low = root.to_ascii_lowercase();
     if matches!(
         low.as_str(),
@@ -859,23 +950,49 @@ fn is_known_xml_root(root: &str) -> bool {
     ) {
         return false;
     }
-    // 스냅샷 파일의 루트는 대소문자가 API 응답과 다를 수 있어 대소문자를 가리지 않는다.
-    XML_ROOTS.iter().any(|r| r.eq_ignore_ascii_case(root))
-        || matches!(
-            low.as_str(),
-            "lstrmaisearch" | "dlytrmsearch" | "lstrmrltsearch" | "lstrmrltjosearch"
-        )
+    if matches!(low.as_str(), "lawsearch" | "lawservice" | "response") {
+        return true;
+    }
+    let _ = XML_ROOTS;
+    allowed_roots.iter().any(|r| r.eq_ignore_ascii_case(root))
 }
 
-/// XML 응답의 반복 엔트리 태그를 `BTreeMap<String, String>` 목록으로 추출한다 (#613, #756).
-///
-/// - CDATA와 내부 자식 태그 뒤의 텍스트를 모두 보존한다.
-/// - 이름공간 접두어(`<ns:법령용어>`)는 떼어 내 같은 태그로 본다.
-/// - 루트가 닫힌 뒤 두 번째 루트가 오면 오류다.
-/// - 속성만 준 필드도 값으로 남기고, 같은 태그가 반복되면 순서대로 이어 붙인다.
-/// - 빈 항목·중첩 항목처럼 버린 행은 원본 행 수와 사유로 남긴다.
+fn check_xml_top_field(k: &str, v: &str, items_empty: bool) -> Result<(), String> {
+    let kl = k.to_ascii_lowercase();
+    let vl = v.to_ascii_lowercase();
+    if (kl.contains("error") || kl.contains("err") || k.contains("오류"))
+        && !v.is_empty()
+        && v != "0"
+        && v != "00"
+        && vl != "null"
+        && vl != "false"
+    {
+        return Err(format!("API XML 오류 응답 ({k}): {v}"));
+    }
+    if matches!(
+        kl.as_str(),
+        "result" | "resultcode" | "returncode" | "returnreasoncode"
+    ) && !matches!(
+        vl.as_str(),
+        "0" | "00" | "000" | "200" | "ok" | "success" | "true" | "normal_service" | "normal"
+    ) {
+        return Err(format!("API XML 실패 상태 ({k}): {v}"));
+    }
+    if (matches!(
+        kl.as_str(),
+        "msg" | "message" | "resultmsg" | "returnauthmsg" | "authmsg"
+    ) || k == "메시지"
+        || items_empty)
+        && looks_like_api_error(v)
+    {
+        return Err(format!("API XML 오류 메시지 ({k}): {v}"));
+    }
+    Ok(())
+}
+
 fn parse_xml_records(
     xml: &str,
+    allowed_roots: &[&str],
     item_tags: &[&str],
 ) -> Result<PageOutcome<BTreeMap<String, String>>, String> {
     let mut reader = Reader::from_str(xml);
@@ -971,9 +1088,32 @@ fn parse_xml_records(
                         let mut vals = BTreeMap::new();
                         collect_attrs(&e, &mut vals);
                         if let Some(rec) = cur_record.as_mut() {
+                            if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
+                                insert_field(rec, &name, &v);
+                            }
                             for (k, v) in vals {
                                 insert_field(rec, &k, &v);
                             }
+                        }
+                    }
+                } else if depth >= 1 {
+                    let mut vals = BTreeMap::new();
+                    collect_attrs(&e, &mut vals);
+                    if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
+                        if TOTAL_KEYS.contains(&name.as_str()) {
+                            let parsed = total_from_value(&name, &Value::String(v.clone()))?;
+                            if let Some(prev) = top_total {
+                                if prev != parsed {
+                                    return Err(format!(
+                                        "XML 최상위 총건수 태그가 상충합니다 ({name}): {prev} vs {parsed}"
+                                    ));
+                                }
+                            }
+                            top_total = Some(parsed);
+                        }
+                        if !v.is_empty() {
+                            check_xml_top_field(&name, &v, false)?;
+                            insert_field(&mut top_fields, &name, &v);
                         }
                     }
                 }
@@ -1031,11 +1171,20 @@ fn parse_xml_records(
                         if *td == depth && *tname == name {
                             let val = top_buf.trim().to_string();
                             if TOTAL_KEYS.contains(&tname.as_str()) {
-                                top_total =
-                                    Some(total_from_value(tname, &Value::String(val.clone()))?);
+                                let parsed =
+                                    total_from_value(tname, &Value::String(val.clone()))?;
+                                if let Some(prev) = top_total {
+                                    if prev != parsed {
+                                        return Err(format!(
+                                            "XML 최상위 총건수 태그가 상충합니다 ({tname}): {prev} vs {parsed}"
+                                        ));
+                                    }
+                                }
+                                top_total = Some(parsed);
                             }
                             if !val.is_empty() {
-                                top_fields.insert(tname.clone(), val);
+                                check_xml_top_field(tname, &val, false)?;
+                                insert_field(&mut top_fields, tname, &val);
                             }
                             top_tag = None;
                             top_buf.clear();
@@ -1071,41 +1220,13 @@ fn parse_xml_records(
     if root_tag.is_empty() || depth != 0 || !root_closed {
         return Err("절단되었거나 루트 요소가 닫히지 않은 XML 응답".to_string());
     }
-    if !is_known_xml_root(&root_tag) {
+    if !is_allowed_xml_root(&root_tag, allowed_roots) {
         return Err(format!(
-            "인식할 수 없거나 오류인 XML 루트 태그: <{root_tag}>"
+            "인식할 수 없거나 다른 타깃의 XML 루트 태그: <{root_tag}>"
         ));
     }
     for (k, v) in &top_fields {
-        let kl = k.to_ascii_lowercase();
-        let vl = v.to_ascii_lowercase();
-        if (kl.contains("error") || kl.contains("err") || k.contains("오류"))
-            && !v.is_empty()
-            && v != "0"
-            && v != "00"
-            && vl != "null"
-            && vl != "false"
-        {
-            return Err(format!("API XML 오류 응답 ({k}): {v}"));
-        }
-        if matches!(
-            kl.as_str(),
-            "result" | "resultcode" | "returncode" | "returnreasoncode"
-        ) && !matches!(
-            vl.as_str(),
-            "0" | "00" | "200" | "ok" | "success" | "true" | "normal_service"
-        ) {
-            return Err(format!("API XML 실패 상태 ({k}): {v}"));
-        }
-        if (matches!(
-            kl.as_str(),
-            "msg" | "message" | "resultmsg" | "returnauthmsg" | "authmsg"
-        ) || k == "메시지"
-            || out.items.is_empty())
-            && looks_like_api_error(v)
-        {
-            return Err(format!("API XML 오류 메시지 ({k}): {v}"));
-        }
+        check_xml_top_field(k, v, out.items.is_empty())?;
     }
     let rt = root_text.trim();
     if !rt.is_empty() && out.items.is_empty() && looks_like_api_error(rt) {
@@ -1119,13 +1240,83 @@ fn parse_xml_records(
 // 응답 파서
 // ---------------------------------------------------------------------------
 
+const LSTRM_ENVELOPES: &[&str] = &[
+    "LsTrmSearch",
+    "LsTrmAISearch",
+    "LsTrmAIService",
+    "LsTrmService",
+    "LawSearch",
+    "LawService",
+];
+
+const DLYTRM_ENVELOPES: &[&str] = &[
+    "DlytrmSearch",
+    "DlytrmService",
+    "LawSearch",
+    "LawService",
+];
+
+fn allowed_term_rel_envelopes(source: &str) -> &'static [&'static str] {
+    match source {
+        "dlytrmRlt" => &[
+            "DlytrmRltService",
+            "DlytrmRltSearch",
+            "LawService",
+            "LawSearch",
+        ],
+        "lstrmRlt" => &[
+            "LstrmRltService",
+            "LstrmRltSearch",
+            "LawService",
+            "LawSearch",
+        ],
+        _ => &[
+            "DlytrmRltService",
+            "DlytrmRltSearch",
+            "LstrmRltService",
+            "LstrmRltSearch",
+            "LawService",
+            "LawSearch",
+        ],
+    }
+}
+
+fn allowed_article_rel_envelopes(source: &str) -> &'static [&'static str] {
+    match source {
+        "lstrmRltJo" => &[
+            "LstrmRltJoService",
+            "LstrmRltJoSearch",
+            "LawService",
+            "LawSearch",
+        ],
+        "joRltLstrm" => &[
+            "JoRltLstrmService",
+            "JoRltLstrmSearch",
+            "LawService",
+            "LawSearch",
+        ],
+        _ => &[
+            "LstrmRltJoService",
+            "LstrmRltJoSearch",
+            "JoRltLstrmService",
+            "JoRltLstrmSearch",
+            "LawService",
+            "LawSearch",
+        ],
+    }
+}
+
 pub fn parse_lstrm_ai(body: &str) -> Result<PageOutcome<LegalTerm>, String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err("lstrmAI 빈 응답 본문".to_string());
     }
     if trimmed.starts_with('<') {
-        let page = parse_xml_records(trimmed, &["법령용어", "lstrm", "item"])?;
+        let page = parse_xml_records(
+            trimmed,
+            LSTRM_ENVELOPES,
+            &["법령용어", "lstrm", "item"],
+        )?;
         let mut out: PageOutcome<LegalTerm> = PageOutcome {
             total: page.total,
             raw_rows: page.raw_rows,
@@ -1156,8 +1347,7 @@ pub fn parse_lstrm_ai(body: &str) -> Result<PageOutcome<LegalTerm>, String> {
                 extract_mst_id(&raw_rel_link)
             };
             let note = map_str(&r, &["비고", "note"]);
-            let homonym = is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"]))
-                || note_is_homonym(&note);
+            let homonym = xml_any_homonym(&r) || note_is_homonym(&note);
             out.items.push(LegalTerm {
                 term_id,
                 name,
@@ -1179,7 +1369,7 @@ pub fn parse_lstrm_ai(body: &str) -> Result<PageOutcome<LegalTerm>, String> {
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("lstrmAI JSON 파싱 실패: {e}"))?;
     let item_keys: &[&str] = &["법령용어", "lstrm", "lstrmAI", "item"];
-    let scope = json_scope(&root, item_keys)?;
+    let scope = json_scope_for(&root, LSTRM_ENVELOPES, item_keys)?;
     check_status(scope)?;
     let (total, total_present) = find_total(scope, item_keys)?;
     let mut out: PageOutcome<LegalTerm> = PageOutcome {
@@ -1224,20 +1414,13 @@ pub fn parse_lstrm_ai(body: &str) -> Result<PageOutcome<LegalTerm>, String> {
                 "id",
             ],
         );
-        // 명시 id 가 있으면 링크에서 뽑은 값보다 우선한다 (#756).
         let term_id = if !explicit.is_empty() {
             normalize_id(&explicit)
         } else {
             extract_mst_id(&raw_rel_link)
         };
         let note = get_str_any(map, &["비고", "note"]);
-        let homonym = map
-            .get("동음이의어 존재여부")
-            .or_else(|| map.get("동음이의어존재여부"))
-            .or_else(|| map.get("동음이의어여부"))
-            .map(value_is_true)
-            .unwrap_or(false)
-            || note_is_homonym(&note);
+        let homonym = json_any_homonym(map) || note_is_homonym(&note);
         out.items.push(LegalTerm {
             term_id,
             name,
@@ -1262,7 +1445,11 @@ pub fn parse_dlytrm(body: &str) -> Result<PageOutcome<DailyTerm>, String> {
         return Err("dlytrm 빈 응답 본문".to_string());
     }
     if trimmed.starts_with('<') {
-        let page = parse_xml_records(trimmed, &["일상용어", "dlytrm", "item"])?;
+        let page = parse_xml_records(
+            trimmed,
+            DLYTRM_ENVELOPES,
+            &["일상용어", "dlytrm", "item"],
+        )?;
         let mut out: PageOutcome<DailyTerm> = PageOutcome {
             total: page.total,
             raw_rows: page.raw_rows,
@@ -1296,7 +1483,7 @@ pub fn parse_dlytrm(body: &str) -> Result<PageOutcome<DailyTerm>, String> {
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("dlytrm JSON 파싱 실패: {e}"))?;
     let item_keys: &[&str] = &["일상용어", "dlytrm", "item"];
-    let scope = json_scope(&root, item_keys)?;
+    let scope = json_scope_for(&root, DLYTRM_ENVELOPES, item_keys)?;
     check_status(scope)?;
     let (total, total_present) = find_total(scope, item_keys)?;
     let mut out: PageOutcome<DailyTerm> = PageOutcome {
@@ -1370,13 +1557,7 @@ fn relation_from_map(
         return;
     }
     let note = get_str_any(map, &["비고", "note"]);
-    let homonym = map
-        .get("동음이의어 존재여부")
-        .or_else(|| map.get("동음이의어존재여부"))
-        .or_else(|| map.get("동음이의어여부"))
-        .map(value_is_true)
-        .unwrap_or(false)
-        || note_is_homonym(&note);
+    let homonym = json_any_homonym(map) || note_is_homonym(&note);
     let rel_mst = extract_mst_id(&get_str_any(map, &["용어간관계 링크", "용어간관계링크"]));
     let explicit = get_str_any(
         map,
@@ -1399,13 +1580,17 @@ fn relation_from_map(
     });
 }
 
-/// `lstrm/body/*.xml` (`<LsTrmService>`) 단건 본문에서 법령용어 사전 항목을 추출한다.
 pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
     let trimmed = body.trim();
     if !trimmed.starts_with('<') {
         return None;
     }
-    let page = parse_xml_records(trimmed, &["LsTrmService", "lstrm", "법령용어"]).ok()?;
+    let page = parse_xml_records(
+        trimmed,
+        LSTRM_ENVELOPES,
+        &["LsTrmService", "lstrm", "법령용어"],
+    )
+    .ok()?;
     let r = page.items.first()?;
     let name = map_str(r, &["법령용어명_한글", "법령용어명", "lstrmNm"]);
     if name.is_empty() || !name.chars().any(|c| ('가'..='힣').contains(&c)) {
@@ -1439,24 +1624,45 @@ fn parse_nested_xml_children(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = local_name(e.name().as_ref());
                 if child_tags.contains(&name.as_str()) {
-                    child_rec = Some(BTreeMap::new());
+                    let mut rec = BTreeMap::new();
+                    collect_attrs(&e, &mut rec);
+                    child_rec = Some(rec);
                     cur_tag.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
-                    parent_rec = Some(BTreeMap::new());
+                    let mut rec = BTreeMap::new();
+                    collect_attrs(&e, &mut rec);
+                    parent_rec = Some(rec);
                     cur_tag.clear();
                 } else {
                     cur_tag = name;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = local_name(e.name().as_ref());
+                let mut vals = BTreeMap::new();
+                collect_attrs(&e, &mut vals);
+                if child_tags.contains(&name.as_str()) {
+                    if !vals.is_empty() {
+                        out.push((parent_rec.clone().unwrap_or_default(), vals));
+                    }
+                } else if let Some(target) = child_rec.as_mut().or(parent_rec.as_mut()) {
+                    if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
+                        insert_field(target, &name, &v);
+                    }
+                    for (k, v) in vals {
+                        insert_field(target, &k, &v);
+                    }
                 }
             }
             Ok(Event::Text(e)) => {
                 let text = e.unescape().unwrap_or_default().trim().to_string();
                 if !text.is_empty() && !cur_tag.is_empty() {
                     if let Some(ch) = &mut child_rec {
-                        ch.insert(cur_tag.clone(), text);
+                        insert_field(ch, &cur_tag, &text);
                     } else if let Some(pr) = &mut parent_rec {
-                        pr.insert(cur_tag.clone(), text);
+                        insert_field(pr, &cur_tag, &text);
                     }
                 }
             }
@@ -1464,14 +1670,14 @@ fn parse_nested_xml_children(
                 let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
                 if !text.is_empty() && !cur_tag.is_empty() {
                     if let Some(ch) = &mut child_rec {
-                        ch.insert(cur_tag.clone(), text);
+                        insert_field(ch, &cur_tag, &text);
                     } else if let Some(pr) = &mut parent_rec {
-                        pr.insert(cur_tag.clone(), text);
+                        insert_field(pr, &cur_tag, &text);
                     }
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = local_name(e.name().as_ref());
                 if child_tags.contains(&name.as_str()) {
                     if let Some(ch) = child_rec.take() {
                         if !ch.is_empty() {
@@ -1491,6 +1697,8 @@ fn parse_nested_xml_children(
     out
 }
 
+type XmlRecordPair = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 pub fn parse_term_relations(
     body: &str,
     source: &str,
@@ -1500,21 +1708,18 @@ pub fn parse_term_relations(
     if trimmed.is_empty() {
         return Err(format!("{source} 빈 응답 본문"));
     }
+    let allowed = allowed_term_rel_envelopes(source);
     if trimmed.starts_with('<') {
-        // 부모(법령용어·일상용어) 안에 연계용어가 중첩된 꼴은 부모 필드를 폴백으로 쓴다.
-        // 그래도 총건수·원본 행·버린 행 집계와 XML 검증(알 수 없는 루트·API 오류·절단)은
-        // develop 의 parse_xml_records 를 거쳐 남긴다: 중첩 꼴에서는 자식 태그만 항목으로 센다.
         let nested = parse_nested_xml_children(
             trimmed,
             &["법령용어", "일상용어"],
             &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
         );
-        let (pairs, mut out): (
-            Vec<(BTreeMap<String, String>, BTreeMap<String, String>)>,
-            PageOutcome<TermRelation>,
-        ) = if !nested.is_empty() {
+        let (pairs, mut out): (Vec<XmlRecordPair>, PageOutcome<TermRelation>) =
+            if !nested.is_empty() {
             let page = parse_xml_records(
                 trimmed,
+                allowed,
                 &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
             )?;
             let out = PageOutcome {
@@ -1527,6 +1732,7 @@ pub fn parse_term_relations(
         } else {
             let page = parse_xml_records(
                 trimmed,
+                allowed,
                 &[
                     "연계용어",
                     "일상용어",
@@ -1585,10 +1791,7 @@ pub fn parse_term_relations(
             if note.is_empty() {
                 note = map_str(&pr, &["비고", "note"]);
             }
-            // 비고 판정은 develop 의 부정형 인식(`동음이의어 아님` 은 거짓)을 쓴다.
-            let homonym = is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"]))
-                || is_homonym_flag(&map_str(&pr, &["동음이의어존재여부", "동음이의어여부"]))
-                || note_is_homonym(&note);
+            let homonym = xml_any_homonym(&r) || xml_any_homonym(&pr) || note_is_homonym(&note);
             let explicit = map_str(&r, &["연계용어id", "연계용어ID", "relId", "id"]);
             let rel_id = if !explicit.is_empty() {
                 normalize_id(&explicit)
@@ -1606,10 +1809,11 @@ pub fn parse_term_relations(
                 note,
             });
         }
-        if out.total > 0 && (out.items.len() as u64) < out.total {
+        if out.total > 0 && (out.raw_rows < out.total || out.items.is_empty()) {
             return Err(format!(
-                "{source} XML 건수 불일치: total={}, 파싱={}",
+                "{source} XML 건수 불일치: total={}, 원본행={}, 파싱={}",
                 out.total,
+                out.raw_rows,
                 out.items.len()
             ));
         }
@@ -1619,7 +1823,7 @@ pub fn parse_term_relations(
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("{source} JSON 파싱 실패: {e}"))?;
     let item_keys: &[&str] = &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"];
-    let scope = json_scope(&root, item_keys)?;
+    let scope = json_scope_for(&root, allowed, item_keys)?;
     check_status(scope)?;
     let (total, total_present) = find_total(scope, item_keys)?;
     let mut out: PageOutcome<TermRelation> = PageOutcome {
@@ -1629,6 +1833,7 @@ pub fn parse_term_relations(
     let default_daily = scope_direct(scope, "일상용어명")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             if source == "dlytrmRlt" {
                 query.to_string()
@@ -1639,6 +1844,7 @@ pub fn parse_term_relations(
     let default_legal = scope_direct(scope, "법령용어명")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             if source == "lstrmRlt" {
                 query.to_string()
@@ -1647,7 +1853,6 @@ pub fn parse_term_relations(
             }
         });
     let Some(items_v) = scope_items(scope, item_keys) else {
-        // 항목 키가 다른 이름으로 왔거나 항목이 모두 비면 0건 성공으로 확정하지 않는다.
         if let Some(k) = unknown_structural_key(scope, &["일상용어명", "법령용어명"]) {
             return Err(format!(
                 "{source} 응답에 항목 키가 없고 알 수 없는 필드가 있습니다: {k}"
@@ -1669,10 +1874,11 @@ pub fn parse_term_relations(
         };
         relation_from_map(map, source, &default_daily, &default_legal, &mut out);
     }
-    if out.total > 0 && (out.items.len() as u64) < out.total {
+    if out.total > 0 && (out.raw_rows < out.total || out.items.is_empty()) {
         return Err(format!(
-            "{source} JSON 건수 불일치: total={}, 파싱={}",
+            "{source} JSON 건수 불일치: total={}, 원본행={}, 파싱={}",
             out.total,
+            out.raw_rows,
             out.items.len()
         ));
     }
@@ -1718,8 +1924,8 @@ pub fn parse_article_relations(
     if trimmed.is_empty() {
         return Err(format!("{source} 빈 응답 본문"));
     }
+    let allowed = allowed_article_rel_envelopes(source);
     if trimmed.starts_with('<') {
-        // 용어 관계와 같은 방식: 중첩 꼴은 부모 폴백을 살리고, 집계·검증은 parse_xml_records 를 거친다.
         let nested = parse_nested_xml_children(
             trimmed,
             &["법령용어", "일상용어"],
@@ -1732,12 +1938,11 @@ pub fn parse_article_relations(
                 "item",
             ],
         );
-        let (pairs, mut out): (
-            Vec<(BTreeMap<String, String>, BTreeMap<String, String>)>,
-            PageOutcome<ArticleRelation>,
-        ) = if !nested.is_empty() {
+        let (pairs, mut out): (Vec<XmlRecordPair>, PageOutcome<ArticleRelation>) =
+            if !nested.is_empty() {
             let page = parse_xml_records(
                 trimmed,
+                allowed,
                 &[
                     "연계법령",
                     "조문",
@@ -1757,6 +1962,7 @@ pub fn parse_article_relations(
         } else {
             let page = parse_xml_records(
                 trimmed,
+                allowed,
                 &[
                     "연계법령",
                     "조문",
@@ -1808,10 +2014,11 @@ pub fn parse_article_relations(
                 content: map_str(&r, &["조문내용", "joCts"]),
             });
         }
-        if out.total > 0 && (out.items.len() as u64) < out.total {
+        if out.total > 0 && (out.raw_rows < out.total || out.items.is_empty()) {
             return Err(format!(
-                "{source} XML 건수 불일치: total={}, 파싱={}",
+                "{source} XML 건수 불일치: total={}, 원본행={}, 파싱={}",
                 out.total,
+                out.raw_rows,
                 out.items.len()
             ));
         }
@@ -1821,7 +2028,7 @@ pub fn parse_article_relations(
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("{source} JSON 파싱 실패: {e}"))?;
     let item_keys: &[&str] = &["조문", "연계조문", "lstrmRltJo", "joRltLstrm", "item"];
-    let scope = json_scope(&root, item_keys)?;
+    let scope = json_scope_for(&root, allowed, item_keys)?;
     check_status(scope)?;
     let (total, total_present) = find_total(scope, item_keys)?;
     let mut out: PageOutcome<ArticleRelation> = PageOutcome {
@@ -1850,10 +2057,11 @@ pub fn parse_article_relations(
         };
         article_from_map(map, source, query, &mut out);
     }
-    if out.total > 0 && (out.items.len() as u64) < out.total {
+    if out.total > 0 && (out.raw_rows < out.total || out.items.is_empty()) {
         return Err(format!(
-            "{source} JSON 건수 불일치: total={}, 파싱={}",
+            "{source} JSON 건수 불일치: total={}, 원본행={}, 파싱={}",
             out.total,
+            out.raw_rows,
             out.items.len()
         ));
     }

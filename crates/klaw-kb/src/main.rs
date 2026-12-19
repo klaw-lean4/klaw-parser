@@ -6,15 +6,17 @@ use klaw_kb::client::{
     validate_base_url, validate_rps, KbClient, PageOutcome, DEFAULT_BASE_URL, DEFAULT_RPS,
     MAX_PAGES, PAGE_DISPLAY,
 };
-use klaw_kb::extract::{extract_query_terms, load_or_extract_failures};
-use klaw_kb::gate::run_gate;
+use klaw_kb::extract::{
+    extract_failures_consistent, extract_query_terms, load_or_extract_failures, save_failures_cache,
+};
+use klaw_kb::gate::{compute_unique_rescued, run_gate, verify_emitted_table};
 use klaw_kb::import_snap::import_snapshot_to_cache;
-use klaw_kb::store::KbStore;
+use klaw_kb::store::{write_atomic_synced, KbStore, COLLECTED_FILES};
 use ksem_front::kterm::TermTable;
 use ksem_front::{analyze_item_with_table, analyze_text_with_table};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -27,6 +29,8 @@ const KNOWN_TARGETS: &[&str] = &[
     "lstrmRltJo",
     "joRltLstrm",
 ];
+/// 기본 수집 타깃: 게이트가 실제 소비하는 3종만 기본값으로 두고, 미소비 타깃(`dlytrm`, `lstrmRltJo`, `joRltLstrm`)은 명시 지정 시에만 수집한다 (#12).
+const DEFAULT_TARGETS: &[&str] = &["lstrmAI", "dlytrmRlt", "lstrmRlt"];
 /// 질의 수 상한 기본값.
 const DEFAULT_MAX_QUERIES: u64 = 300;
 /// 규칙 하나가 새로 읽어야 하는 최소 가중 건수 기본값.
@@ -37,7 +41,7 @@ fn usage() {
         "사용법: klaw-kb <명령> [인자...]\n\
          \n\
          명령:\n\
-           fetch        --cache <DIR> [--from-build <OUT>] [--queries <FILE>] [--targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt]\n\
+           fetch        --cache <DIR> [--from-build <OUT>] [--queries <FILE>] [--targets lstrmAI,dlytrmRlt,lstrmRlt]\n\
                         [--max-queries N] [--rps 4] [--oc <KEY>] [--base-url <URL>] [--refresh]\n\
            import-snap  --snap <SNAP_DIR> --cache <DIR> [--jobs N] [--limit N]\n\
            gate         --cache <DIR> --build <OUT> --work <DIR> [--min-gain 2] [--accept <OUT_JSON>]\n\
@@ -80,11 +84,30 @@ fn spec_for(cmd: &str) -> Spec {
             opts: &["rules", "text"],
             flags: &["item", "help"],
         },
+        "import-snap" => Spec {
+            opts: &["snap", "cache", "jobs", "limit"],
+            flags: &["help"],
+        },
         _ => Spec {
             opts: &[],
             flags: &["help"],
         },
     }
+}
+
+fn is_known_command(cmd: &str) -> bool {
+    matches!(cmd, "fetch" | "import-snap" | "gate" | "inspect")
+}
+
+fn looks_like_swallowed_option(spec: &Spec, key: &str, v: &str) -> bool {
+    let Some(rest) = v.strip_prefix("--") else {
+        return false;
+    };
+    if key != "text" {
+        return true;
+    }
+    let name = rest.split('=').next().unwrap_or(rest);
+    name.is_empty() || spec.opts.contains(&name) || spec.flags.contains(&name)
 }
 
 fn parse_args(
@@ -121,8 +144,7 @@ fn parse_args(
         let Some(v) = args.get(i + 1) else {
             return Err(format!("옵션 값이 없습니다: {a}"));
         };
-        // 값 없는 옵션이 다음 옵션을 값으로 삼키지 않게 한다.
-        if v.starts_with("--") || v.is_empty() {
+        if v.is_empty() || looks_like_swallowed_option(&spec, key, v) {
             return Err(format!("옵션 값이 없습니다: {a}"));
         }
         if opts.insert(key.to_string(), v.clone()).is_some() {
@@ -166,12 +188,7 @@ fn parse_rps(opts: &BTreeMap<String, String>) -> Result<f64, String> {
 
 fn parse_targets(opts: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     let Some(s) = opts.get("targets") else {
-        return Ok(vec![
-            "lstrmAI".to_string(),
-            "dlytrm".to_string(),
-            "dlytrmRlt".to_string(),
-            "lstrmRlt".to_string(),
-        ]);
+        return Ok(DEFAULT_TARGETS.iter().map(|t| (*t).to_string()).collect());
     };
     let mut out: Vec<String> = Vec::new();
     for raw in s.split(',') {
@@ -196,11 +213,14 @@ fn parse_targets(opts: &BTreeMap<String, String>) -> Result<Vec<String>, String>
     Ok(out)
 }
 
+type FreshFailures = Option<(String, Vec<klaw_kb::model::FailureRecord>)>;
+
 fn load_queries(
     opts: &BTreeMap<String, String>,
     cache_dir: &Path,
     max_q: usize,
-) -> Result<Vec<String>, String> {
+    refresh: bool,
+) -> Result<(Vec<String>, FreshFailures), String> {
     if opts.contains_key("queries") && opts.contains_key("from-build") {
         return Err(
             "--queries 와 --from-build 는 함께 쓸 수 없습니다(하나만 지정하세요)".to_string(),
@@ -211,49 +231,61 @@ fn load_queries(
         let mut rd = BufReader::new(f);
         let mut raw = Vec::new();
         let mut qs = Vec::new();
-        let mut bad = 0usize;
+        let mut seen = BTreeSet::new();
+        let mut dup_count = 0usize;
+        let mut line_no = 0usize;
         loop {
             raw.clear();
             match rd.read_until(b'\n', &mut raw) {
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(_) => {
-                    bad += 1;
-                    break;
+                Err(e) => {
+                    return Err(format!("질의 파일 읽기 실패 ({qf}): {e}"));
                 }
             }
-            let Ok(line) = std::str::from_utf8(&raw) else {
-                bad += 1;
-                continue;
+            line_no += 1;
+            let line = std::str::from_utf8(&raw)
+                .map_err(|_| format!("질의 파일 {line_no}행이 UTF-8 이 아닙니다: {qf}"))?;
+            let line = if line_no == 1 {
+                line.strip_prefix('\u{feff}').unwrap_or(line)
+            } else {
+                line
             };
             let t = line.trim();
             if !t.is_empty() && !t.starts_with('#') {
-                qs.push(t.to_string());
+                if seen.insert(t.to_string()) {
+                    qs.push(t.to_string());
+                } else {
+                    dup_count += 1;
+                }
             }
         }
-        if bad > 0 {
-            eprintln!("[klaw-kb] 경고: 질의 파일 손상 줄 {bad}건 건너뜀");
+        if dup_count > 0 {
+            eprintln!("[klaw-kb] 참고: 질의 파일 중복 질의 {dup_count}건을 제거했습니다");
         }
         if qs.len() > max_q {
+            eprintln!(
+                "[klaw-kb] 경고: 질의 {}건 중 --max-queries 상한({max_q})을 넘는 {}건을 제외합니다",
+                qs.len(),
+                qs.len() - max_q
+            );
             qs.truncate(max_q);
         }
-        return Ok(qs);
+        return Ok((qs, None));
     }
     if let Some(build) = opts.get("from-build") {
+        if refresh {
+            let (build_id, failures) = extract_failures_consistent(Path::new(build))?;
+            let qs = extract_query_terms(&failures, max_q);
+            return Ok((qs, Some((build_id, failures))));
+        }
         let failures =
             load_or_extract_failures(Path::new(build), &cache_dir.join("failures.jsonl"))?;
-        return Ok(extract_query_terms(&failures, max_q));
+        return Ok((extract_query_terms(&failures, max_q), None));
     }
     Err("--queries <FILE> 또는 --from-build <OUT> 중 하나가 필요합니다.".to_string())
 }
 
-/// 한 질의의 페이지를 끝까지 받아 저장한다.
-///
-/// - 페이지 종료는 파싱된 항목 수가 아니라 **원본 행 수**와 총건수로 판단한다.
-/// - 같은 페이지가 반복되면 중복을 새 결과로 세지 않고 오류로 끝낸다. 단, 원본 행이
-///   전부 제외돼 항목이 빈 페이지는 지문이 모두 같아지므로 반복 판정에서 뺀다 (#770 리뷰).
-///   종료는 원본 행 수·총건수·최대 페이지 수가 계속 보장한다.
-/// - 제외한 행은 사유별 건수로 경고에 남긴다.
 fn collect_pages<T, F>(
     store: &KbStore,
     file: &str,
@@ -267,14 +299,10 @@ where
 {
     let mut page: u32 = 1;
     let mut fetched_rows: u64 = 0;
-    // 앞 페이지가 밝힌 총건수를 누적 보존한다. 후속 페이지가 total 을 누락(0)해도
-    // 짧은 페이지로 정상 종료해 완료 기록이 남지 않게 한다 (#904).
     let mut known_total: u64 = 0;
-    let mut written = 0usize;
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen_pages: BTreeSet<String> = BTreeSet::new();
+    let mut seen_items: BTreeSet<String> = BTreeSet::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
-    // 페이지를 받을 때마다 append 하면 뒷페이지 실패 뒤 재실행이 앞페이지를 다시 append 해
-    // 중복·구버전 행이 쌓인다 (#915). 전 페이지가 끝난 뒤 한 번에 쓴다.
     let mut pending: Vec<T> = Vec::new();
     loop {
         let p = fetch(page)?;
@@ -283,15 +311,24 @@ where
         }
         if !p.items.is_empty() {
             let fingerprint = serde_json::to_string(&p.items).unwrap_or_default();
-            if !seen.insert(fingerprint) {
+            if !seen_pages.insert(fingerprint) {
                 return Err(format!(
                     "같은 페이지가 반복되었습니다(page={page}). 수집을 중단합니다"
                 ));
             }
-        }
-        if !p.items.is_empty() {
-            written += p.items.len();
-            pending.extend(p.items);
+            let mut new_in_page = 0usize;
+            for item in p.items {
+                let item_key = serde_json::to_string(&item).unwrap_or_default();
+                if seen_items.insert(item_key) {
+                    pending.push(item);
+                    new_in_page += 1;
+                }
+            }
+            if new_in_page == 0 {
+                return Err(format!(
+                    "같은 페이지 항목이 반복되었습니다(page={page}). 수집을 중단합니다"
+                ));
+            }
         }
         fetched_rows += p.raw_rows;
         known_total = known_total.max(p.total);
@@ -299,8 +336,6 @@ where
             break;
         }
         if p.raw_rows == 0 || p.raw_rows < PAGE_DISPLAY as u64 {
-            // 짧은 페이지라고 끝내지 않는다: 응답이 밝힌 총건수에 못 미치면 오류다(#904).
-            // 예전에는 이걸 성공으로 반환해 완료 기록이 남고 나머지를 영영 다시 받지 못했다.
             if known_total > 0 && fetched_rows < known_total {
                 return Err(format!(
                     "응답 총건수({})에 못 미치는 {}행만 받았습니다(page={page}). 수집을 중단합니다",
@@ -316,6 +351,7 @@ where
         }
         page += 1;
     }
+    let written = pending.len();
     if !pending.is_empty() {
         store.append_jsonl(file, &pending)?;
     }
@@ -366,9 +402,7 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
 
     let store = KbStore::open(Path::new(cache_dir))?;
     let _lock = store.lock()?;
-    // 질의 로딩·검증이 끝나기 전에는 기존 수집 파일을 옮기지 않는다. 질의 파일이
-    // 없거나 비면 오류로 끝나는데, 그때 캐시까지 비어 있으면 안 된다 (#770 리뷰).
-    let queries = load_queries(opts, Path::new(cache_dir), max_q)?;
+    let (queries, fresh_failures) = load_queries(opts, Path::new(cache_dir), max_q, refresh)?;
     if queries.is_empty() {
         return Err("수집할 질의어가 비어 있습니다.".to_string());
     }
@@ -380,11 +414,14 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
                 moved.len()
             );
         }
+        if let Some((build_id, failures)) = &fresh_failures {
+            save_failures_cache(&store.path("failures.jsonl"), build_id, failures)?;
+        }
     }
-    let mut done = if refresh {
-        Default::default()
+    let mut done: BTreeSet<(String, String)> = if refresh {
+        BTreeSet::new()
     } else {
-        store.load_done()
+        store.load_done_strict()?.into_keys().collect()
     };
     let mut client = KbClient::new(base_url, oc, rps, 20)?;
 
@@ -400,7 +437,7 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
             if done.contains(&key) {
                 skip_calls += 1;
                 let done_now = ok_calls + fail_calls + skip_calls;
-                if done_now % 500 == 0 || done_now == total_calls {
+                if done_now.is_multiple_of(500) || done_now == total_calls {
                     eprintln!("[klaw-kb fetch] 진행: {done_now}/{total_calls} (성공 {ok_calls}, 건너뜀 {skip_calls}, 실패 {fail_calls})");
                 }
                 continue;
@@ -489,7 +526,7 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
                 }
             }
             let done_now = ok_calls + fail_calls + skip_calls;
-            if done_now % 100 == 0 || done_now == total_calls {
+            if done_now.is_multiple_of(100) || done_now == total_calls {
                 eprintln!("[klaw-kb fetch] 진행: {done_now}/{total_calls} (성공 {ok_calls}, 건너뜀 {skip_calls}, 실패 {fail_calls})");
             }
         }
@@ -524,6 +561,57 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
     Ok(())
 }
 
+fn normalize_path_for_compare(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        let base = if parent.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+        };
+        return base.join(name);
+    }
+    p.to_path_buf()
+}
+
+fn check_accept_path_safe(
+    accept_path: &Path,
+    cache_dir: &Path,
+    build_dir: &Path,
+    verdict_path: &Path,
+) -> Result<(), String> {
+    if accept_path.as_os_str().is_empty() || accept_path.to_string_lossy().trim().is_empty() {
+        return Err("--accept 경로가 비어 있습니다".to_string());
+    }
+    if accept_path.is_dir() {
+        return Err(format!(
+            "--accept 경로가 디렉터리입니다: {}",
+            accept_path.display()
+        ));
+    }
+    let acc = normalize_path_for_compare(accept_path);
+    let cache_norm = normalize_path_for_compare(cache_dir);
+    let build_norm = normalize_path_for_compare(build_dir);
+    let verdict_norm = normalize_path_for_compare(verdict_path);
+    if acc == cache_norm || acc == build_norm || acc == verdict_norm {
+        return Err(format!(
+            "--accept 경로가 입력/판정 경로와 충돌합니다: {}",
+            accept_path.display()
+        ));
+    }
+    for fname in COLLECTED_FILES {
+        if acc == cache_norm.join(fname) {
+            return Err(format!(
+                "--accept 경로가 캐시 입력 파일과 겹칩니다: {}",
+                accept_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
     let cache_dir = opts
         .get("cache")
@@ -536,10 +624,18 @@ fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
         .ok_or_else(|| "--work <DIR>가 필요합니다.".to_string())?;
     let min_gain = parse_u64_opt(opts, "min-gain", DEFAULT_MIN_GAIN, 1, 1_000_000)?;
 
+    let verdict_path = PathBuf::from(work_dir).join("verdict.jsonl");
+    if let Some(out_json) = opts.get("accept") {
+        check_accept_path_safe(
+            Path::new(out_json),
+            Path::new(cache_dir),
+            Path::new(build_dir),
+            &verdict_path,
+        )?;
+    }
+
     let store = KbStore::open_existing(Path::new(cache_dir))?;
-    let legal_terms = store.read_lstrm_ai()?;
-    let mut relations = store.read_dlytrm_rlt()?;
-    relations.extend(store.read_lstrm_rlt()?);
+    let (legal_terms, relations) = store.verify_and_read_for_gate()?;
     if legal_terms.is_empty() && relations.is_empty() {
         return Err(format!(
             "캐시에 유효한 용어·연계 데이터가 없습니다: {cache_dir}"
@@ -549,60 +645,65 @@ fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
     if failures.is_empty() {
         return Err(format!("추출된 실패 문장이 0건입니다: {build_dir}"));
     }
-    fs::create_dir_all(work_dir).map_err(|e| format!("work 디렉터리 생성 실패: {e}"))?;
 
     let (table, verdicts) = run_gate(&legal_terms, &relations, &failures, min_gain);
+    let (unique_kinds, unique_gain) = compute_unique_rescued(&table, &failures);
 
-    let verdict_path = PathBuf::from(work_dir).join("verdict.jsonl");
-    let mut vf =
-        File::create(&verdict_path).map_err(|e| format!("verdict.jsonl 생성 실패: {e}"))?;
+    let mut verdict_buf = String::new();
     let mut reject_reasons: BTreeMap<String, u64> = BTreeMap::new();
-    let mut total_gain = 0u64;
+    let mut rule_gain_sum = 0u64;
     let mut accepted = 0u64;
     for v in &verdicts {
         let line = serde_json::to_string(v).map_err(|e| format!("verdict 직렬화 실패: {e}"))?;
-        writeln!(vf, "{line}").map_err(|e| format!("verdict 쓰기 실패: {e}"))?;
+        verdict_buf.push_str(&line);
+        verdict_buf.push('\n');
         if v.ok {
             accepted += 1;
-            total_gain = total_gain.saturating_add(v.gain);
+            rule_gain_sum = rule_gain_sum.saturating_add(v.gain);
         } else if let Some(why) = &v.why {
             *reject_reasons.entry(why.clone()).or_insert(0) += 1;
         }
     }
-    vf.sync_data()
-        .map_err(|e| format!("verdict 동기화 실패: {e}"))?;
-
-    println!(
-        "[klaw-kb gate] 실패 문장 {}종, 후보 {}건, 채택 {}건(명사 {}·치환 {}), 새로 읽힌 건수(가중합) {}, 탈락 사유: {:?}",
-        failures.len(),
-        verdicts.len(),
-        accepted,
-        table.nouns.len(),
-        table.substitutions.len(),
-        total_gain,
-        reject_reasons
-    );
 
     if let Some(out_json) = opts.get("accept") {
         if table.nouns.is_empty() && table.substitutions.is_empty() {
-            // 0건 채택으로 기존 규칙 표를 빈 표로 바꾸지 않는다 (#756).
             return Err(format!(
-                "채택 규칙이 0건이라 규칙 표를 쓰지 않았습니다(기존 표 유지): {out_json}"
+                "채택 규칙이 0건이라 규칙 표와 판정 기록을 갱신하지 않았습니다(기존 표 유지): {out_json}"
             ));
-        }
-        let out_path = Path::new(out_json);
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("출력 상위 디렉터리 생성 실패: {e}"))?;
-            }
         }
         let data = serde_json::to_string_pretty(&table)
             .map_err(|e| format!("규칙 표 직렬화 실패: {e}"))?;
-        let tmp = format!("{out_json}.{}.tmp", std::process::id());
-        fs::write(&tmp, format!("{data}\n")).map_err(|e| format!("임시 파일 쓰기 실패: {e}"))?;
-        fs::rename(&tmp, out_path).map_err(|e| format!("규칙 표 교체 실패: {e}"))?;
+        let payload = format!("{data}\n");
+        verify_emitted_table(&table, &payload)?;
+        write_atomic_synced(Path::new(out_json), payload.as_bytes())?;
+        write_atomic_synced(&verdict_path, verdict_buf.as_bytes())?;
+        println!(
+            "[klaw-kb gate] 실패 문장 {}종, 후보 {}건, 채택 {}건(명사 {}·치환 {}), 새로 읽힌 건수(고유 가중합) {}({}종, 규칙별 단순합 {}), 탈락 사유: {:?}",
+            failures.len(),
+            verdicts.len(),
+            accepted,
+            table.nouns.len(),
+            table.substitutions.len(),
+            unique_gain,
+            unique_kinds,
+            rule_gain_sum,
+            reject_reasons
+        );
         println!("[klaw-kb gate] 규칙 표 저장 완료: {out_json}");
+    } else {
+        write_atomic_synced(&verdict_path, verdict_buf.as_bytes())?;
+        println!(
+            "[klaw-kb gate] 실패 문장 {}종, 후보 {}건, 채택 {}건(명사 {}·치환 {}), 새로 읽힌 건수(고유 가중합) {}({}종, 규칙별 단순합 {}), 탈락 사유: {:?}",
+            failures.len(),
+            verdicts.len(),
+            accepted,
+            table.nouns.len(),
+            table.substitutions.len(),
+            unique_gain,
+            unique_kinds,
+            rule_gain_sum,
+            reject_reasons
+        );
     }
     Ok(())
 }
@@ -691,6 +792,11 @@ fn main() -> ExitCode {
     if matches!(cmd, "-h" | "--help") {
         usage();
         return ExitCode::SUCCESS;
+    }
+    if !is_known_command(cmd) {
+        eprintln!("[klaw-kb] 오류: 알 수 없는 명령: {cmd}");
+        usage();
+        return ExitCode::from(2);
     }
     let (opts, flags) = match parse_args(cmd, &args[1..]) {
         Ok(v) => v,
@@ -793,8 +899,7 @@ mod tests {
                 skipped: BTreeMap::new(),
             })
         })
-        .err()
-        .expect("반복 페이지는 오류여야 한다");
+        .expect_err("반복 페이지는 오류여야 한다");
         assert!(err.contains("같은 페이지가 반복"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -814,8 +919,7 @@ mod tests {
             }),
             _ => Err("뒷페이지 조회 실패".to_string()),
         })
-        .err()
-        .expect("뒷페이지 실패는 오류여야 한다");
+        .expect_err("뒷페이지 실패는 오류여야 한다");
         assert!(err.contains("뒷페이지"), "{err}");
         let p = store.path(file);
         let body = fs::read_to_string(&p).unwrap_or_default();
@@ -863,8 +967,7 @@ mod tests {
                 skipped: BTreeMap::new(),
             })
         })
-        .err()
-        .expect("총건수에 못 미치는 짧은 페이지는 오류여야 한다");
+        .expect_err("총건수에 못 미치는 짧은 페이지는 오류여야 한다");
         assert!(err.contains("총건수(250)"), "{err}");
         assert!(err.contains("70"), "받은 행 수를 밝힌다: {err}");
         assert_eq!(calls, 2);
@@ -884,8 +987,7 @@ mod tests {
                 skipped: BTreeMap::new(),
             })
         })
-        .err()
-        .expect("후속 페이지 total 누락이 총건수 검사를 우회하면 안 된다");
+        .expect_err("후속 페이지 total 누락이 총건수 검사를 우회하면 안 된다");
         assert!(err.contains("총건수(250)"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
