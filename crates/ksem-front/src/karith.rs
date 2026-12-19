@@ -31,7 +31,10 @@ static DIGDOT_END: LazyLock<Regex> = LazyLock::new(|| re(r"\d\.$"));
 static UNWRAP1: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=[가-힣])│\s*│(?=[가-힣])"));
 static UNWRAP2: LazyLock<Regex> = LazyLock::new(|| re(r"\s*│\s*│\s*"));
 static NOT_ARITH: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한다|말한다|본다|같다|이다)\s*$"));
-static ARITH_SYM: LazyLock<Regex> = LazyLock::new(|| re(r"[＋+×÷Ｘ]"));
+static ARITH_SYM: LazyLock<Regex> = LazyLock::new(|| re(r"[＋+×÷Ｘ*]"));
+static ARITH_SLASH: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:\d|⟦E\d+⟧|[A-Za-z)\]）])\s*/\s*(?:\d|⟦E\d+⟧|[A-Za-z(\[（])")
+});
 static ARITH_MINUS: LazyLock<Regex> = LazyLock::new(|| re(
     r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)|(?<=[가-힣)\]}）⟧])-(?=[가-힣0-9(\[{（⟦])|(?<=[A-Za-z)\]}）⟧])-(?=[A-Za-z(\[{（⟦])",
 ));
@@ -96,17 +99,25 @@ fn fraction(s: &str) -> Result<BigRational, ()> {
 }
 
 fn small(t: &str) -> Result<BigRational, ()> {
+    if t.is_empty() {
+        return Err(());
+    }
     let mut v = BigRational::zero();
     let mut num = String::new();
+    let mut last_rank = 4u32;
     for ch in t.chars() {
         if decimal_value(ch).is_some() || ch == '.' {
             num.push(ch);
-        } else if let Some(m) = match ch {
-            '천' => Some(1000),
-            '백' => Some(100),
-            '십' => Some(10),
+        } else if let Some((m, rank)) = match ch {
+            '천' => Some((1000, 3)),
+            '백' => Some((100, 2)),
+            '십' => Some((10, 1)),
             _ => None,
         } {
+            if rank >= last_rank {
+                return Err(());
+            }
+            last_rank = rank;
             let base = if num.is_empty() { BigRational::one() } else { fraction(&num)? };
             v += base * BigRational::from_integer(BigInt::from(m));
             num.clear();
@@ -117,14 +128,55 @@ fn small(t: &str) -> Result<BigRational, ()> {
     Ok(v + if num.is_empty() { BigRational::zero() } else { fraction(&num)? })
 }
 
+fn has_valid_commas(compact: &str) -> bool {
+    if !compact.contains(',') {
+        return true;
+    }
+    let bytes = compact.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || bytes[i] == b',' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
+                i += 1;
+            }
+            let seg = &compact[start..i];
+            if seg.contains(',') {
+                let mut groups = seg.split(',');
+                let Some(first) = groups.next() else {
+                    return false;
+                };
+                if !(1..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                for g in groups {
+                    if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 /// `ktax.krw(s)`: 한국어 금액 → 원(정수). ValueError 는 Err.
 pub fn krw(s: &str) -> Result<BigInt, ()> {
-    let mut s: String = s.chars().filter(|&c| !is_space(c) && c != ',').collect();
+    let compact: String = s.chars().filter(|&c| !is_space(c)).collect();
+    if compact.is_empty() || !has_valid_commas(&compact) {
+        return Err(());
+    }
+    let mut s: String = compact.chars().filter(|&c| c != ',').collect();
     let mut total = BigRational::zero();
     for (unit, exp) in [("조", 12u32), ("억", 8), ("만", 4)] {
         if let Some(i) = s.find(unit) {
             let head = s[..i].to_string();
             s = s[i + unit.len()..].to_string();
+            if head.is_empty() && !total.is_zero() {
+                return Err(());
+            }
             let h = if head.is_empty() { BigRational::one() } else { small(&head)? };
             total += h * BigRational::from_integer(BigInt::from(10u32).pow(exp));
         }
@@ -159,7 +211,11 @@ pub fn number(s: &str) -> Option<V> {
         return Some(num_v(&q, "rate"));
     }
     if let Some(m) = py::search(&WON_FULL, &s) {
-        return match krw(m.get(1).unwrap().as_str()) {
+        let inner = m.get(1).unwrap().as_str();
+        if matches!(inner, "만" | "억" | "조") {
+            return None;
+        }
+        return match krw(inner) {
             Ok(v) => Some(num_v(&BigRational::from_integer(v), "won")),
             Err(()) => None,
         };
@@ -541,7 +597,7 @@ pub fn is_arith(body: &str) -> bool {
     if py::is_match(&NOT_ARITH, body) {
         return false;
     }
-    if py::is_match(&ARITH_SYM, body) {
+    if py::is_match(&ARITH_SYM, body) || py::is_match(&ARITH_SLASH, body) {
         return true;
     }
     // ARITH_MINUS 는 빼기 글자 없이는 맞지 않는다(뒤보기라 느린 정규식을 건너뜀, 결과 같음).
@@ -825,5 +881,30 @@ mod tests {
         let V::Dict(entries) = &ps[0] else { panic!("expected dict") };
         let got_expr = entries.iter().find(|(k, _)| k == "expr").map(|(_, v)| v);
         assert_eq!(got_expr, Some(&expected));
+    }
+
+    #[test]
+    fn issue_5_karith_unit_comma_and_mul_div_controls() {
+        // 음성 대조 (INV-02/INV-10): 중복·역전 단위, 빈 입력, 잘못된 쉼표 자릿수, 수 없는 단독 원 단위는 거부한다.
+        for bad in ["", ",,", "십십", "십백", "1십2십", "1천1천", "1,,000", "1,2,3", ",100", "100,", "조억만"] {
+            assert!(krw(bad).is_err(), "손상 금액이 통과함: {bad:?}");
+        }
+        assert_eq!(number("만원"), None);
+        assert_eq!(number("억원"), None);
+        assert_eq!(number("조원"), None);
+        assert!(!is_arith("갑/을"));
+        assert!(!is_arith("시/군/구"));
+        assert!(!is_arith("1+2이다"));
+
+        // 양성 대조: 정상 금액·비율·곱셈/나눗셈 산술식은 보존한다.
+        assert_eq!(krw("1,000").unwrap(), BigInt::from(1000));
+        assert_eq!(krw("12,345만").unwrap(), BigInt::from(123_450_000i64));
+        assert_eq!(krw("1.5만").unwrap(), BigInt::from(15_000));
+        assert_eq!(number("1만원"), Some(V::List(vec![V::s("num"), V::i(10_000), V::i(1), V::s("won")])));
+        assert_eq!(number("십만원"), Some(V::List(vec![V::s("num"), V::i(100_000), V::i(1), V::s("won")])));
+        assert_eq!(number("만분의 5"), Some(V::List(vec![V::s("num"), V::i(1), V::i(2_000), V::s("rate")])));
+        assert!(is_arith("2*3"));
+        assert!(is_arith("2/3"));
+        assert!(is_arith("⟦E0⟧/100"));
     }
 }
