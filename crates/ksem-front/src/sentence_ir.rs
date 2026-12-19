@@ -1221,6 +1221,7 @@ pub fn read_sentence_ir_jsonl(
 
 /// `--require-all-parsed` 계약: failed·skipped 없이 모든 단위·절이 `ParsedReadings`여야 한다.
 pub fn ensure_all_parsed(report: &SentenceIrReport) -> Result<(), SentenceIrError> {
+    report.validate()?;
     if report.units.failed > 0
         || report.units.skipped > 0
         || report.clauses.failed > 0
@@ -1761,5 +1762,21 @@ mod tests {
         )];
         let (_, rep_live) = parse_ast_units(&live_only).unwrap();
         assert!(ensure_all_parsed(&rep_live).is_ok());
+    }
+
+    #[test]
+    fn ensure_all_parsed_rejects_empty_and_formula_partial_text_is_not_skipped() {
+        // 0건 리포트는 단독 호출 시에도 거부되어야 한다.
+        let empty = SentenceIrReport {
+            units: Conservation { input: 0, ok: 0, failed: 0, skipped: 0 },
+            clauses: Conservation { input: 0, ok: 0, failed: 0, skipped: 0 },
+        };
+        assert!(matches!(ensure_all_parsed(&empty), Err(SentenceIrError::EmptyStream)));
+
+        // 부분 포함 규범 텍스트는 스킵되지 않아야 한다.
+        let u_norm = mk_unit("제1조", Some(1), Some("1"), None, "[수식]에 따라 산정한다.", live_envelope());
+        let (rows, rep) = parse_ast_units(&[u_norm]).unwrap();
+        assert_eq!(rep.units.skipped, 0);
+        assert!(!matches!(rows[0], ClauseParseResult::SkippedByEnvelope { .. }));
     }
 }

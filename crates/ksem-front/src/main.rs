@@ -213,7 +213,7 @@ impl AtomicFileSink {
             .map_err(|e| format!("출력 fsync 실패: {e}"))?;
         drop(file);
 
-        // `create` 이후 교체 구간에 링크·디바이스로 바뀐 경우까지 막기 위해 rename 직전에 다시 확인한다.
+        // `create` 이후 링크·디바이스로 바뀐 경우를 줄이기 위해 rename 직전에 다시 확인한다(TOCTOU 창 축소; 완전 제거는 아님).
         validate_output_target(&self.dst_path)?;
         let tmp = self.tmp_path.take().expect("tmp_path active");
         if let Err(e) = std::fs::rename(&tmp, &self.dst_path) {
