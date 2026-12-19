@@ -29,7 +29,7 @@ pub use lexer::clean;
 pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
 pub use py::V;
 pub use sentence_ir::{
-    emit_sentence_ir_stream, parse_ast_unit_with_table, parse_ast_units,
+    emit_sentence_ir_stream, ensure_all_parsed, parse_ast_unit_with_table, parse_ast_units,
     parse_ast_units_with_table, read_ast_units_jsonl, read_sentence_ir_jsonl,
     verify_sentence_ir_rows, write_sentence_ir_jsonl, SentenceIrError, SentenceIrReport,
     AST_SCHEMA_ID, SENTENCE_IR_PRODUCER, SENTENCE_IR_SCHEMA_ID,

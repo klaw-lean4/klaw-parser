@@ -142,8 +142,58 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-check-") as tmp:
         print("ERROR: truncated sentence_ir stream unexpectedly exited 0", file=sys.stderr)
         sys.exit(1)
 
+    # Positive control: item unit with [수식] only is skipped as non_normative_formula_or_table
+    formula_unit = {
+        "coord": [doc, "제1조", 1, "1", None],
+        "heading": None,
+        "text": "[수식]",
+        "envelope": env,
+    }
+    formula_payload = (
+        json.dumps({"schema_id": "klaw.spec.v1.ast", "producer": "check.sh", "expected_rows": 1}, ensure_ascii=False)
+        + "\n"
+        + json.dumps(formula_unit, ensure_ascii=False)
+        + "\n"
+    )
+    formula = subprocess.run([bin_path, "sentence-ir"], input=formula_payload, text=True, capture_output=True)
+    if formula.returncode != 0:
+        print("ERROR: item [수식] unit unexpectedly failed", file=sys.stderr)
+        sys.exit(1)
+    formula_rows = [json.loads(l) for l in formula.stdout.splitlines()[1:]]
+    if (
+        len(formula_rows) != 1
+        or formula_rows[0].get("status") != "skipped_by_envelope"
+        or formula_rows[0].get("envelope_reason") != "non_normative_formula_or_table"
+    ):
+        print(f"ERROR: item [수식] unit not skipped as expected: {formula_rows}", file=sys.stderr)
+        sys.exit(1)
+
+    # Positive/negative control: skipped-only stream passes by default but --require-all-parsed rejects it
+    skipped_env = dict(env)
+    skipped_env["lifecycle"] = "deleted"
+    skip_unit = json.loads(ast_lines[1])
+    skip_unit["envelope"] = skipped_env
+    skip_payload = (
+        json.dumps({"schema_id": "klaw.spec.v1.ast", "producer": "check.sh", "expected_rows": 1}, ensure_ascii=False)
+        + "\n"
+        + json.dumps(skip_unit, ensure_ascii=False)
+        + "\n"
+    )
+    skip_ok = subprocess.run([bin_path, "sentence-ir"], input=skip_payload, text=True, capture_output=True)
+    if skip_ok.returncode != 0:
+        print("ERROR: skipped-only stream unexpectedly failed without --require-all-parsed", file=sys.stderr)
+        sys.exit(1)
+    skip_strict = subprocess.run(
+        [bin_path, "sentence-ir", "--require-all-parsed"], input=skip_payload, text=True, capture_output=True
+    )
+    if skip_strict.returncode == 0:
+        print("ERROR: skipped-only stream unexpectedly exited 0 under --require-all-parsed", file=sys.stderr)
+        sys.exit(1)
+
 print(
-    f"sentence_ir.v1 conservation: units {u['ok']}/{u['input']} OK, clauses {c['ok']}/{c['input']} OK (truncated negative control exit={neg.returncode})"
+    f"sentence_ir.v1 conservation: units {u['ok']}/{u['input']} OK, clauses {c['ok']}/{c['input']} OK "
+    f"(truncated negative control exit={neg.returncode}, item-[수식] skip={formula_rows[0].get('envelope_reason')}, "
+    f"require-all-parsed skipped exit={skip_strict.returncode})"
 )
 PY
 
