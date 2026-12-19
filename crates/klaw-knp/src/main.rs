@@ -34,6 +34,9 @@ const MAX_WINDOW: usize = 1_048_576;
 const PREALLOC: usize = 4096;
 /// 입력 JSONL 한 줄의 원시 바이트 상한(1 MiB). 개행 없는 거대 입력 한 줄이 메모리를 고갈시키지 않게 막는다(#11).
 const MAX_LINE_BYTES: usize = 1_048_576;
+/// 배치 하나에 쌓는 입력 바이트 합의 목표 상한(16 MiB). 줄당 상한만 있으면 기본 `--window 4096` 에서
+/// 배치 하나가 최대 약 4 GiB 가 되어 메모리를 고갈시킨다. 배치 경계는 줄 수와 이 상한 중 먼저 닿는 쪽이다.
+const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 const KNOWN_FLAGS: &[&str] = &[
     "texts",
@@ -309,7 +312,9 @@ impl Sink {
 
     /// 산출물 여럿을 한꺼번에 확정한다. 파일 산출물은 기존 대상을 백업 이름으로 옮긴 뒤
     /// 임시 파일을 제자리에 놓고, 하나라도 실패하면 놓은 것을 치우고 백업을 되돌려
-    /// 한쪽만 새 산출물로 바뀐 부분 교체를 남기지 않는다. 표준 출력은 되돌릴 수 없어 마지막에 비운다.
+    /// 한쪽만 새 산출물로 바뀐 부분 교체를 남기지 않는다. 표준 출력 등 비임시 스트림은
+    /// 백업을 지우기 전에 먼저 비우고, 거기서 실패하면 놓았던 파일 산출물까지 백업으로
+    /// 되돌린다(이미 나간 스트림 출력은 되돌릴 수 없다).
     /// 대상 경로가 서로 다름은 호출부(`check_paths`)가 보장한다.
     fn commit_all(mut sinks: Vec<Sink>) -> Result<(), String> {
         // 파일 산출물부터 비우고 닫는다. 실패하면 아직 아무것도 바꾸지 않은 상태다.
@@ -414,7 +419,12 @@ impl Sink {
             return Err(err);
         }
         for bak in backups.into_iter().flatten() {
-            let _ = std::fs::remove_file(&bak);
+            if let Err(e) = std::fs::remove_file(&bak) {
+                eprintln!(
+                    "[주의] 백업 파일을 지우지 못했습니다: {} ({e})",
+                    bak.display()
+                );
+            }
         }
         for s in sinks.iter_mut() {
             s.tmp = None;
@@ -464,6 +474,10 @@ fn args_utf8() -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// 줄 하나를 상한(`max_bytes`) 안에서 읽는다. 상한은 줄 내용 바이트 기준으로, 줄바꿈(`\n`)과
+/// CRLF 의 `\r` 은 내용 길이에 세지 않는다(정확히 상한 길이인 줄에 CRLF 가 붙어도 받는다).
+/// `\r` 은 바로 뒤에 `\n` 이 올 때만 지우며, 개행 없는 마지막 줄 끝의 `\r` 는 기존
+/// `BufRead::lines()` 처럼 내용으로 남긴다.
 fn read_bounded_line<B: BufRead>(
     rd: &mut B,
     buf: &mut Vec<u8>,
@@ -482,16 +496,28 @@ fn read_bounded_line<B: BufRead>(
             break;
         }
         if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(nl_pos) > max_bytes {
+            // `\r\n` 은 줄바꿈 두 바이트로 보고 내용에서 뺀다. `\r` 과 `\n` 이 fill_buf 경계로
+            // 나뉜 경우(`nl_pos == 0`)에는 buf 끝의 `\r` 이 그 짝이다.
+            let mut seg = &available[0..nl_pos];
+            if seg.last() == Some(&b'\r') {
+                seg = &seg[..seg.len() - 1];
+            }
+            let pop_buf_cr = nl_pos == 0 && buf.last() == Some(&b'\r');
+            let content_len = buf.len() - usize::from(pop_buf_cr) + seg.len();
+            if content_len > max_bytes {
                 return Err(format!(
                     "texts 줄 {lineno}: 줄 길이가 상한({max_bytes} 바이트)을 넘었습니다"
                 ));
             }
-            buf.extend_from_slice(&available[0..nl_pos]);
+            if pop_buf_cr {
+                buf.pop();
+            }
+            buf.extend_from_slice(seg);
             rd.consume(nl_pos + 1);
             break;
         }
-        if buf.len().saturating_add(available.len()) > max_bytes {
+        // 아직 줄바꿈을 못 봤다. 끝의 `\r` 하나는 다음 덩이의 `\n` 과 짝일 수 있어 상한 + 1 까지 받는다.
+        if buf.len().saturating_add(available.len()) > max_bytes.saturating_add(1) {
             return Err(format!(
                 "texts 줄 {lineno}: 줄 길이가 상한({max_bytes} 바이트)을 넘었습니다"
             ));
@@ -500,8 +526,11 @@ fn read_bounded_line<B: BufRead>(
         let consumed = available.len();
         rd.consume(consumed);
     }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
+    // 개행 없이 끝난 마지막 줄은 `\r` 도 내용이다(기존 Lines 와 같은 규칙).
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "texts 줄 {lineno}: 줄 길이가 상한({max_bytes} 바이트)을 넘었습니다"
+        ));
     }
     String::from_utf8(std::mem::take(buf))
         .map(Some)
@@ -515,7 +544,19 @@ fn read_batch<B: BufRead>(
     window: usize,
     cmd: &str,
 ) -> Result<Vec<String>, String> {
+    read_batch_with_limit(rd, raw_buf, lineno, window, cmd, MAX_BATCH_BYTES)
+}
+
+fn read_batch_with_limit<B: BufRead>(
+    rd: &mut B,
+    raw_buf: &mut Vec<u8>,
+    lineno: &mut usize,
+    window: usize,
+    cmd: &str,
+    max_batch_bytes: usize,
+) -> Result<Vec<String>, String> {
     let mut batch: Vec<String> = Vec::with_capacity(window.min(PREALLOC));
+    let mut batch_bytes = 0usize;
     while batch.len() < window {
         let next_no = *lineno + 1;
         let Some(l) = read_bounded_line(rd, raw_buf, MAX_LINE_BYTES, next_no)? else {
@@ -529,12 +570,16 @@ fn read_batch<B: BufRead>(
                 *lineno
             ));
         }
+        batch_bytes = batch_bytes.saturating_add(l.len());
         if cmd == "bodies" {
             batch.push(l);
         } else {
             let text = serde_json::from_str::<String>(&l)
                 .map_err(|e| format!("texts 줄 {}: JSON 문자열이 아님: {e}", *lineno))?;
             batch.push(text);
+        }
+        if batch_bytes >= max_batch_bytes {
+            break;
         }
     }
     Ok(batch)
@@ -637,8 +682,10 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("bodies 줄 {line}: {e}"))
                 })
                 .collect();
-            for r in res {
-                out.write_line(&r?)?;
+            // 이 배치에서 실패한 줄이 있으면 아무 줄도 내보내지 않는다(배치 안 부분 출력 방지).
+            let rows: Result<Vec<String>, String> = res.into_iter().collect();
+            for row in rows? {
+                out.write_line(&row)?;
             }
             batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
             continue;
@@ -666,8 +713,9 @@ fn run() -> Result<(), String> {
                     serde_json::to_string(&v).map_err(|e| format!("tokens 줄 {line}: {e}"))
                 })
                 .collect();
-            for r in res {
-                out.write_line(&r?)?;
+            let rows: Result<Vec<String>, String> = res.into_iter().collect();
+            for row in rows? {
+                out.write_line(&row)?;
             }
             batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
             continue;
@@ -1135,5 +1183,45 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .starts_with("KLW_KNP_STORE_"));
+    }
+
+    #[test]
+    fn read_bounded_line_crlf_boundary_and_batch_byte_cap() {
+        // 1) 정확히 상한 길이인 내용에 CRLF 가 붙어도 받고, \r 은 내용에서 빠진다(음성: 상한+1 은 거부).
+        let exact = "a".repeat(8);
+        let crlf = format!("{exact}\r\n");
+        let mut rd = std::io::Cursor::new(crlf.clone().into_bytes());
+        let mut buf = Vec::new();
+        let got = read_bounded_line(&mut rd, &mut buf, 8, 1).unwrap();
+        assert_eq!(got.as_deref(), Some(exact.as_str()));
+        // fill_buf 경계가 \r 과 \n 사이에 걸려도 같다.
+        let mut small = BufReader::with_capacity(1, std::io::Cursor::new(crlf.into_bytes()));
+        let got_split = read_bounded_line(&mut small, &mut buf, 8, 1).unwrap();
+        assert_eq!(got_split.as_deref(), Some(exact.as_str()));
+        // 개행 없이 끝난 마지막 줄의 끝 \r 은 기존 Lines 처럼 내용으로 남는다.
+        let mut last = std::io::Cursor::new(format!("{exact}\r").into_bytes());
+        let got_last = read_bounded_line(&mut last, &mut buf, 9, 1).unwrap();
+        assert_eq!(got_last.as_deref(), Some(format!("{exact}\r").as_str()));
+        // 상한+1 내용은 거부한다.
+        let too_long = format!("\"{}\"\n", "a".repeat(8));
+        let mut bad = std::io::Cursor::new(too_long.into_bytes());
+        assert!(read_bounded_line(&mut bad, &mut buf, 9, 1).is_err());
+
+        // 2) 배치 총량 상한: 줄당 상한보다 작아도 누적 바이트가 목표를 넘으면 배치를 끊는다.
+        let rows = ["\"aaaaaaaaaa\"", "\"bbbbbbbbbb\"", "\"cccccccccc\""];
+        let input = rows.join("\n") + "\n";
+        let mut rd = std::io::Cursor::new(input.into_bytes());
+        let mut lineno = 0usize;
+        // 한 줄 12 바이트(따옴표 포함) · 목표 20 → 둘째 줄까지(24) 쌓고 끊는다.
+        let first =
+            read_batch_with_limit(&mut rd, &mut buf, &mut lineno, 4096, "table", 20).unwrap();
+        assert_eq!(
+            first,
+            vec!["aaaaaaaaaa".to_string(), "bbbbbbbbbb".to_string()]
+        );
+        let second =
+            read_batch_with_limit(&mut rd, &mut buf, &mut lineno, 4096, "table", 20).unwrap();
+        assert_eq!(second, vec!["cccccccccc".to_string()]);
+        assert_eq!(lineno, 3);
     }
 }

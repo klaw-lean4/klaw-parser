@@ -537,28 +537,242 @@ fn is_word_char(c: char) -> bool {
     !is_space(c)
         && ((c.is_alphabetic() && !('\u{2160}'..='\u{2188}').contains(&c))
             || is_decimal(c)
-            || matches!(c, '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{00BC}'..='\u{00BE}')
+            || matches!(
+                c,
+                '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{00BC}'..='\u{00BE}'
+            )
             || c == '·'
             || c == 'ㆍ')
 }
 
+/// 결합 표시(Unicode Mn/Me) 범위. kiwi 가 토큰 표기에 남기지 않는 결합 표시를 토큰 덮음 검사와
+/// 캐시 단위 대조가 같은 술어로 요구하도록 주요 문자권의 조합 문자 블록과 변이 선택자를 모두 담는다.
+/// 빠진 결합 표시가 있으면 본문에서 조용히 사라져 단위 열과 대조가 통과한다(INV-02·INV-05).
 fn is_combining_mark(c: char) -> bool {
     matches!(
         c,
         '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{0711}'
+            | '\u{0730}'..='\u{074A}'
+            | '\u{07A6}'..='\u{07B0}'
+            | '\u{07EB}'..='\u{07F3}'
+            | '\u{0816}'..='\u{0819}'
+            | '\u{081B}'..='\u{0823}'
+            | '\u{0825}'..='\u{0827}'
+            | '\u{0829}'..='\u{082D}'
+            | '\u{0859}'..='\u{085B}'
+            | '\u{08CA}'..='\u{08E1}'
+            | '\u{08E3}'..='\u{0902}'
+            | '\u{093A}'..='\u{093C}'
+            | '\u{0941}'..='\u{0948}'
+            | '\u{094D}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0981}'
+            | '\u{09BC}'
+            | '\u{09C1}'..='\u{09C4}'
+            | '\u{09CD}'
+            | '\u{09E2}'..='\u{09E3}'
+            | '\u{09FE}'
+            | '\u{0A01}'..='\u{0A02}'
+            | '\u{0A3C}'
+            | '\u{0A41}'..='\u{0A42}'
+            | '\u{0A47}'..='\u{0A48}'
+            | '\u{0A4B}'..='\u{0A4D}'
+            | '\u{0A51}'
+            | '\u{0A70}'..='\u{0A71}'
+            | '\u{0A75}'
+            | '\u{0A81}'..='\u{0A82}'
+            | '\u{0ABC}'
+            | '\u{0AC1}'..='\u{0AC5}'
+            | '\u{0AC7}'..='\u{0AC8}'
+            | '\u{0ACD}'
+            | '\u{0AE2}'..='\u{0AE3}'
+            | '\u{0AFA}'..='\u{0AFF}'
+            | '\u{0B01}'
+            | '\u{0B3C}'
+            | '\u{0B3F}'
+            | '\u{0B41}'..='\u{0B44}'
+            | '\u{0B4D}'
+            | '\u{0B55}'..='\u{0B56}'
+            | '\u{0B62}'..='\u{0B63}'
+            | '\u{0B82}'
+            | '\u{0BC0}'
+            | '\u{0BCD}'
+            | '\u{0C00}'
+            | '\u{0C04}'
+            | '\u{0C3C}'
+            | '\u{0C3E}'..='\u{0C40}'
+            | '\u{0C46}'..='\u{0C48}'
+            | '\u{0C4A}'..='\u{0C4D}'
+            | '\u{0C55}'..='\u{0C56}'
+            | '\u{0C62}'..='\u{0C63}'
+            | '\u{0C81}'
+            | '\u{0CBC}'
+            | '\u{0CBF}'
+            | '\u{0CC6}'
+            | '\u{0CCC}'..='\u{0CCD}'
+            | '\u{0CE2}'..='\u{0CE3}'
+            | '\u{0D00}'..='\u{0D01}'
+            | '\u{0D3B}'..='\u{0D3C}'
+            | '\u{0D41}'..='\u{0D44}'
+            | '\u{0D4D}'
+            | '\u{0D62}'..='\u{0D63}'
+            | '\u{0D81}'
+            | '\u{0DCA}'
+            | '\u{0DD2}'..='\u{0DD4}'
+            | '\u{0DD6}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{0EB1}'
+            | '\u{0EB4}'..='\u{0EBC}'
+            | '\u{0EC8}'..='\u{0ECD}'
+            | '\u{0F18}'..='\u{0F19}'
+            | '\u{0F35}'
+            | '\u{0F37}'
+            | '\u{0F39}'
+            | '\u{0F71}'..='\u{0F7E}'
+            | '\u{0F80}'..='\u{0F84}'
+            | '\u{0F86}'..='\u{0F87}'
+            | '\u{0F8D}'..='\u{0F97}'
+            | '\u{0F99}'..='\u{0FBC}'
+            | '\u{0FC6}'
+            | '\u{102D}'..='\u{1030}'
+            | '\u{1032}'..='\u{1037}'
+            | '\u{1039}'..='\u{103A}'
+            | '\u{103D}'..='\u{103E}'
+            | '\u{1058}'..='\u{1059}'
+            | '\u{105E}'..='\u{1060}'
+            | '\u{1071}'..='\u{1074}'
+            | '\u{1082}'
+            | '\u{1085}'..='\u{1086}'
+            | '\u{108D}'
+            | '\u{109D}'
+            | '\u{135D}'..='\u{135F}'
+            | '\u{1712}'..='\u{1714}'
+            | '\u{1732}'..='\u{1733}'
+            | '\u{1752}'..='\u{1753}'
+            | '\u{1772}'..='\u{1773}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{17B7}'..='\u{17BD}'
+            | '\u{17C6}'
+            | '\u{17C9}'..='\u{17D3}'
+            | '\u{17DD}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{180F}'
+            | '\u{1885}'..='\u{1886}'
+            | '\u{18A9}'
+            | '\u{1920}'..='\u{1922}'
+            | '\u{1927}'..='\u{1928}'
+            | '\u{1932}'
+            | '\u{1939}'..='\u{193B}'
+            | '\u{1A17}'..='\u{1A18}'
+            | '\u{1A1B}'
+            | '\u{1A56}'
+            | '\u{1A58}'..='\u{1A5E}'
+            | '\u{1A60}'
+            | '\u{1A62}'
+            | '\u{1A65}'..='\u{1A6C}'
+            | '\u{1A73}'..='\u{1A7C}'
+            | '\u{1A7F}'
+            | '\u{1AB0}'..='\u{1ACE}'
+            | '\u{1B00}'..='\u{1B03}'
+            | '\u{1B34}'
+            | '\u{1B36}'..='\u{1B3A}'
+            | '\u{1B3C}'
+            | '\u{1B42}'
+            | '\u{1B6B}'..='\u{1B73}'
+            | '\u{1B80}'..='\u{1B81}'
+            | '\u{1BA2}'..='\u{1BA5}'
+            | '\u{1BA8}'..='\u{1BA9}'
+            | '\u{1BAB}'..='\u{1BAD}'
+            | '\u{1BE6}'
+            | '\u{1BE8}'..='\u{1BE9}'
+            | '\u{1BED}'
+            | '\u{1BEF}'..='\u{1BF1}'
+            | '\u{1C2C}'..='\u{1C33}'
+            | '\u{1C36}'..='\u{1C37}'
+            | '\u{1CD0}'..='\u{1CD2}'
+            | '\u{1CD4}'..='\u{1CE0}'
+            | '\u{1CE2}'..='\u{1CE8}'
+            | '\u{1CED}'
+            | '\u{1CF4}'
+            | '\u{1CF8}'..='\u{1CF9}'
             | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
+            | '\u{20D0}'..='\u{20F0}'
+            | '\u{2CEF}'..='\u{2CF1}'
+            | '\u{2D7F}'
+            | '\u{2DE0}'..='\u{2DFF}'
             | '\u{302A}'..='\u{302F}'
             | '\u{3099}'..='\u{309A}'
+            | '\u{A66F}'..='\u{A672}'
+            | '\u{A674}'..='\u{A67D}'
+            | '\u{A69E}'..='\u{A69F}'
+            | '\u{A6F0}'..='\u{A6F1}'
+            | '\u{A802}'
+            | '\u{A806}'
+            | '\u{A80B}'
+            | '\u{A825}'..='\u{A826}'
+            | '\u{A82C}'
+            | '\u{A8C4}'..='\u{A8C5}'
+            | '\u{A8E0}'..='\u{A8F1}'
+            | '\u{A8FF}'
+            | '\u{A926}'..='\u{A92D}'
+            | '\u{A947}'..='\u{A951}'
+            | '\u{A980}'..='\u{A982}'
+            | '\u{A9B3}'
+            | '\u{A9B6}'..='\u{A9B9}'
+            | '\u{A9BC}'..='\u{A9BD}'
+            | '\u{A9E5}'
+            | '\u{AA29}'..='\u{AA2E}'
+            | '\u{AA31}'..='\u{AA32}'
+            | '\u{AA35}'..='\u{AA36}'
+            | '\u{AA43}'
+            | '\u{AA4C}'
+            | '\u{AA7C}'
+            | '\u{AAB0}'
+            | '\u{AAB2}'..='\u{AAB4}'
+            | '\u{AAB7}'..='\u{AAB8}'
+            | '\u{AABE}'..='\u{AABF}'
+            | '\u{AAC1}'
+            | '\u{AAEC}'..='\u{AAED}'
+            | '\u{AAF6}'
+            | '\u{ABE5}'
+            | '\u{ABE8}'
+            | '\u{ABED}'
+            | '\u{FB1E}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FE20}'..='\u{FE2F}'
+            | '\u{101FD}'
+            | '\u{102E0}'
+            | '\u{10376}'..='\u{1037A}'
+            | '\u{1D167}'..='\u{1D169}'
+            | '\u{1D17B}'..='\u{1D182}'
+            | '\u{1D185}'..='\u{1D18B}'
+            | '\u{1D1AA}'..='\u{1D1AD}'
+            | '\u{1D242}'..='\u{1D244}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
 fn needs_token_cover(c: char) -> bool {
     is_word_char(c)
         || c == '_'
-        || matches!(c, '\u{2070}'..='\u{209F}' | '\u{2150}'..='\u{215E}')
+        || matches!(c, '\u{2070}'..='\u{209F}' | '\u{2150}'..='\u{215F}' | '\u{2189}')
         || is_combining_mark(c)
 }
 
@@ -590,8 +804,9 @@ fn push_composed(dst: &mut String, s: &str) {
 /// 반드시 담아야 하는 글자가 어떤 토큰에도 덮이지 않으면 오류다(빠진 토큰이 조용히 단위 열에서
 /// 사라지는 경로, #815).
 ///
-/// 덮임을 요구하는 글자는 단위 표기 대조가 보는 글자와 같다(글자·십진 숫자, `·`·`ㆍ`). 공백과 기호는
-/// 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
+/// 덮임을 요구하는 글자는 `needs_token_cover`(글자·십진 숫자·`·`·`ㆍ`, 위첨자·아래첨자·분수,
+/// `_`, 결합 표시·변이 선택자)로, 캐시 단위 대조 `units_match_body` 가 거르는 글자와 같은 술어를
+/// 쓴다. 공백과 기호는 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
 fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Result<(), String> {
     let cs: Vec<char> = body.chars().collect();
     let blen = cs.len();
@@ -1469,9 +1684,14 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
 
 /// 형태소 층 캐시 값을 본문·자리표시자 개수와 대조한다.
 /// 단위를 차례대로 이어 붙인 글자열(자리표시자는 뺐)이 본문의 글자열(자리표시자는 뺐)과 같아야 한다.
-/// 공백과 kiwi 가 버리는 기호(글자·숫자가 아닌 문자)는 빼고 본다.
+/// 공백과 kiwi 가 버리는 기호(글자·숫자가 아닌 문자)는 빼고 보되, 토큰 덮음 검사와 같은
+/// `needs_token_cover`(글자·숫자, `_`, 위/아래첨자·분수, 결합 표시·변이 선택자) 글자는 남긴다.
 /// 함께 보는 것(#815):
 /// - 이 층이 만들 수 없는 단위(빈 표기·동사 V)는 거부한다.
+/// - 단위 종류 열이 생성기가 만들 수 없는 순서(첫 단위 Gen·Cj·Case·Cv, 전부 Case/Adv, 마지막이 N 이
+///   아닌 열, Gen·Case 의 표면 불일치, Gen/Cj/Det/Vetm 뒤에 관형격·조사·접속이 오는 열)이면 거부한다.
+///   반대로 부사어·조사의 표면과 종류가 모두 문법적으로 가능한 오염 열(예: 관형사처럼 보이는
+///   표기를 Adv 로 적은 열)은 표면 글자 검사 없이는 구분하지 못하며, 이 대조로 막는 범위는 그 경계까지다.
 /// - 자리표시자 번호는 인용 개수 안에 있어야 하고, 본문에 있는 번호와 단위에 있는 번호의 개수가
 ///   같아야 한다. 범위 밖 번호는 `finish` 가 되돌리지 못해 제어 문자가 든 표기가 결과에 남는다.
 fn valid_unit_kind_sequence(units: &[(K, String)], stripped: &[(String, bool)]) -> bool {
@@ -1493,7 +1713,6 @@ fn valid_unit_kind_sequence(units: &[(K, String)], stripped: &[(String, bool)]) 
         let prev = if i > 0 { Some(units[i - 1].0) } else { None };
         let next = units.get(i + 1).map(|(nk, _)| *nk);
         let has_later_vetm = units[i + 1..].iter().any(|(uk, _)| *uk == K::Vetm);
-        let has_earlier_arg = units[0..i].iter().any(|(uk, _)| matches!(uk, K::Adv | K::Case));
         match k {
             K::V => return false,
             K::N => {}
@@ -1507,17 +1726,20 @@ fn valid_unit_kind_sequence(units: &[(K, String)], stripped: &[(String, bool)]) 
                 }
             }
             K::Cj => {
+                // 생성기는 명사·조사 뒤 접속 표지(JC·CJ·MAG 접속어·쉼표)를 Cj 단위로 낸다.
                 if has_ph
-                    || prev != Some(K::N)
+                    || !matches!(prev, Some(K::N | K::Case | K::Gen))
                     || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None)
                 {
                     return false;
                 }
             }
             K::Case => {
+                // CASE 태그(JKS·JKB 등)는 뒤에 관형형(Vetm)이 없어도 조사로 붙는다(`위원회에서 승인`).
+                // 다만 관형격 `의`·`ㅅ`은 생성 경로가 언제나 Gen 으로 낸다.
                 if has_ph
                     || !matches!(prev, Some(K::N | K::Case))
-                    || !has_later_vetm
+                    || matches!(text.as_str(), "의" | "ㅅ")
                     || text
                         .chars()
                         .any(|c| is_decimal(c) || c.is_ascii_alphabetic() || c == '·' || c == 'ㆍ')
@@ -1526,12 +1748,16 @@ fn valid_unit_kind_sequence(units: &[(K, String)], stripped: &[(String, bool)]) 
                 }
             }
             K::Adv => {
-                if has_ph || !has_later_vetm {
+                // MAG/MAJ 는 관형형 없이도 부사어로 선다(`직접 승인`). 다만 관형격 조사 `의`로 끝나는
+                // 표기는 부사가 아니라 명사+조사이므로 거부한다(`국세청장의`).
+                if has_ph || text.ends_with('의') {
                     return false;
                 }
             }
             K::Cv => {
-                if !has_earlier_arg || !has_later_vetm {
+                // 연결 어미(EC)는 앞에 Adv·Case 가 없어도 붙는다(`승인하고 지명한 사항`). 뒤에
+                // 관형형이 이어지는 활용 단위만 남긴다.
+                if !has_later_vetm {
                     return false;
                 }
             }
@@ -1622,7 +1848,9 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
         push_composed(&mut want_raw, cs[i].encode_utf8(&mut buf));
         i += 1;
     }
-    let want: String = want_raw.chars().filter(|c| is_word_char(*c)).collect();
+    // 덮음 요구 술어(needs_token_cover)를 그대로 쓴다. is_word_char 로만 거르면 `_`·결합 표시·
+    // 기타 위/아래첨자·분수가 본문과 단위 양쪽에서 지워져 조용히 대조가 통과한다(INV-02·INV-05).
+    let want: String = want_raw.chars().filter(|c| needs_token_cover(*c)).collect();
     let mut got_raw = String::new();
     let mut got_ph = vec![0usize; n_refs];
     let mut stripped_units: Vec<(String, bool)> = Vec::with_capacity(units.len());
@@ -1644,7 +1872,7 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
     if !valid_unit_kind_sequence(units, &stripped_units) {
         return false;
     }
-    let got: String = got_raw.chars().filter(|c| is_word_char(*c)).collect();
+    let got: String = got_raw.chars().filter(|c| needs_token_cover(*c)).collect();
     want == got && want_ph == got_ph
 }
 
@@ -2616,7 +2844,10 @@ mod fix815_tests {
         let units = vec![(K::N, "갑".into()), (K::N, "을".into())];
         let dup_extra = Ir::D(vec![
             ("head".into(), Ir::S("갑".into())),
-            ("gen".into(), Ir::L(vec![Ir::S("을".into()), Ir::S("을".into())])),
+            (
+                "gen".into(),
+                Ir::L(vec![Ir::S("을".into()), Ir::S("을".into())]),
+            ),
         ]);
         assert!(
             !readings_match_units(&units, &[dup_extra]),
@@ -2657,10 +2888,10 @@ mod fix815_tests {
         );
         let good_nested = Ir::D(vec![
             ("head".into(), Ir::S("갑".into())),
-            ("gen".into(), Ir::L(vec![Ir::D(vec![(
-                "head".into(),
-                Ir::S("을".into()),
-            )])])),
+            (
+                "gen".into(),
+                Ir::L(vec![Ir::D(vec![("head".into(), Ir::S("을".into()))])]),
+            ),
         ]);
         assert!(
             readings_match_units(&units, &[good_nested]),
@@ -2689,7 +2920,6 @@ mod fix815_tests {
         );
     }
 
-
     #[test]
     fn token_layout_rejects_zero_len_and_uncovered_superscript_fraction_underscore_combining() {
         // 1) 길이 0 토큰 거부(음성) vs 길이 1 정상 토큰 허용(양성)
@@ -2711,7 +2941,11 @@ mod fix815_tests {
             (
                 "a_b",
                 vec![tok("a", "SL", 0, 1), tok("b", "SL", 2, 1)],
-                vec![tok("a", "SL", 0, 1), tok("_", "SW", 1, 1), tok("b", "SL", 2, 1)],
+                vec![
+                    tok("a", "SL", 0, 1),
+                    tok("_", "SW", 1, 1),
+                    tok("b", "SL", 2, 1),
+                ],
             ),
             (
                 "가\u{0301}",

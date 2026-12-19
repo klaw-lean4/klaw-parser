@@ -524,7 +524,14 @@ fn namespaces_for_src_with_lib(
     let kiwi_norm = strip_rust_for_hash(kiwi_src);
     let morph_norm = strip_rust_for_hash(morph_src);
     let np_norm = strip_rust_for_hash(np_src);
-    let morph = sha_full(&["rmorph", KIWI_LIB_VERSION, libkiwi_sha, model_fp, &kiwi_norm, &morph_norm]);
+    let morph = sha_full(&[
+        "rmorph",
+        KIWI_LIB_VERSION,
+        libkiwi_sha,
+        model_fp,
+        &kiwi_norm,
+        &morph_norm,
+    ]);
     let gram = sha_full(&["rgram", &np_norm]);
     (format!("rm{morph}"), format!("rg{gram}"))
 }
@@ -768,7 +775,12 @@ pub fn namespaces_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> (St
         Some(p) => resolve_and_hash_libkiwi(p),
         None => String::new(),
     };
-    namespaces_for_src_with_lib(&fp, &lib_sha, include_str!("kiwi.rs"), include_str!("np.rs"))
+    namespaces_for_src_with_lib(
+        &fp,
+        &lib_sha,
+        include_str!("kiwi.rs"),
+        include_str!("np.rs"),
+    )
 }
 
 /// `KLAW_KNP_CACHE` 의 끄는 값인가. 대소문자를 가리지 않는다(#903: `false` 가 상대 경로 `false` 가 됐다).
@@ -886,6 +898,9 @@ impl Store {
         Ok(st)
     }
 
+    /// 시험용 상한 조정. 통합 시험(`tests/issue11_knp.rs`)이 작은 상한으로 실행 중 `flush` 정리를
+    /// 검증할 때 쓴다(일부러 공개한다).
+    #[doc(hidden)]
     pub fn set_limits(&mut self, max_rows: i64, max_bytes: i64) -> Result<(), String> {
         self.max_rows = max_rows.max(1);
         self.max_bytes = max_bytes.max(1);
@@ -896,10 +911,7 @@ impl Store {
         Self::open_default_with_lib(model_path, None)
     }
 
-    pub fn open_default_with_lib(
-        model_path: &str,
-        libkiwi_path: Option<&Path>,
-    ) -> Option<Store> {
+    pub fn open_default_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> Option<Store> {
         let path = default_store_path()?;
         match Store::open_with_lib(&path, model_path, libkiwi_path) {
             Ok(s) => Some(s),
@@ -942,10 +954,12 @@ impl Store {
             .query_row(
                 "SELECT v FROM kv WHERE ns = ?1 AND k = ?2",
                 params![ns, k],
-                |r| r.get(0),
+                |r| r.get::<_, String>(0),
             )
             .optional()
         {
+            // 기존·오염 행의 원시 값이 쓰기 상한을 넘으면 파싱하기 전에 캐시 없음으로 본다.
+            Ok(Some(raw)) if raw.len() > MAX_CACHE_VAL_BYTES => None,
             Ok(v) => v,
             Err(e) => {
                 self.degrade(format!("캐시 조회 실패({e})"));
@@ -994,6 +1008,9 @@ impl Store {
             return Some(None);
         }
         let arr = u.as_array()?;
+        if arr.len() > crate::np::MAX_UNITS {
+            return None;
+        }
         if arr.is_empty() && !body.trim().is_empty() {
             return None;
         }
@@ -1030,7 +1047,10 @@ impl Store {
         {
             return;
         }
-        if units.as_ref().is_some_and(|us| us.len() > crate::np::MAX_UNITS) {
+        if units
+            .as_ref()
+            .is_some_and(|us| us.len() > crate::np::MAX_UNITS)
+        {
             return;
         }
         let Ok(k) = serde_json::to_string(&(body, n_refs, pfx)) else {
@@ -1181,7 +1201,7 @@ impl Store {
         self.trim_limits_to(self.max_rows, self.max_bytes)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn trim_rows_to(&mut self, max_rows: i64) -> Result<(), String> {
         self.trim_limits_to(max_rows, self.max_bytes)
     }
@@ -1218,7 +1238,10 @@ impl Store {
             .conn
             .query_row("PRAGMA page_size", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        Ok(page_count.saturating_sub(freelist).max(0).saturating_mul(page_size))
+        Ok(page_count
+            .saturating_sub(freelist)
+            .max(0)
+            .saturating_mul(page_size))
     }
 
     fn payload_bytes(&self) -> Result<i64, String> {
@@ -1231,35 +1254,64 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
-    fn over_limits(&self, max_rows: i64, max_bytes: i64) -> Result<Option<(i64, i64)>, String> {
-        let total_rows: i64 = self
-            .conn
+    fn count_rows(&self) -> Result<i64, String> {
+        self.conn
             .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    fn count_ns_rows(&self, ns: &str) -> Result<i64, String> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM kv WHERE ns = ?1", params![ns], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// `ns` 이름공간에서 열쇠가 작은 순서로 `del` 행을 지우고 (지운 행 수, 지운 페이로드 바이트)를
+    /// 돌려준다. 지우는 행만 훑어 바이트를 재므로 매 반복 전체 합산(O(n^2))을 피한다.
+    fn delete_ns_batch(&mut self, ns: &str, del: i64) -> Result<(i64, i64), String> {
+        let sel =
+            "FROM kv WHERE ns = ?1 AND k IN (SELECT k FROM kv WHERE ns = ?1 ORDER BY k LIMIT ?2)";
+        let bytes: i64 = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(LENGTH(CAST(ns AS BLOB)) + LENGTH(CAST(k AS BLOB)) + LENGTH(CAST(v AS BLOB))), 0) {sel}"
+                ),
+                params![ns, del],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
+        let removed = self
+            .conn
+            .execute(&format!("DELETE {sel}"), params![ns, del])
+            .map_err(|e| e.to_string())? as i64;
+        Ok((removed, if removed > 0 { bytes } else { 0 }))
+    }
+
+    fn trim_limits_in_tx(&mut self, max_rows: i64, max_bytes: i64) -> Result<(), String> {
+        // 통계는 처음에 한 번만 구한다. 페이지 근사치가 상한을 넘을 때만 페이로드 합을 재고,
+        // 그다음부터는 지운 행 수·바이트를 빼며 진행해 반복마다 전체 SUM 을 다시 돌지 않는다.
+        let mut total_rows = self.count_rows()?;
         if total_rows == 0 {
-            return Ok(None);
+            return Ok(());
         }
-        let approx_b = self.approx_page_bytes()?;
-        if total_rows <= max_rows && approx_b <= max_bytes {
-            return Ok(None);
-        }
-        let exact_b = if approx_b > max_bytes {
+        let byte_tracked = self.approx_page_bytes()? > max_bytes;
+        let mut payload = if byte_tracked {
             self.payload_bytes()?
         } else {
             0
         };
-        if total_rows <= max_rows && exact_b <= max_bytes {
-            return Ok(None);
-        }
-        Ok(Some((total_rows, exact_b)))
-    }
-
-    fn trim_limits_in_tx(&mut self, max_rows: i64, max_bytes: i64) -> Result<(), String> {
-        if self.over_limits(max_rows, max_bytes)?.is_none() {
+        let over = |rows: i64, bytes: i64, tracked: bool| {
+            rows > max_rows || (tracked && bytes > max_bytes)
+        };
+        if !over(total_rows, payload, byte_tracked) {
             return Ok(());
         }
-        let mut stale_deleted = 0usize;
-        while let Some((total_rows, exact_b)) = self.over_limits(max_rows, max_bytes)? {
+        // 1) 옛 이름공간(다른 판·다른 모델)의 행부터 필요한 만큼만 지운다.
+        let mut stale_deleted = 0i64;
+        while over(total_rows, payload, byte_tracked) {
             let next_other: Option<(String, i64)> = self
                 .conn
                 .query_row(
@@ -1272,23 +1324,23 @@ impl Store {
             let Some((other_ns, other_n)) = next_other else {
                 break;
             };
-            let row_excess = (total_rows - max_rows).max(0);
-            let byte_step = if exact_b > max_bytes {
-                let avg = (exact_b / total_rows.max(1)).max(1);
-                (((exact_b - max_bytes) as u64).div_ceil(avg as u64) as i64).max(1)
-            } else {
-                0
-            };
-            let del = row_excess.max(byte_step).max(1).min(other_n);
-            let removed = self
-                .conn
-                .execute(
-                    "DELETE FROM kv WHERE ns = ?1 AND k IN (SELECT k FROM kv WHERE ns = ?1 ORDER BY k LIMIT ?2)",
-                    params![other_ns, del],
-                )
-                .map_err(|e| e.to_string())?;
+            let del = delete_step(
+                total_rows,
+                payload,
+                byte_tracked,
+                max_rows,
+                max_bytes,
+                other_n,
+            )
+            .max(1)
+            .min(other_n);
+            let (removed, removed_bytes) = self.delete_ns_batch(&other_ns, del)?;
             if removed == 0 {
                 break;
+            }
+            total_rows -= removed;
+            if byte_tracked {
+                payload = payload.saturating_sub(removed_bytes);
             }
             stale_deleted += removed;
         }
@@ -1297,15 +1349,11 @@ impl Store {
                 "[안내] 명사구 캐시에서 옛 이름공간 {stale_deleted}건을 지웠습니다(다른 판·다른 모델의 값)"
             );
         }
-        while let Some((total_rows, exact_b)) = self.over_limits(max_rows, max_bytes)? {
+        // 2) 그래도 넘으면 현재 이름공간에서 행이 많은 쪽부터 열쇠가 작은 행을 지운다.
+        while over(total_rows, payload, byte_tracked) {
             let mut best: Option<(String, i64)> = None;
             for ns in [self.ns_morph.clone(), self.ns_gram.clone()] {
-                let n: i64 = self
-                    .conn
-                    .query_row("SELECT COUNT(*) FROM kv WHERE ns = ?1", params![ns], |r| {
-                        r.get(0)
-                    })
-                    .map_err(|e| e.to_string())?;
+                let n = self.count_ns_rows(&ns)?;
                 if best.as_ref().map(|(_, b)| n > *b).unwrap_or(true) {
                     best = Some((ns, n));
                 }
@@ -1314,27 +1362,39 @@ impl Store {
             if n <= 0 {
                 break;
             }
-            let row_excess = (total_rows - max_rows).max(0);
-            let byte_step = if exact_b > max_bytes {
-                let avg = (exact_b / total_rows.max(1)).max(1);
-                (((exact_b - max_bytes) as u64).div_ceil(avg as u64) as i64).max(1)
-            } else {
-                0
-            };
-            let del = row_excess.max(byte_step).max(1).min(n);
-            let removed = self
-                .conn
-                .execute(
-                    "DELETE FROM kv WHERE ns = ?1 AND k IN (SELECT k FROM kv WHERE ns = ?1 ORDER BY k LIMIT ?2)",
-                    params![ns, del],
-                )
-                .map_err(|e| e.to_string())?;
+            let del = delete_step(total_rows, payload, byte_tracked, max_rows, max_bytes, n)
+                .max(1)
+                .min(n);
+            let (removed, removed_bytes) = self.delete_ns_batch(&ns, del)?;
             if removed == 0 {
                 break;
+            }
+            total_rows -= removed;
+            if byte_tracked {
+                payload = payload.saturating_sub(removed_bytes);
             }
         }
         Ok(())
     }
+}
+
+/// 한 번에 지울 행 수: 행 초과분과 바이트 초과분(평균 행 바이트로 나눈 값) 중 큰 쪽(상한 `cap` 안).
+fn delete_step(
+    total_rows: i64,
+    payload: i64,
+    byte_tracked: bool,
+    max_rows: i64,
+    max_bytes: i64,
+    cap: i64,
+) -> i64 {
+    let row_excess = (total_rows - max_rows).max(0);
+    let byte_step = if byte_tracked && payload > max_bytes {
+        let avg = (payload / total_rows.max(1)).max(1);
+        (((payload - max_bytes) as u64).div_ceil(avg as u64) as i64).max(1)
+    } else {
+        0
+    };
+    row_excess.max(byte_step).min(cap)
 }
 
 impl Drop for Store {
@@ -1407,7 +1467,11 @@ mod tests {
         assert_ne!(g0, g1, "MAX_READINGS 변경은 문법 층 이름공간을 바꿔야 함");
         assert_ne!(m0, m1);
 
-        let np_cyk_changed = np_src.replacen("// ── CYK", "// ── CYK\nconst _CYK_ONLY_CHANGE: usize = 1;", 1);
+        let np_cyk_changed = np_src.replacen(
+            "// ── CYK",
+            "// ── CYK\nconst _CYK_ONLY_CHANGE: usize = 1;",
+            1,
+        );
         let (m2, g2) = namespaces_for_src("m", kiwi_src, &np_cyk_changed);
         assert_eq!(m0, m2, "CYK 뒤쪽 변경은 형태소 층 이름공간을 유지해야 함");
         assert_ne!(g0, g2, "CYK 뒤쪽 변경은 문법 층 이름공간을 바꿔야 함");
@@ -1655,7 +1719,10 @@ mod fix755_tests {
             default_store_path_for(None, Some("/abs/cache"), Some("/home/u")),
             Some(PathBuf::from("/abs/cache/klaw/knp.sqlite"))
         );
-        assert_eq!(default_store_path_for(Some("off"), Some("/abs/cache"), Some("/home/u")), None);
+        assert_eq!(
+            default_store_path_for(Some("off"), Some("/abs/cache"), Some("/home/u")),
+            None
+        );
         // #903: false·no·disabled 도 끄는 값이다(예전에는 상대 경로 `false` 로 취급했다).
         for off in ["false", "FALSE", "no", "disabled", "none", "0"] {
             assert_eq!(
@@ -1962,8 +2029,14 @@ mod fix815_tests {
     #[test]
     fn off_tokens_and_partial_stale_trim_and_unreadable_fingerprint_non_collision() {
         // 1) KLAW_KNP_CACHE 끔 토큰 대소문자 무시 확인 vs 일반 경로 보존
-        for off in ["", "0", "off", "OFF", "none", "false", "FALSE", "no", "NO", "disabled", "DISABLE"] {
-            assert_eq!(default_store_path_for(Some(off), None, None), None, "off={off}");
+        for off in [
+            "", "0", "off", "OFF", "none", "false", "FALSE", "no", "NO", "disabled", "DISABLE",
+        ] {
+            assert_eq!(
+                default_store_path_for(Some(off), None, None),
+                None,
+                "off={off}"
+            );
         }
         assert_eq!(
             default_store_path_for(Some("/tmp/knp.sqlite"), None, None),
@@ -2004,9 +2077,16 @@ mod fix815_tests {
             .unwrap();
         let cur_left: i64 = st
             .conn
-            .query_row("SELECT COUNT(*) FROM kv WHERE ns = ?1", params![ns_m], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM kv WHERE ns = ?1",
+                params![ns_m],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(other_left, 6, "초과분(4) 이상으로 다른 이름공간을 과삭제했습니다");
+        assert_eq!(
+            other_left, 6,
+            "초과분(4) 이상으로 다른 이름공간을 과삭제했습니다"
+        );
         assert_eq!(cur_left, 6, "현재 이름공간 행이 먼저 삭제되면 안 됩니다");
 
         // 3) 읽지 못한 파일 지문(digest_or_unique_err)은 호출마다 고유 표식을 섞어 충돌하지 않는다.
@@ -2014,7 +2094,10 @@ mod fix815_tests {
         let d1 = digest_or_unique_err(&missing);
         let d2 = digest_or_unique_err(&missing);
         assert!(d1.starts_with("io_err:") && d2.starts_with("io_err:"));
-        assert_ne!(d1, d2, "읽지 못한 파일 지문이 동일 값으로 고정되어 충돌합니다");
+        assert_ne!(
+            d1, d2,
+            "읽지 못한 파일 지문이 동일 값으로 고정되어 충돌합니다"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2031,16 +2114,49 @@ mod fix815_tests {
         let (m1, np1) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
         std::fs::write(&lib, b"libkiwi-bytes-v2").unwrap();
         let (m2, np2) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
-        assert_ne!(m1, m2, "libkiwi 바이트 변경 시 morph 네임스페이스가 바뀌어야 합니다");
-        assert_eq!(np1, np2, "libkiwi 바이트 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
+        assert_ne!(
+            m1, m2,
+            "libkiwi 바이트 변경 시 morph 네임스페이스가 바뀌어야 합니다"
+        );
+        assert_eq!(
+            np1, np2,
+            "libkiwi 바이트 변경만으로 np 네임스페이스가 바뀌면 안 됩니다"
+        );
 
-        let (km1, knp1) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 1 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }");
-        let (km2, knp2) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 2 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }");
-        let (km3, knp3) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 1 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 2 }");
-        assert_ne!(km1, km2, "kiwi.rs 토큰 변경 시 morph 네임스페이스가 바뀌어야 합니다");
-        assert_eq!(knp1, knp2, "kiwi.rs 토큰 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
-        assert_eq!(km1, km3, "CYK 구간 np.rs 토큰 변경만으로 morph 네임스페이스가 바뀌면 안 됩니다");
-        assert_ne!(knp1, knp3, "np.rs 토큰 변경 시 np 네임스페이스가 바뀌어야 합니다");
+        let (km1, knp1) = namespaces_for_src_with_lib(
+            "fp",
+            "lib",
+            "fn kiwi() { 1 }",
+            "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }",
+        );
+        let (km2, knp2) = namespaces_for_src_with_lib(
+            "fp",
+            "lib",
+            "fn kiwi() { 2 }",
+            "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }",
+        );
+        let (km3, knp3) = namespaces_for_src_with_lib(
+            "fp",
+            "lib",
+            "fn kiwi() { 1 }",
+            "fn pre() { 1 }\n// ── CYK\nfn np() { 2 }",
+        );
+        assert_ne!(
+            km1, km2,
+            "kiwi.rs 토큰 변경 시 morph 네임스페이스가 바뀌어야 합니다"
+        );
+        assert_eq!(
+            knp1, knp2,
+            "kiwi.rs 토큰 변경만으로 np 네임스페이스가 바뀌면 안 됩니다"
+        );
+        assert_eq!(
+            km1, km3,
+            "CYK 구간 np.rs 토큰 변경만으로 morph 네임스페이스가 바뀌면 안 됩니다"
+        );
+        assert_ne!(
+            knp1, knp3,
+            "np.rs 토큰 변경 시 np 네임스페이스가 바뀌어야 합니다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2058,16 +2174,28 @@ mod fix815_tests {
 
         let (m_a, np_a) = namespaces_with_lib(model_a.to_str().unwrap(), Some(&lib));
         let (m_b, np_b) = namespaces_with_lib(model_b.to_str().unwrap(), Some(&lib));
-        assert_eq!(m_a, m_b, "모델 절대 경로가 달라도 내용이 같으면 morph 네임스페이스가 같아야 합니다");
-        assert_eq!(np_a, np_b, "모델 절대 경로가 달라도 내용이 같으면 np 네임스페이스가 같아야 합니다");
+        assert_eq!(
+            m_a, m_b,
+            "모델 절대 경로가 달라도 내용이 같으면 morph 네임스페이스가 같아야 합니다"
+        );
+        assert_eq!(
+            np_a, np_b,
+            "모델 절대 경로가 달라도 내용이 같으면 np 네임스페이스가 같아야 합니다"
+        );
 
         // 주석·테스트·비유의미 공백 변경은 정규화되어 동일 네임스페이스를 유지해야 합니다.
         let src_a = "fn f(a: u32) -> u32 {\n  // comment\n  a + 1\n}\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }";
         let src_b = "fn f(a:u32)->u32{ /* nested /* block */ */ a+1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }";
         let (km1, knp1) = namespaces_for_src_with_lib("fp", "lib", src_a, src_a);
         let (km2, knp2) = namespaces_for_src_with_lib("fp", "lib", src_b, src_b);
-        assert_eq!(km1, km2, "주석/테스트/공백 변경으로 morph 네임스페이스가 바뀌면 안 됩니다");
-        assert_eq!(knp1, knp2, "주석/테스트/공백 변경으로 np 네임스페이스가 바뀌면 안 됩니다");
+        assert_eq!(
+            km1, km2,
+            "주석/테스트/공백 변경으로 morph 네임스페이스가 바뀌면 안 됩니다"
+        );
+        assert_eq!(
+            knp1, knp2,
+            "주석/테스트/공백 변경으로 np 네임스페이스가 바뀌면 안 됩니다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2129,27 +2257,76 @@ mod fix815_tests {
         std::fs::write(&lib_file_a, b"libkiwi-binary-v1").unwrap();
         std::fs::write(&lib_file_b, b"libkiwi-binary-v1").unwrap();
 
-        let mut st1 = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
+        let mut st1 =
+            Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
         st1.put_morph("법령", 0, "Q1", &Some(vec![(K::N, "법령".to_string())]));
         st1.flush().unwrap();
         let ns1 = st1.ns_morph.clone();
         drop(st1);
 
         // 음성 대조: 다른 경로라도 동일 libkiwi 바이트면 같은 ns_morph 로 적중해야 함
-        let mut st_same = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_b)).unwrap();
+        let mut st_same =
+            Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_b)).unwrap();
         assert_eq!(st_same.ns_morph, ns1);
         assert!(st_same.get_morph("법령", 0, "Q1").is_some());
         drop(st_same);
 
         // 양성 대조: libkiwi 바이너리 바이트가 바뀌면 Store::open_with_lib 의 ns_morph 가 바뀌어 옛 캐시가 미스되어야 함
         std::fs::write(&lib_file_a, b"libkiwi-binary-v2").unwrap();
-        let mut st2 = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
-        assert_ne!(st2.ns_morph, ns1, "Store::open_with_lib must update ns_morph on libkiwi byte edit");
+        let mut st2 =
+            Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
+        assert_ne!(
+            st2.ns_morph, ns1,
+            "Store::open_with_lib must update ns_morph on libkiwi byte edit"
+        );
         assert!(
             st2.get_morph("법령", 0, "Q1").is_none(),
             "old morph cache entry must miss after libkiwi binary replacement"
         );
         drop(st2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_raw_value_and_units_array_are_rejected_on_read() {
+        let dir = tmpdir("oversized_read");
+        let db = dir.join("knp.sqlite");
+        let model = "test-model-11-oversized";
+        let (ns_m, _) = namespaces(model);
+        let mut st = Store::open(&db, model).unwrap();
+
+        // 1) 원시 값이 값 상한을 넘는 오염 행은 파싱 전에 캐시 없음으로 본다.
+        let body = "국세청장의 승인";
+        let k = serde_json::to_string(&(body, 0usize, "Qref")).unwrap();
+        let huge = "x".repeat(MAX_CACHE_VAL_BYTES + 16);
+        st.conn
+            .execute(
+                "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                params![ns_m, k, huge],
+            )
+            .unwrap();
+        assert!(
+            st.get_morph(body, 0, "Qref").is_none(),
+            "값 상한을 넘는 오염 캐시 행이 파싱에 들어갔습니다"
+        );
+
+        // 2) 서명이 맞아도 단위 배열이 MAX_UNITS 를 넘으면 할당 전에 거부한다(양성 대조: 같은 값의 짧은 열은 통과).
+        let body2 = "승인";
+        let k2 = serde_json::to_string(&(body2, 0usize, "Qref")).unwrap();
+        let arr: Vec<serde_json::Value> = (0..=crate::np::MAX_UNITS)
+            .map(|i| serde_json::json!(["N", format!("명{i}")]))
+            .collect();
+        let v = Store::signed(&ns_m, &k2, serde_json::json!({"u": arr})).unwrap();
+        st.conn
+            .execute(
+                "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                params![ns_m, k2, v],
+            )
+            .unwrap();
+        assert!(
+            st.get_morph(body2, 0, "Qref").is_none(),
+            "MAX_UNITS 를 넘는 단위 배열이 통과했습니다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

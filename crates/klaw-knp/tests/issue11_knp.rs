@@ -9,7 +9,10 @@ fn tmpdir(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("klaw_knp_issue11_{name}_{}_{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "klaw_knp_issue11_{name}_{}_{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -21,12 +24,24 @@ fn units_match_body_validates_unit_kind_sequence_and_superscript_fractions() {
     let body = "국세청장의 승인";
     for poisoned in [
         vec![(K::Case, "국세청장의".into()), (K::Adv, "승인".into())],
-        vec![(K::Case, "국세청장".into()), (K::Case, "의".into()), (K::Case, "승인".into())],
+        vec![
+            (K::Case, "국세청장".into()),
+            (K::Case, "의".into()),
+            (K::Case, "승인".into()),
+        ],
         vec![(K::Adv, "국세청장의".into()), (K::Adv, "승인".into())],
-        vec![(K::N, "국세청장".into()), (K::Case, "의".into()), (K::N, "승인".into())],
+        vec![
+            (K::N, "국세청장".into()),
+            (K::Case, "의".into()),
+            (K::N, "승인".into()),
+        ],
         vec![(K::Adv, "국세청장의".into()), (K::N, "승인".into())],
         vec![(K::Gen, "의".into()), (K::N, "국세청장승인".into())],
-        vec![(K::N, "국세청장".into()), (K::Gen, "승인".into()), (K::N, "의".into())],
+        vec![
+            (K::N, "국세청장".into()),
+            (K::Gen, "승인".into()),
+            (K::N, "의".into()),
+        ],
         vec![(K::N, "국세청장".into()), (K::Cj, "의".into())],
     ] {
         assert!(
@@ -50,20 +65,144 @@ fn units_match_body_validates_unit_kind_sequence_and_superscript_fractions() {
         (K::Vetm, "승인한".into()),
         (K::N, "사항".into()),
     ];
-    assert!(np::units_match_body(&good_rel, "위원장이 직접 승인한 사항", 0, "Qref"));
+    assert!(np::units_match_body(
+        &good_rel,
+        "위원장이 직접 승인한 사항",
+        0,
+        "Qref"
+    ));
+
+    // 2-1) 양성 대조(비차단 지적 반영): 생성기가 만들 수 있는 단위 종류 열은 거부하지 않는다.
+    //      - 관형형 없이도 서는 Adv(`직접 승인`)
+    //      - 뒤에 Vetm 이 없는 조사 Case(`위원회에서 승인`)
+    //      - Case 뒤의 접속 표지 Cj(`위원회에서 와 승인`)
+    //      - 앞에 Adv·Case 가 없는 Cv(`승인하고 지명한 사항`)
+    assert!(
+        np::units_match_body(
+            &[(K::Adv, "직접".into()), (K::N, "승인".into())],
+            "직접 승인",
+            0,
+            "Qref"
+        ),
+        "Adv+N(직접 승인) 열이 거부됨"
+    );
+    assert!(
+        np::units_match_body(
+            &[
+                (K::N, "위원회".into()),
+                (K::Case, "에서".into()),
+                (K::N, "승인".into())
+            ],
+            "위원회에서 승인",
+            0,
+            "Qref"
+        ),
+        "N+Case+N(위원회에서 승인) 열이 거부됨"
+    );
+    assert!(
+        np::units_match_body(
+            &[
+                (K::N, "위원회".into()),
+                (K::Case, "에서".into()),
+                (K::Cj, "와".into()),
+                (K::N, "승인".into())
+            ],
+            "위원회에서 와 승인",
+            0,
+            "Qref"
+        ),
+        "N+Case+Cj+N 열이 거부됨"
+    );
+    assert!(
+        np::units_match_body(
+            &[
+                (K::N, "승인".into()),
+                (K::Cv, "하고".into()),
+                (K::Vetm, "지명한".into()),
+                (K::N, "사항".into())
+            ],
+            "승인하고 지명한 사항",
+            0,
+            "Qref"
+        ),
+        "N+Cv+Vetm+N(승인하고 지명한 사항) 열이 거부됨"
+    );
 
     // 3) 위첨자(²)·분수(½) 침묵 소실 차단(음성) vs 일치 보존(양성)
-    assert!(!np::units_match_body(&[(K::N, "m".into())], "m²", 0, "Qref"));
-    assert!(!np::units_match_body(&[(K::N, "m³".into())], "m²", 0, "Qref"));
-    assert!(np::units_match_body(&[(K::N, "m²".into())], "m²", 0, "Qref"));
+    assert!(!np::units_match_body(
+        &[(K::N, "m".into())],
+        "m²",
+        0,
+        "Qref"
+    ));
+    assert!(!np::units_match_body(
+        &[(K::N, "m³".into())],
+        "m²",
+        0,
+        "Qref"
+    ));
+    assert!(np::units_match_body(
+        &[(K::N, "m²".into())],
+        "m²",
+        0,
+        "Qref"
+    ));
 
-    assert!(!np::units_match_body(&[(K::N, "1".into())], "1½", 0, "Qref"));
+    assert!(!np::units_match_body(
+        &[(K::N, "1".into())],
+        "1½",
+        0,
+        "Qref"
+    ));
     assert!(np::units_match_body(
         &[(K::N, "1".into()), (K::N, "½".into())],
         "1½",
         0,
         "Qref"
     ));
+}
+
+#[test]
+fn units_match_body_blocks_silent_loss_of_underscore_combining_superscript_fraction() {
+    // 차단 1 회귀 고정(INV-02·INV-05·INV-10): 캐시 단위 대조가 토큰 덮음 검사와 같은 술어를 써서
+    // `_`·결합 표시·기타 위/아래첨자·분수·변이 선택자가 본문과 단위 양쪽에서 지워지지 않아야 한다.
+    for (units, body) in [
+        (vec![(K::N, "ab".to_string())], "a_b"),
+        (vec![(K::N, "가승인".to_string())], "가\u{0301} 승인"),
+        (vec![(K::N, "가".to_string())], "가\u{0652}"),
+        (vec![(K::N, "가".to_string())], "가\u{FE0F}"),
+        (vec![(K::N, "m".to_string())], "m\u{2074}"),
+        (vec![(K::N, "H".to_string())], "H\u{2082}"),
+        (vec![(K::N, "1".to_string())], "1\u{2153}"),
+        (vec![(K::N, "1".to_string())], "1\u{215F}"),
+    ] {
+        assert!(
+            !np::units_match_body(&units, body, 0, "Qref"),
+            "덮음 요구 글자 소실이 대조를 통과함: {body:?} vs {units:?}"
+        );
+    }
+
+    // 양성 대조: 같은 글자가 단위 표기에 보존돼 있으면 통과하고, 기호·공백·자리표시자는 계속 빠진다.
+    for (units, body) in [
+        (vec![(K::N, "a_b".to_string())], "a_b"),
+        (vec![(K::N, "가\u{0301}".to_string())], "가\u{0301}"),
+        (vec![(K::N, "가\u{0652}".to_string())], "가\u{0652}"),
+        (vec![(K::N, "가\u{FE0F}".to_string())], "가\u{FE0F}"),
+        (vec![(K::N, "m\u{2074}".to_string())], "m\u{2074}"),
+        (vec![(K::N, "H\u{2082}".to_string())], "H\u{2082}"),
+        (vec![(K::N, "1\u{2153}".to_string())], "1\u{2153}"),
+        (vec![(K::N, "1\u{215F}".to_string())], "1\u{215F}"),
+        (
+            vec![(K::N, "승인".to_string()), (K::N, "지명".to_string())],
+            "승인/지명",
+        ),
+        (vec![(K::N, "승인".to_string())], "① 승인"),
+    ] {
+        assert!(
+            np::units_match_body(&units, body, 0, "Qref"),
+            "정상 대조가 거부됨: {body:?} vs {units:?}"
+        );
+    }
 }
 
 #[test]
@@ -75,7 +214,12 @@ fn store_rejects_oversized_body_and_trims_rows_and_bytes_during_runtime_flush() 
     // 1) 거대 본문(MAX_BODY_BYTES 초과)은 put_morph 가 캐시에 쌓지 않고 get_morph 도 거부
     let huge_body = "가".repeat(np::MAX_BODY_BYTES / 3 + 16);
     assert!(huge_body.len() > np::MAX_BODY_BYTES);
-    st.put_morph(&huge_body, 0, "Qref", &Some(vec![(K::N, huge_body.clone())]));
+    st.put_morph(
+        &huge_body,
+        0,
+        "Qref",
+        &Some(vec![(K::N, huge_body.clone())]),
+    );
     assert_eq!(st.pending_len(), 0, "상한 초과 본문이 pending 에 적재됨");
     assert!(st.get_morph(&huge_body, 0, "Qref").is_none());
 
@@ -84,7 +228,10 @@ fn store_rejects_oversized_body_and_trims_rows_and_bytes_during_runtime_flush() 
         "국세청장의 승인",
         0,
         "Qref",
-        &Some(vec![(K::Case, "국세청장의".into()), (K::Adv, "승인".into())]),
+        &Some(vec![
+            (K::Case, "국세청장의".into()),
+            (K::Adv, "승인".into()),
+        ]),
     );
     st.flush().unwrap();
     assert!(

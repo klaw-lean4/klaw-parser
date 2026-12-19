@@ -232,8 +232,22 @@ fn truncated_limit_res() -> Arc<Res> {
 
 fn key_and_limit_truncation(text: &str) -> (TKey, Vec<String>, Option<Arc<Res>>) {
     if text.len() > np::MAX_TEXT_BYTES {
+        // 열쇠 본문을 빈 문자열로 두면 서로 다른 거대 입력이 `--templates` 산출물에서 같은 열쇠
+        // `["",0]` 으로 뭉친다. 앞부분과 전체 바이트 수·내용 해시(앞 8바이트)를 넣어 열쇠를 구분하되
+        // 본문 전체를 열쇠(메모·산출물)에 넣지 않는다.
+        let prefix: String = text.chars().take(64).collect();
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(text.as_bytes());
+            let d = h.finalize();
+            d.iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
         let key = TKey {
-            body: String::new(),
+            body: format!("{prefix}…<truncated:{}:{digest}>", text.len()),
             n_refs: 0,
             pfx: "Qref".to_string(),
         };
@@ -700,14 +714,26 @@ mod fix815_tests {
         );
     }
 
-
     #[test]
     fn text_and_body_byte_caps_truncate_and_memo_deduplicates_concurrent_insert() {
         // 1) MAX_TEXT_BYTES 및 MAX_BODY_BYTES 초과는 토큰화 전 절단 실패(truncated: true)로 전환
         let huge_text = "가".repeat(np::MAX_TEXT_BYTES / 3 + 10);
         assert!(huge_text.len() > np::MAX_TEXT_BYTES);
         let (k_huge, refs_huge, tr_huge) = key_and_limit_truncation(&huge_text);
-        assert!(k_huge.body.is_empty() && refs_huge.is_empty());
+        assert!(refs_huge.is_empty());
+        assert!(
+            !k_huge.body.is_empty() && k_huge.body.len() < 256,
+            "거대 입력 열쇠가 빈 본문으로 뭉치거나 본문 전체를 담습니다: len={}",
+            k_huge.body.len()
+        );
+        // 서로 다른 거대 입력은 서로 다른 열쇠를 받는다(예전에는 둘 다 ["",0] 이었다).
+        let huge_other = format!("나{huge_text}");
+        let (k_other, _refs_other, _tr_other) = key_and_limit_truncation(&huge_other);
+        assert_ne!(
+            k_huge.to_json(),
+            k_other.to_json(),
+            "서로 다른 거대 입력이 --templates 에서 같은 열쇠로 뭉칩니다"
+        );
         let r_huge = tr_huge.expect("MAX_TEXT_BYTES 초과는 절단 결과여야 함");
         assert!(!r_huge.ok && r_huge.truncated && r_huge.why == Some("grammar"));
 
@@ -734,7 +760,10 @@ mod fix815_tests {
         let bytes_after_first = memo.bytes;
         let out2 = memo.insert(key.clone(), second);
         assert!(Arc::ptr_eq(&out1, &first));
-        assert!(Arc::ptr_eq(&out2, &first), "동일 열쇠 중복 삽입은 기존 Arc 를 공유해야 함");
+        assert!(
+            Arc::ptr_eq(&out2, &first),
+            "동일 열쇠 중복 삽입은 기존 Arc 를 공유해야 함"
+        );
         assert_eq!(memo.len(), 1);
         assert_eq!(memo.bytes, bytes_after_first);
     }
