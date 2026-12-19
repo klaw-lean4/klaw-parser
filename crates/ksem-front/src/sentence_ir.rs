@@ -102,6 +102,10 @@ pub enum SentenceIrError {
         line: usize,
         reason: String,
     },
+    DuplicateUnitCoord {
+        line: usize,
+        coord: String,
+    },
     VacuousParsedReadings {
         line: usize,
         coord: String,
@@ -194,6 +198,9 @@ impl fmt::Display for SentenceIrError {
                 f,
                 "줄 {line} ({coord}#{clause_index}): 중복 reading_id {reading_id:?}"
             ),
+            Self::DuplicateUnitCoord { line, coord } => {
+                write!(f, "줄 {line} ({coord}): 중복 UnitCoord")
+            }
             Self::NonContiguousClauseIndex {
                 line,
                 coord,
@@ -244,6 +251,11 @@ pub fn format_coord(coord: &UnitCoord) -> String {
         out.push_str(&format!(" {s}목"));
     }
     out
+}
+
+/// `UnitCoord`의 전체 필드(`corpus`/`mst`/`eff_date` 포함) 기준 고유 식별 키.
+fn coord_identity_key(coord: &UnitCoord) -> String {
+    serde_json::to_string(coord).unwrap_or_else(|_| format_coord(coord))
 }
 
 pub fn validate_unit_coord(line: usize, coord: &UnitCoord) -> Result<(), SentenceIrError> {
@@ -370,6 +382,7 @@ pub fn read_ast_units_reader<B: BufRead>(
         .unwrap_or(PREALLOC_CAP)
         .min(PREALLOC_CAP);
     let mut units = Vec::with_capacity(cap);
+    let mut seen_coords: HashSet<String> = HashSet::with_capacity(cap);
     while let Some(line) = read_strict_line(&mut reader, &mut raw, &mut line_no)? {
         let unit: AstUnit =
             serde_json::from_str(&line).map_err(|e| SentenceIrError::InvalidRowJson {
@@ -378,6 +391,12 @@ pub fn read_ast_units_reader<B: BufRead>(
             })?;
         validate_unit_coord(line_no, &unit.coord)?;
         validate_envelope(line_no, &unit.coord, &unit.envelope)?;
+        if !seen_coords.insert(coord_identity_key(&unit.coord)) {
+            return Err(SentenceIrError::DuplicateUnitCoord {
+                line: line_no,
+                coord: format_coord(&unit.coord),
+            });
+        }
         units.push(unit);
     }
 
@@ -685,6 +704,8 @@ fn parse_ast_unit_indexed(
     validate_unit_coord(line, &unit.coord)?;
     validate_envelope(line, &unit.coord, &unit.envelope)?;
 
+    // 봉투 스킵 계약: `is_context_skeleton=true`, `Lifecycle::Deleted`, `norm_semantic_enabled=false`만 제외한다.
+    // `Live`/`Future`/`Expired` 단위는 `norm_semantic_enabled`가 단일 파싱 게이트다(시효 구분이 필요한 소비자는 `coord`로 원본 `AstUnit` 봉투와 조인).
     if unit.envelope.is_context_skeleton {
         return Ok((
             UnitOutcome::Skipped,
@@ -847,6 +868,16 @@ pub fn parse_ast_units_with_jobs(
         return Err(SentenceIrError::EmptyStream);
     }
 
+    let mut seen_coords: HashSet<String> = HashSet::with_capacity(units.len().min(PREALLOC_CAP));
+    for (idx, u) in units.iter().enumerate() {
+        if !seen_coords.insert(coord_identity_key(&u.coord)) {
+            return Err(SentenceIrError::DuplicateUnitCoord {
+                line: idx + 2,
+                coord: format_coord(&u.coord),
+            });
+        }
+    }
+
     let per_unit: Vec<(UnitOutcome, Vec<ClauseParseResult>)> = if jobs <= 1 {
         units
             .iter()
@@ -943,6 +974,7 @@ pub fn verify_sentence_ir_rows(
     };
 
     let mut group_start: usize = 0;
+    let mut seen_coords: HashSet<String> = HashSet::new();
     for (idx, row) in rows.iter().enumerate() {
         let line = idx + 2;
         let (coord, clause_index) = row_coord_and_index(row);
@@ -956,9 +988,16 @@ pub fn verify_sentence_ir_rows(
                     clause_index,
                 });
             }
+            seen_coords.insert(coord_identity_key(coord));
         } else {
             let (prev_coord, prev_idx) = row_coord_and_index(&rows[idx - 1]);
             if clause_index == 0 {
+                if !seen_coords.insert(coord_identity_key(coord)) {
+                    return Err(SentenceIrError::DuplicateUnitCoord {
+                        line,
+                        coord: format_coord(coord),
+                    });
+                }
                 let outcome = classify_unit_group(&rows[group_start..idx]);
                 add_u64(&mut unit_cons.input, 1, "units.input")?;
                 match outcome {
@@ -1453,5 +1492,70 @@ mod tests {
             parse_ast_units(&[bad_env_unit]),
             Err(SentenceIrError::InvalidEnvelope { .. })
         ));
+    }
+
+    #[test]
+    fn lifecycle_future_and_expired_follow_norm_semantic_enabled_gate() {
+        for lc in [Lifecycle::Future, Lifecycle::Expired] {
+            let mut on_env = live_envelope();
+            on_env.lifecycle = lc;
+            on_env.norm_semantic_enabled = true;
+            let (rows_on, rep_on) =
+                parse_ast_units(&[mk_unit("제1조", None, None, None, "본문은 유효하다.", on_env)])
+                    .unwrap();
+            assert_eq!(rep_on.units.skipped, 0);
+            assert!(!matches!(rows_on[0], ClauseParseResult::SkippedByEnvelope { .. }));
+
+            let mut off_env = live_envelope();
+            off_env.lifecycle = lc;
+            off_env.norm_semantic_enabled = false;
+            let (rows_off, rep_off) =
+                parse_ast_units(&[mk_unit("제1조", None, None, None, "본문은 유효하다.", off_env)])
+                    .unwrap();
+            assert_eq!(rep_off.units.skipped, 1);
+            assert!(matches!(
+                &rows_off[0],
+                ClauseParseResult::SkippedByEnvelope { envelope_reason, .. }
+                    if envelope_reason == "norm_semantic_enabled=false"
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_unit_coord_is_rejected_at_input_parse_and_verify() {
+        let u1 = mk_unit("제1조", None, None, None, "갑은 을에게 지급한다.", live_envelope());
+        let u2 = mk_unit("제1조", None, None, None, "다른 본문이다.", live_envelope());
+        assert!(matches!(
+            parse_ast_units(&[u1.clone(), u2.clone()]),
+            Err(SentenceIrError::DuplicateUnitCoord { line: 3, .. })
+        ));
+        let ast_jsonl = format!(
+            "{header}\n{r1}\n{r2}\n",
+            header = r#"{"schema_id":"klaw.spec.v1.ast","producer":"test","expected_rows":2}"#,
+            r1 = serde_json::to_string(&u1).unwrap(),
+            r2 = serde_json::to_string(&u2).unwrap(),
+        );
+        assert!(matches!(
+            read_ast_units_jsonl(&ast_jsonl),
+            Err(SentenceIrError::DuplicateUnitCoord { line: 3, .. })
+        ));
+        let dup_ir = concat!(
+            r#"{"schema_id":"klaw.spec.v1.sentence_ir","producer":"ksem-front","expected_rows":2}"#,
+            "
+",
+            r#"{"status":"skipped_by_envelope","coord":[{"corpus":"law","raw_id":"1","mst":"1","eff_date":"2026-01-01"},"제1조",null,null,null],"clause_index":0,"envelope_reason":"lifecycle=deleted"}"#,
+            "
+",
+            r#"{"status":"skipped_by_envelope","coord":[{"corpus":"law","raw_id":"1","mst":"1","eff_date":"2026-01-01"},"제1조",null,null,null],"clause_index":0,"envelope_reason":"lifecycle=deleted"}"#,
+            "
+",
+        );
+        assert!(matches!(
+            read_sentence_ir_jsonl(dup_ir),
+            Err(SentenceIrError::DuplicateUnitCoord { line: 3, .. })
+        ));
+        let mut other_ver = mk_unit("제1조", None, None, None, "갑은 을에게 지급한다.", live_envelope());
+        other_ver.coord.0.mst = "2".to_string();
+        assert_eq!(parse_ast_units(&[u1, other_ver]).unwrap().1.units.input, 2);
     }
 }
