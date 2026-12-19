@@ -146,8 +146,9 @@ law/body 7개마다(806개 법령, 요청 324,242개) 같은 요청 파일로, �
 ## 남은 것
 
 - `ksemcheck.py` 가 이 판을 부르도록 잇는 일(다른 에이전트 몫). 위 "쓰기"의 요청·결과 꼴이 접점입니다.
-- `_parse_words` 의 파이썬 Earley 경로(64어절 이상)는 옮기지 않았습니다. `analyze_clause`/`analyze_item` 이 60어절을 넘으면
-  `tooLong` 으로 끝내므로 실제로는 늘 C 확장 경로이고, 이 판도 그 경로만 갖습니다.
+- `_parse_words` 의 파이썬 Earley 경로(64어절 이상)는 옮기지 않았습니다. `analyze_clause`/`analyze_item` 은 90어절을 넘으면
+  `tooLong` 으로 끝내고(장문 복구 경로에서는 절·쉼표 분할 재시도), `ksem-earley` 인식기 상한(`max_len: 128`) 안에서
+  모두 Rust 인식·평가 경로로 처리합니다.
 - 정규식 `\b`(`<img\b`, `HTML_TAG`)는 Rust 의 유니코드 단어 경계입니다. 파이썬 `\w`(isalnum 또는 `_`)와는 결합 문자(Mn 등)
   바로 앞에서 다를 수 있으나 표본에서는 차이가 없었습니다. `re.I` 의 대소문자 접기도 Rust(유니코드 단순 접기)를 씁니다.
 - 숫자 4300자리를 넘는 `int()`/`Fraction()` 의 파이썬 한도 오류와 아주 깊은 괄호의 `RecursionError` 는 흉내 내지 않습니다.
