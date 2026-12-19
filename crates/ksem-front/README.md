@@ -157,6 +157,6 @@ law/body 7개마다(806개 법령, 요청 324,242개) 같은 요청 파일로, �
 ## 설계 한계 및 참고 (v2 순수 Rust)
 
 - 현행 파이프라인에서는 `klaw-verify` 의 `klaw-sem` 이 `ksem-front` 라이브러리를 직접 호출하며 구 `ksemcheck.py` 는 퇴역했습니다.
-- 64어절 이상 파이썬 폴백 Earley 경로는 두지 않습니다. `analyze_clause`/`analyze_item` 이 60어절을 넘으면 `tooLong` 으로 판정하므로 `ksem-earley`(최대 63어절 기본 상한) 경로 하나로 완결됩니다.
+- 구 파이썬의 64어절 이상 별도 폴백 Earley 경로는 두지 않습니다. 현행 `src/analyze.rs`는 `analyze_clause_with`·`analyze_item_inner` 모두 90어절 초과(`words.len() > 90`)에서 `tooLong`으로 판정하고, `src/grammar.rs`가 `ksem-earley` 문법을 `Limits { max_len: 128, ..Limits::default() }`로 생성하므로 `1..=90`어절 전 구간이 `ksem-earley`로 처리됩니다(선택적 GPU 배치 예열인 `src/gpu_client.rs`만 `6..=63`어절 격자를 예열하고 `1..=5`·`64..=90`어절은 동일 `ksem-earley` CPU 경로로 처리합니다).
 - 정규식 `\b`(`<img\b`, `HTML_TAG`)는 Rust 의 유니코드 단어 경계이며, 대소문자 접기도 Rust 유니코드 단순 접기를 따릅니다.
 - 숫자 4300자리를 넘는 구 파이썬 `int()`/`Fraction()` 한도 오류와 깊은 괄호의 `RecursionError` 는 재현하지 않습니다.
