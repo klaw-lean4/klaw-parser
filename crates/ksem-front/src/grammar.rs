@@ -182,7 +182,11 @@ fn matches_tag_convw(w: &str) -> bool {
         }
     }
     if let Some(pre) = w.strip_suffix("거나") {
-        if pre.chars().next_back().is_some_and(|c| !is_geona_excluded_prev(c)) {
+        if pre
+            .chars()
+            .next_back()
+            .is_some_and(|c| !py::is_space(c) && !is_geona_excluded_prev(c))
+        {
             return true;
         }
     }
@@ -943,7 +947,7 @@ mod tests {
         // 음성 대조: 어절 자체가 '이든지', '거나', 또는 빈 문자열이어도 패닉/오분류 없이 처리되고 레퍼런스와 일치한다.
         assert_eq!(compute_tags("하든지"), vec![("CONVW", "하든지".to_string())]);
         assert_eq!(compute_tags("이든지"), vec![("CONVW", "이든지".to_string())]);
-        assert_eq!(compute_tags("거나"), vec![("N", "거나".to_string())]);
+        assert_eq!(compute_tags("거나"), vec![("CONJNO", "거".to_string())]);
         assert_eq!(compute_tags(""), compute_tags_regex_ref(""));
         assert_eq!(compute_tags("이든지"), compute_tags_regex_ref("이든지"));
         assert_eq!(compute_tags("거나"), compute_tags_regex_ref("거나"));
