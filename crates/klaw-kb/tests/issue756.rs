@@ -52,7 +52,9 @@ impl Mock {
     }
 }
 
-fn spawn_server(handler: Arc<dyn Fn(usize, &str) -> (String, String) + Send + Sync>) -> Mock {
+type MockHandler = Arc<dyn Fn(usize, &str) -> (String, String) + Send + Sync>;
+
+fn spawn_server(handler: MockHandler) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").expect("목 서버 바인드 실패");
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -346,7 +348,7 @@ fn page_termination_uses_raw_rows_not_parsed_items() {
     let queries = dir.join("q.txt");
     std::fs::write(&queries, "분할\n").unwrap();
 
-    let handler: Arc<dyn Fn(usize, &str) -> (String, String) + Send + Sync> =
+    let handler: MockHandler =
         Arc::new(|idx, path| {
             assert!(path.contains("target=lstrmAI"), "예상 밖 요청: {path}");
             let mut rows = Vec::new();
@@ -421,7 +423,7 @@ fn refresh_removes_previous_collected_records() {
     let queries = dir.join("q.txt");
     std::fs::write(&queries, "분할\n").unwrap();
 
-    let handler: Arc<dyn Fn(usize, &str) -> (String, String) + Send + Sync> = Arc::new(|_i, _p| {
+    let handler: MockHandler = Arc::new(|_i, _p| {
         (
             "application/json; charset=utf-8".to_string(),
             r#"{"LsTrmSearch":{"검색결과개수":"1","법령용어":{"법령용어명":"새용어","법령용어ID":"9"}}}"#
@@ -828,7 +830,8 @@ fn failures_cache_is_validated_and_deduplicated() {
     let header = header.lines().next().unwrap().to_string();
     let record = serde_json::to_string(&fresh[0]).unwrap();
     let mut body = format!("{header}\n{record}\n{record}\n");
-    for mut rec in [fresh[0].clone()] {
+    {
+        let mut rec = fresh[0].clone();
         rec.count = 0;
         body.push_str(&serde_json::to_string(&rec).unwrap());
         body.push('\n');
