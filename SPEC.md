@@ -14,7 +14,7 @@
    - `ksem-front sentence-ir [--input FILE|-] [--out FILE|-] [--jobs N] [--producer NAME] [--require-all-parsed]`: `klaw-spec` (`v0.1.0`) `klaw.spec.v1.ast` 스트림(`StreamHeader` + `AstUnit`)을 읽어 단위 보존 등식(`input == ok + failed + skipped`)을 검증하고 `klaw.spec.v1.sentence_ir` 스트림(`StreamHeader` + `ClauseParseResult`)을 원자적으로 방출한다. 헤더·행 수 누락, 봉투·좌표 오류(중복 `UnitCoord` 포함), 보존 등식 불일치 시 종료 코드 `1`로 실패한다. 봉투 스킵은 `is_context_skeleton=true`, `Lifecycle::Deleted`, `norm_semantic_enabled=false`를 대상(추가로 `empty_after_clean`·`deleted_clause_text`·비규범 `[수식]` 전용 텍스트도 `SkippedByEnvelope`로 보존)으로 하며, `Live`/`Future`/`Expired` 단위는 `norm_semantic_enabled`를 단일 파싱 게이트로 삼는다(시효 구분이 필요한 소비자는 `coord`로 원본 `AstUnit` 봉투와 조인한다).
    - `ksem-front verify-ir [--input FILE|-] [--expected-units N] [--require-all-parsed]`: `klaw.spec.v1.sentence_ir` 스트림의 `StreamHeader.expected_rows`, 공허 `ParsedReadings` 부재, 단위·절 보존 등식을 검증한다.
    - 비규범 텍스트·플래그·출력 계약:
-     - 호·목(`ItemCode` 존재) 단위의 `[수식]` 전용 텍스트도 비-item 단위와 동일하게 `SkippedByEnvelope`(`non_normative_formula_or_table`)로 보존한다.
+     - 호·목(`ItemCode` 존재) 단위의 `[수식]` 전용 텍스트(괄호·콜론 변형 `([수식])`·`[수식]:` 포함, 전일치)도 비-item 단위와 동일하게 `SkippedByEnvelope`(`non_normative_formula_or_table`)로 보존한다. `[수식]에 따라 산정한다.` 같은 부분 포함 규범 텍스트는 스킵하지 않는다. 비-item 단위의 `[수식]:`가 LEADIN으로 읽히는 기존 분석 동작은 바꾸지 않는다(호·목에는 도입부 역할이 없어 공허한 ITEM 읽기가 된다).
      - `--require-all-parsed`는 `sentence-ir`·`verify-ir` 모두 `failed`뿐 아니라 `skipped`(`units.skipped`·`clauses.skipped`)도 0이어야 통과하며, 하나라도 있으면 종료 코드 `1`로 실패한다(모든 단위·절이 `ParsedReadings`여야 함).
      - `--out FILE`은 아직 없는 경로 또는 원자적 `rename` 교체가 가능한 정규 파일만 허용한다. 심볼릭 링크·디렉터리·`/dev/null` 같은 비정규 파일은 종료 코드 `1`로 거부하며 표준출력은 `--out -`(기본값)을 쓴다.
    - 비정상 CLI 인자는 패닉 없이 종료 코드 `2`로 종료한다.

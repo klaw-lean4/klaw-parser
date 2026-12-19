@@ -700,6 +700,18 @@ pub fn parse_ast_unit_with_table(
     parse_ast_unit_indexed(1, unit, table).map(|(_, rows)| rows)
 }
 
+/// 호·목 단위 전용 `[수식]` 텍스트 판정: `FORMULA_ONLY`에 괄호·콜론 변형을 더한다.
+/// 전일치라 `[수식]에 따라 산정한다.` 같은 부분 포함 규범 텍스트는 걸리지 않는다.
+fn is_formula_only_item_text(cleaned: &str) -> bool {
+    static ITEM_FORMULA_ONLY: std::sync::LazyLock<fancy_regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            crate::py::re_full(
+                r"\s*(?:\(\s*(?:\[수식\]\s*)+\)|(?:\[수식\]\s*)+)\s*[:：]?\s*[.。,、]?\s*",
+            )
+        });
+    crate::py::is_match(&ITEM_FORMULA_ONLY, cleaned)
+}
+
 fn parse_ast_unit_indexed(
     line: usize,
     unit: &AstUnit,
@@ -770,7 +782,9 @@ fn parse_ast_unit_indexed(
     if is_item_unit {
         // 호·목 단위의 `[수식]` 전용 텍스트도 비-item 단위와 같은 비규범 수식으로 스킵해
         // `parsed_readings(modality=ITEM, consequence="[수식]")`라는 공허한 읽기를 만들지 않는다.
-        if crate::py::is_match(&crate::lexer::FORMULA_ONLY, &cleaned) {
+        // 괄호·콜론 변형(`([수식])`, `[수식]:`)도 같은 전용 텍스트로 본다. 비-item 단위의
+        // `[수식]:`가 LEADIN으로 읽히는 기존 분석 동작은 바꾸지 않는다(호·목에는 도입부 역할이 없다).
+        if is_formula_only_item_text(&cleaned) {
             return Ok((
                 UnitOutcome::Skipped,
                 vec![ClauseParseResult::SkippedByEnvelope {
@@ -1654,6 +1668,60 @@ mod tests {
             readings.iter().all(|r| r.consequence != "[수식]"),
             "readings={readings:?}"
         );
+    }
+
+    #[test]
+    fn item_formula_only_variants_are_skipped_and_partial_text_is_not() {
+        // 양성 대조: 괄호·콜론 변형도 `[수식]` 전용 텍스트로 스킵한다.
+        for (idx, text) in ["[수식]:", "([수식])", "([수식]):", "[수식]：", "([수식] [수식])"]
+            .into_iter()
+            .enumerate()
+        {
+            let unit = mk_unit(
+                &format!("제{}조", idx + 1),
+                Some(1),
+                Some("1"),
+                None,
+                text,
+                live_envelope(),
+            );
+            let (rows, report) = parse_ast_units(&[unit]).unwrap();
+            assert_eq!(report.units.skipped, 1, "{text}");
+            assert!(
+                matches!(
+                    &rows[0],
+                    ClauseParseResult::SkippedByEnvelope { envelope_reason, .. }
+                        if envelope_reason == "non_normative_formula_or_table"
+                ),
+                "{text}: {rows:?}"
+            );
+        }
+
+        // 음성 대조: 부분 포함 규범 텍스트와 단위 주석이 붙은 텍스트는 스킵하지 않는다.
+        for (idx, text) in [
+            "[수식]에 따라 산정한다.",
+            "다음 각 호의 [수식]",
+            "[수식] (단위: 원)",
+            "([수식]에 따라 산정한다)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let unit = mk_unit(
+                &format!("제{}조", idx + 11),
+                Some(1),
+                Some("1"),
+                None,
+                text,
+                live_envelope(),
+            );
+            let (rows, report) = parse_ast_units(&[unit]).unwrap();
+            assert_eq!(report.units.skipped, 0, "{text}");
+            assert!(
+                !matches!(rows[0], ClauseParseResult::SkippedByEnvelope { .. }),
+                "{text}: {rows:?}"
+            );
+        }
     }
 
     #[test]
