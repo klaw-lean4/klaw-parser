@@ -36,6 +36,20 @@ static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
 static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S|$)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S|$)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S|$)|[ㅇ○]\s+(?=\S|$))")
 });
+static INLINE_ITEM_MARK_HEAD_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:(?:\d{1,2}|[가-하])\.(?:\s+|$)|\((?:[a-z가-하]|\d{1,2})\)(?:\s+|$)|(?:\d{1,2}|[a-z가-하])\)(?:\s+|$)|[ㅇ○](?:\s+|$))")
+});
+
+fn is_inline_item_mark_head(part: &str) -> bool {
+    py::is_match(&INLINE_ITEM_MARK_HEAD_RX, part)
+}
+
+fn is_ref_only_token(tok: &str) -> bool {
+    tok.starts_with("⟦R")
+        && tok.ends_with('⟧')
+        && tok.len() > 7
+        && tok[4..tok.len() - 3].bytes().all(|b| b.is_ascii_digit())
+}
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
 static NOT_PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| {
@@ -534,7 +548,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
                 push_unique_strs(&mut inline_incl, &lx.incl);
                 for (start, end) in spans {
                     let part = strip(&clause[start..end]);
-                    if part.is_empty() || py::is_match(&INLINE_ITEM_MARK_RX, part) {
+                    if part.is_empty() || is_inline_item_mark_head(part) {
                         // 빈 번호 항목(예: "1.  2. 신고할 것" 또는 끝의 "2.")은 침묵 건너뛰지 않고 목록 매칭을 거부한다 (#11).
                         all_ok = false;
                         break;
@@ -1060,11 +1074,7 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
         let ir = dict! {"mod" => V::s("ITEM"), "np" => V::s(""), "refs" => refs.clone()};
         return (true, withax(vec![("rule", V::s("refOnly")), ("readings", V::i(1)), ("ir", V::List(vec![ir])), ("refs", refs)], vec![]));
     }
-    if words.len() == 1
-        && words[0].starts_with("⟦R")
-        && words[0].ends_with('⟧')
-        && words[0][4..words[0].len() - 3].bytes().all(|b| b.is_ascii_digit())
-    {
+    if words.len() == 1 && is_ref_only_token(words[0]) {
         // 본문 없이 참조 표지(`⟦Rk⟧`)만 남은 호는 불완전 절단이므로 공허 통과시키지 않는다 (#11, INV-03).
         return (
             false,
@@ -1865,6 +1875,25 @@ mod tests {
         assert_eq!(ir4.get("mod"), Some(&V::s("DEF")), "DEF 기대: {res4:?}");
         assert_eq!(ir4.get("term"), Some(&V::s("단서시설")));
         assert_eq!(ir4.get("body"), Some(&V::s("토지에 정착하는 영구 구조물")));
+    }
+
+    #[test]
+    fn inline_item_mark_head_and_ref_only_token_boundaries() {
+        // 1) 중첩 표지가 본문에 포함된 정상 항목은 오탐으로 거부되지 않아야 하고, 선두 표지/표지 단독 조각만 거부해야 한다 (#11)
+        assert!(!is_inline_item_mark_head("신청인이 (1) 서류를 제출"));
+        assert!(!is_inline_item_mark_head("제3조에 따른 (가) 사항"));
+        assert!(is_inline_item_mark_head("2. 신고할 것"));
+        assert!(is_inline_item_mark_head("2."));
+        assert!(is_inline_item_mark_head("(1)"));
+        assert!(is_inline_item_mark_head("가)"));
+        assert!(is_inline_item_mark_head("ㅇ"));
+
+        // 2) 빈 숫자 슬라이스(`⟦R⟧`)는 refOnlyItem 표지로 매칭되지 않고, 실제 숫자 표지만 매칭되어야 한다 (#11)
+        assert!(!is_ref_only_token("⟦R⟧"));
+        assert!(!is_ref_only_token("⟦R0a⟧"));
+        assert!(!is_ref_only_token("⟦E0⟧"));
+        assert!(is_ref_only_token("⟦R0⟧"));
+        assert!(is_ref_only_token("⟦R12⟧"));
     }
 }
 
