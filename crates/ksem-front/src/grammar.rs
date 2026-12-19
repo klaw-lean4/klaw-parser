@@ -58,10 +58,17 @@ pub fn batchim_phonetic(ch: char) -> i32 {
 
 #[inline]
 fn is_lexical_time_case_noun(stem: &str) -> bool {
-    matches!(
+    if matches!(
         stem,
         "그때" | "이때" | "한때" | "저때" | "어느때" | "아무때" | "제때"
-    )
+    ) {
+        return true;
+    }
+    // 관형절 어미(`-한/-된/-할/-될/-는/-은/-던/-을`)가 바로 붙은 `신청한경우` 등은 `CONDW` 전용을 유지하고,
+    // `사고경우`·`예외경우` 같은 비관형 복합 명사는 명사(`N`/`TOP`/`DAT`) 대안을 함께 열어 둔다 (#11, #19).
+    stem.strip_suffix("경우").is_some_and(|pre| {
+        !pre.is_empty() && !pre.ends_with(['한', '된', '할', '될', '는', '은', '던', '을'])
+    })
 }
 
 #[inline]
@@ -395,6 +402,14 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
         if is_lexical_time_case_noun(stem) {
             if stem == w {
                 return vec![("CONDW", stem.to_string()), ("N", w.to_string())];
+            }
+            if w.ends_with("에는") {
+                let base_stem = &w[..w.len() - '는'.len_utf8()];
+                return vec![
+                    ("CONDW", stem.to_string()),
+                    ("DAT", stem.to_string()),
+                    ("TOP", base_stem.to_string()),
+                ];
             }
             if w.ends_with('는') {
                 let base_stem = &w[..w.len() - '는'.len_utf8()];
@@ -807,6 +822,14 @@ mod tests {
             if is_lexical_time_case_noun(&stripped) {
                 if stripped == w {
                     return vec![("CONDW", stripped), ("N", w.to_string())];
+                }
+                if w.ends_with("에는") {
+                    let base_stem = &w[..w.len() - '는'.len_utf8()];
+                    return vec![
+                        ("CONDW", stripped.clone()),
+                        ("DAT", stripped),
+                        ("TOP", base_stem.to_string()),
+                    ];
                 }
                 if w.ends_with('는') {
                     let base_stem = &w[..w.len() - '는'.len_utf8()];
