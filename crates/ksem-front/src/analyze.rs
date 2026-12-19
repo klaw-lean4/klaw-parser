@@ -34,7 +34,7 @@ static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
 static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:[,;]\s*|\s+)(?:또는|및|혹은|그리고)\s*$"));
 static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S|$)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S|$)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S|$)|[ㅇ○]\s+(?=\S|$))")
+    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.(?!\d)\s*(?=\S|$)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S|$)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S|$)|[ㅇ○]\s+(?=\S|$))")
 });
 static INLINE_ITEM_MARK_HEAD_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:(?:\d{1,2}|[가-하])\.(?:\s+|$)|\((?:[a-z가-하]|\d{1,2})\)(?:\s+|$)|(?:\d{1,2}|[a-z가-하])\)(?:\s+|$)|[ㅇ○](?:\s+|$))")
@@ -262,10 +262,9 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
                         if !stem.is_empty() && nouns.contains(stem) {
                             let stem_last = stem.chars().next_back().unwrap();
                             let stem_pb = crate::grammar::batchim_phonetic(stem_last);
-                            if (suf == "과" && stem_pb == 0) || (suf == "와" && stem_pb > 0) {
-                                continue;
-                            }
-                            if suf == "은" && crate::grammar::batchim(stem_last) == 0 {
+                            if (matches!(suf, "과" | "은" | "이" | "을") && stem_pb == 0)
+                                || (matches!(suf, "와" | "는" | "가" | "를") && stem_pb > 0)
+                            {
                                 continue;
                             }
                             let mut set: BTreeSet<(&'static str, String)> = tags.into_iter().collect();

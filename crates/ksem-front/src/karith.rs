@@ -462,6 +462,26 @@ struct P<'a> {
     sizes: Vec<Option<(usize, usize)>>,
 }
 
+fn is_zero_expr(v: &V) -> bool {
+    match v {
+        V::List(xs) if xs.len() >= 2 && xs[0] == V::s("num") => {
+            matches!(&xs[1], V::Int(z) if z.is_zero())
+        }
+        V::List(xs) if xs.len() == 2 && xs[0] == V::s("var") => {
+            if let V::Str(s) = &xs[1] {
+                if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+                    return number(rest).is_some_and(|nv| is_zero_expr(&nv));
+                }
+            }
+            false
+        }
+        V::List(xs) if xs.len() == 3 && xs[0] == V::s("sub") => {
+            is_zero_expr(&xs[1]) && is_zero_expr(&xs[2])
+        }
+        _ => false,
+    }
+}
+
 impl P<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.ts.get(self.pos)
@@ -535,15 +555,7 @@ impl P<'_> {
             if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
             }
-            if op == '/'
-                && matches!(
-                    &b,
-                    V::List(xs)
-                        if xs.len() >= 2
-                            && xs[0] == V::s("num")
-                            && matches!(&xs[1], V::Int(z) if z.is_zero())
-                )
-            {
+            if op == '/' && is_zero_expr(&b) {
                 return Err("divByZero");
             }
             e = V::List(vec![V::s(if op == '*' { "mul" } else { "div" }), e, b]);
@@ -751,13 +763,14 @@ pub fn formulas(text: &str) -> Vec<V> {
                 let v = m.get(2).unwrap().as_str().to_string();
                 match legend.iter_mut().find(|e| e.0 == k) {
                     Some(e) => {
-                        if e.1 != v {
+                        if !e.1.split("; ").any(|part| part == v) {
                             e.1.push_str("; ");
                             e.1.push_str(&v);
                         }
                     }
                     None => legend.push((k.clone(), v)),
                 }
+                pending_frac = false;
                 last = Some(k);
                 cur = None;
             } else if let Some(q) = &q {

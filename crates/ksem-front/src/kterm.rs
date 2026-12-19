@@ -251,12 +251,23 @@ impl TermTable {
 
     /// 인메모리 엔트리 목록에서 `TermTable`을 생성한다(단위 테스트 및 `klaw-kb` 게이트용).
     pub fn from_entries(nouns: Vec<String>, subs: Vec<(String, String)>) -> Self {
-        let noun_set: HashSet<String> = nouns.into_iter().filter(|n| is_valid_noun(n)).collect();
+        let mut dropped_nouns = 0usize;
+        let mut noun_set = HashSet::new();
+        for n in nouns {
+            if !is_valid_noun(&n) || !noun_set.insert(n) {
+                dropped_nouns += 1;
+            }
+        }
+        let mut dropped_subs = 0usize;
         let mut to = HashMap::new();
         let mut meta = HashMap::new();
         for (f, t) in subs {
             if !is_valid_sub(&f, &t) {
+                dropped_subs += 1;
                 continue;
+            }
+            if to.contains_key(&f) {
+                dropped_subs += 1;
             }
             meta.insert(f.clone(), format!("S:{f}->{t}"));
             to.insert(f, t);
@@ -287,9 +298,9 @@ impl TermTable {
         };
         let report = TermLoadReport {
             loaded_nouns: noun_set.len(),
-            dropped_nouns: 0,
+            dropped_nouns,
             loaded_subs: to.len(),
-            dropped_subs: 0,
+            dropped_subs,
         };
         Self {
             nouns: noun_set,

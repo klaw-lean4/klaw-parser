@@ -251,3 +251,50 @@ fn knorm_and_kterm_strict_schema_whitespace_and_particle_attached_nouns() {
     let (item_ok, item_res) = analyze_item_with_table("새밝은 위원회가 정하는 사항", &tbl);
     assert!(item_ok, "item_res={}", dump_v(&item_res));
 }
+
+
+#[test]
+fn round2_review_regressions() {
+    // 1) 소수점(1.5배, 0.5배)은 인라인 항목 표지로 오분할되지 않는다 (#11).
+    let (ok, res) = analyze_clause("금액의 1.5배를 초과하는 금액");
+    assert!(ok, "1.5배 문장이 실패함: {res:?}");
+    assert_ne!(
+        res.get("rule").and_then(|v| match v {
+            V::Str(s) => Some(s.as_str()),
+            _ => None,
+        }),
+        Some("inline_items"),
+        "소수점 1.5배가 inline_items 로 오분할됨: {res:?}"
+    );
+
+    // 2) 음수 0 및 `0 - 0` 제수는 divByZero 로 거부한다 (#11).
+    for bad in ["1/-0", "1/-0.0", "A/-0.0", "1/- 0"] {
+        let (expr, err) = karith::parse_expr(bad, &[], false);
+        assert!(expr.is_none(), "{bad} should fail: {expr:?}");
+        assert_eq!(err.as_deref(), Some("divByZero"), "{bad}: {err:?}");
+    }
+
+    // 3) 분수선 뒤 범례가 끼면 pending_frac 가 초기화되고, 중복 범례 정의는 다시 붙지 않는다 (#11).
+    let box_txt = "┌───────────────┐\n│ ─────── │\n│ A: 기본세액 │\n│ A: 가산세액 │\n│ A: 기본세액 │\n│ 세액 = A + B │\n└───────────────┘";
+    let fs = karith::formulas(box_txt);
+    assert_eq!(fs.len(), 1, "박스 산식 1건 기대: {fs:?}");
+    let f0 = &fs[0];
+    assert_ne!(f0.get("reason"), Some(&V::s("fraction")), "{f0:?}");
+    let legend_str = format!("{f0:?}");
+    assert!(legend_str.contains("기본세액; 가산세액"), "중복 범례 병합 오류: {legend_str}");
+    assert!(!legend_str.contains("가산세액; 기본세액"), "중복 범례 재추가됨: {legend_str}");
+
+    // 4) TermTable::from_entries 의 dropped_* 집계 검증 (#11).
+    let tbl = TermTable::from_entries(
+        vec!["세미나".into(), "세미나".into(), "토지 분할".into()],
+        vec![
+            ("신고".into(), "통지".into()),
+            ("신고".into(), "보고".into()),
+            ("같다".into(), "같다".into()),
+        ],
+    );
+    assert_eq!(tbl.report.loaded_nouns, 1);
+    assert_eq!(tbl.report.dropped_nouns, 2);
+    assert_eq!(tbl.report.loaded_subs, 1);
+    assert_eq!(tbl.report.dropped_subs, 2);
+}
