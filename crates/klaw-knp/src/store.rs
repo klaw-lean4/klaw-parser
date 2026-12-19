@@ -1452,4 +1452,46 @@ mod fix815_tests {
         assert_eq!(knp1, knp2, "주석/테스트/공백 변경으로 np 네임스페이스가 바뀌면 안 됩니다");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stage0_repro_knp_underinvalidation_counterexamples() {
+        // 반례 1: 구두점 토큰 경계 접힘 (`a && b` vs `a & &b`)
+        assert_ne!(
+            strip_rust_for_hash("fn f() { let _ = a && b; }"),
+            strip_rust_for_hash("fn f() { let _ = a & &b; }"),
+            "서로 다른 연산자 토큰(`&&` vs `& &`)이 같은 정규형으로 접히면 안 됩니다"
+        );
+
+        // 반례 2: 파일 중간 `#[cfg(test)]` 아이템 뒤 프로덕션 코드 절단 금지
+        let mid_v1 = "#[cfg(test)]\nfn helper() {}\npub fn prod() -> u32 { 1 }";
+        let mid_v2 = "#[cfg(test)]\nfn helper() {}\npub fn prod() -> u32 { 2 }";
+        assert_ne!(
+            strip_rust_for_hash(mid_v1),
+            strip_rust_for_hash(mid_v2),
+            "#[cfg(test)] 헬퍼 뒤 프로덕션 코드 변경이 해시에서 잘리면 안 됩니다"
+        );
+
+        // 반례 3: 원시 문자열(r#"..."#) 내부 따옴표·주석 마커 뒤 프로덕션 코드 증발 금지
+        let raw_v1 = "fn f() -> u32 { let _s = r#\"x \" // c\"#; 1 }";
+        let raw_v2 = "fn f() -> u32 { let _s = r#\"x \" // c\"#; 2 }";
+        assert_ne!(
+            strip_rust_for_hash(raw_v1),
+            strip_rust_for_hash(raw_v2),
+            "raw string 뒤 프로덕션 토큰 변경이 주석으로 삼켜지면 안 됩니다"
+        );
+
+        // 반례 4: 지정된 libkiwi 경로 읽기 실패가 미지정(None)과 동일한 빈 해시로 침묵 폴백되면 안 됨
+        let dir = tmpdir("stage0_missing_lib");
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("dict.bin"), b"kiwi-model").unwrap();
+        let missing_lib = dir.join("missing_libkiwi.so");
+        let (m_none, _) = namespaces_with_lib(model.to_str().unwrap(), None);
+        let (m_missing, _) = namespaces_with_lib(model.to_str().unwrap(), Some(&missing_lib));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(
+            m_none, m_missing,
+            "libkiwi 읽기 실패가 None 과 동일한 네임스페이스로 침묵 폴백되면 안 됩니다"
+        );
+    }
 }
