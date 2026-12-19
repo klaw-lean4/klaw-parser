@@ -223,14 +223,14 @@ impl KbStore {
             let Some(t) = v
                 .get("target")
                 .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
             else {
                 return Err(format!("queries_done.jsonl {line_no}행 target 필드 오류"));
             };
             let Some(q) = v
                 .get("query")
                 .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
             else {
                 return Err(format!("queries_done.jsonl {line_no}행 query 필드 오류"));
             };
@@ -543,6 +543,7 @@ impl KbStore {
 
     /// `failed.jsonl`을 엄격히 검증해 `(고유 (target, query) 수, 원시 줄 수)`를 돌려준다 (#12).
     /// 손상 줄을 건너뛰면 manifest 건수와 우연히 맞아 침묵 통과하므로 오류로 드러낸다.
+    /// 의미상 빈 레코드(공백뿐인 target/query/error, 알 수 없는 target)도 같은 이유로 거부한다.
     fn failed_counts_strict(&self) -> Result<(u64, u64), String> {
         let p = self.path("failed.jsonl");
         let f = match File::open(&p) {
@@ -574,18 +575,26 @@ impl KbStore {
             let Some(t) = v
                 .get("target")
                 .and_then(|x| x.as_str())
-                .filter(|x| !x.is_empty())
+                .filter(|x| !x.trim().is_empty())
             else {
                 return Err(format!("failed.jsonl {line_no}행 target 필드 오류"));
             };
+            if target_data_file(t).is_none() {
+                return Err(format!(
+                    "failed.jsonl {line_no}행에 알 수 없는 target 이 있습니다: {t}"
+                ));
+            }
             let Some(q) = v
                 .get("query")
                 .and_then(|x| x.as_str())
-                .filter(|x| !x.is_empty())
+                .filter(|x| !x.trim().is_empty())
             else {
                 return Err(format!("failed.jsonl {line_no}행 query 필드 오류"));
             };
-            if v.get("error").and_then(|x| x.as_str()).is_none() {
+            if v.get("error")
+                .and_then(|x| x.as_str())
+                .is_none_or(|x| x.trim().is_empty())
+            {
                 return Err(format!("failed.jsonl {line_no}행 error 필드 오류"));
             }
             uniq.insert((t.to_string(), q.to_string()));

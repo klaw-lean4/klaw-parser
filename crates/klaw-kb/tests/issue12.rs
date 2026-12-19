@@ -9,7 +9,7 @@ use klaw_kb::gate::{
     compute_unique_rescued, modality_ok, run_gate, validate_sub, verify_emitted_table,
 };
 use klaw_kb::model::{
-    FailureRecord, LegalTerm, NounRule, RuleSource, RuleTable, TermRelation, REL_SYNONYM,
+    FailureRecord, LegalTerm, NounRule, RuleSource, RuleTable, SubRule, TermRelation, REL_SYNONYM,
 };
 use klaw_kb::store::KbStore;
 use std::fs;
@@ -188,6 +188,34 @@ fn store_lock_token_load_done_strict_and_manifest_gate_reconciliation() {
     store.write_manifest().unwrap();
     assert!(store.verify_and_read_for_gate().is_ok());
 
+    // 의미상 빈 failed 레코드(공백 target/query, 빈·공백 error, 알 수 없는 target)도
+    // manifest 를 다시 써 건수가 맞아도 게이트 검증이 거부해야 한다 (INV-01/02/05).
+    for bad_line in [
+        r#"{"target":" ","query":"q","error":"e"}"#,
+        r#"{"target":"lstrmAI","query":" ","error":"e"}"#,
+        r#"{"target":"lstrmAI","query":"q","error":""}"#,
+        r#"{"target":"lstrmAI","query":"q","error":"   "}"#,
+        r#"{"target":"nope","query":"q","error":"e"}"#,
+    ] {
+        fs::write(store.path("failed.jsonl"), format!("{bad_line}\n")).unwrap();
+        store.write_manifest().unwrap();
+        let err = store
+            .verify_and_read_for_gate()
+            .expect_err("의미상 빈 failed 레코드를 침묵 통과시키면 안 됨");
+        assert!(err.contains("failed.jsonl"), "{bad_line}: {err}");
+    }
+    // 양성 대조: 알려진 target 의 온전한 failed 레코드는 manifest 재작성 뒤 통과해야 한다.
+    fs::write(
+        store.path("failed.jsonl"),
+        "{\"target\":\"lstrmAI\",\"query\":\"q\",\"error\":\"HTTP 500\"}\n",
+    )
+    .unwrap();
+    store.write_manifest().unwrap();
+    assert!(store.verify_and_read_for_gate().is_ok());
+    fs::remove_file(store.path("failed.jsonl")).unwrap();
+    store.write_manifest().unwrap();
+    assert!(store.verify_and_read_for_gate().is_ok());
+
     // manifest 작성 뒤 데이터 파일이 삭제·절단되거나 손상 줄이 끼면 게이트 검증이 거부해야 한다.
     fs::write(store.path("dlytrm_rlt.jsonl"), "{broken_json\n").unwrap();
     assert!(store.verify_and_read_for_gate().is_err());
@@ -196,6 +224,17 @@ fn store_lock_token_load_done_strict_and_manifest_gate_reconciliation() {
     assert!(
         store.verify_and_read_for_gate().is_err(),
         "manifest 에 기록된 lstrm_ai.jsonl 이 사라졌는데 통과하면 안 됨"
+    );
+
+    // 완료 기록도 공백뿐인 query 는 의미상 빈 레코드라 엄격 검증이 거부해야 한다.
+    fs::write(
+        store.path("queries_done.jsonl"),
+        "{\"target\":\"lstrmAI\",\"query\":\" \",\"count\":0}\n",
+    )
+    .unwrap();
+    assert!(
+        store.load_done_strict().is_err(),
+        "공백뿐인 query 완료 기록을 침묵 통과시키면 안 됨"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -579,6 +618,165 @@ fn gate_modality_bidirectional_multiword_verdict_empty_id_and_consumer_contract(
     );
     assert!(single_table.nouns.is_empty(), "{single_table:?}");
     assert!(!single_verdicts[0].ok);
+
+    // 깨진 명사 2건: 첫 탈락 뒤 남은 단일 규칙까지 재검증해 둘 다 탈락해야 한다.
+    // 탈락 뒤 규칙 1건에서 멈추는 조기 break 가 되살아나면 이 케이스가 실패한다.
+    let broken_fail2 = FailureRecord {
+        text: "엉망 또는".to_string(),
+        count: 2,
+        reason: "danglingConj".to_string(),
+        at: "또는".to_string(),
+        tail: String::new(),
+        law: "000003".to_string(),
+        art: 3,
+        unit: "item".to_string(),
+    };
+    let mut two_broken_table = RuleTable {
+        version: 1,
+        nouns: vec![
+            NounRule {
+                noun: "엉터리".to_string(),
+                term_id: "2".to_string(),
+                source: "lstrmAI".to_string(),
+                src: RuleSource {
+                    law: "000002".to_string(),
+                    art: 2,
+                    text: broken_fail.text.clone(),
+                },
+            },
+            NounRule {
+                noun: "엉망".to_string(),
+                term_id: "3".to_string(),
+                source: "lstrmAI".to_string(),
+                src: RuleSource {
+                    law: "000003".to_string(),
+                    art: 3,
+                    text: broken_fail2.text.clone(),
+                },
+            },
+        ],
+        substitutions: Vec::new(),
+    };
+    let mut two_broken_verdicts = vec![
+        klaw_kb::model::GateVerdict {
+            rule: "N:엉터리".to_string(),
+            to: None,
+            ok: true,
+            why: None,
+            gain: 2,
+            examples: vec![broken_fail.text.clone()],
+        },
+        klaw_kb::model::GateVerdict {
+            rule: "N:엉망".to_string(),
+            to: None,
+            ok: true,
+            why: None,
+            gain: 2,
+            examples: vec![broken_fail2.text.clone()],
+        },
+    ];
+    klaw_kb::gate::reverify_combined_table(
+        &mut two_broken_table,
+        &mut two_broken_verdicts,
+        &[&broken_fail, &broken_fail2],
+        &[],
+        2,
+    );
+    assert!(two_broken_table.nouns.is_empty(), "{two_broken_table:?}");
+    assert!(two_broken_verdicts.iter().all(|v| !v.ok && v.gain == 0));
+
+    // 단일 깨진 치환도 재검증 대상이다. 치환 뒤에도 출처 문장이 읽히지 않으면 탈락해야 한다.
+    let broken_sub_fail = FailureRecord {
+        text: "주식의 쪼개거나 또는".to_string(),
+        count: 2,
+        reason: "danglingConj".to_string(),
+        at: "또는".to_string(),
+        tail: String::new(),
+        law: "000004".to_string(),
+        art: 4,
+        unit: "item".to_string(),
+    };
+    let broken_sub = SubRule {
+        find: "쪼개거나".to_string(),
+        to: "분할".to_string(),
+        term_id: "r9".to_string(),
+        rel_cd: REL_SYNONYM.to_string(),
+        source: "dlytrmRlt".to_string(),
+        src: RuleSource {
+            law: "000004".to_string(),
+            art: 4,
+            text: broken_sub_fail.text.clone(),
+        },
+    };
+    let broken_sub_verdict = klaw_kb::model::GateVerdict {
+        rule: "S:쪼개거나->분할".to_string(),
+        to: Some("분할".to_string()),
+        ok: true,
+        why: None,
+        gain: 2,
+        examples: vec![broken_sub_fail.text.clone()],
+    };
+    let mut single_sub_table = RuleTable {
+        version: 1,
+        nouns: Vec::new(),
+        substitutions: vec![broken_sub.clone()],
+    };
+    let mut single_sub_verdicts = vec![broken_sub_verdict.clone()];
+    klaw_kb::gate::reverify_combined_table(
+        &mut single_sub_table,
+        &mut single_sub_verdicts,
+        &[],
+        &[&broken_sub_fail],
+        2,
+    );
+    assert!(
+        single_sub_table.substitutions.is_empty(),
+        "{single_sub_table:?}"
+    );
+    assert!(!single_sub_verdicts[0].ok);
+    assert_eq!(single_sub_verdicts[0].gain, 0);
+    assert!(single_sub_verdicts[0].examples.is_empty());
+
+    // 깨진 치환 + 깨진 명사: 치환 탈락 뒤 남은 단일 명사까지 재검증해 둘 다 탈락해야 한다.
+    // 치환 탈락 뒤 규칙 1건에서 멈추는 조기 break 가 되살아나면 이 케이스가 실패한다.
+    let mut sub_noun_table = RuleTable {
+        version: 1,
+        nouns: vec![NounRule {
+            noun: "엉터리".to_string(),
+            term_id: "2".to_string(),
+            source: "lstrmAI".to_string(),
+            src: RuleSource {
+                law: "000002".to_string(),
+                art: 2,
+                text: broken_fail.text.clone(),
+            },
+        }],
+        substitutions: vec![broken_sub],
+    };
+    let mut sub_noun_verdicts = vec![
+        broken_sub_verdict,
+        klaw_kb::model::GateVerdict {
+            rule: "N:엉터리".to_string(),
+            to: None,
+            ok: true,
+            why: None,
+            gain: 2,
+            examples: vec![broken_fail.text.clone()],
+        },
+    ];
+    klaw_kb::gate::reverify_combined_table(
+        &mut sub_noun_table,
+        &mut sub_noun_verdicts,
+        &[&broken_fail],
+        &[&broken_sub_fail],
+        2,
+    );
+    assert!(sub_noun_table.nouns.is_empty(), "{sub_noun_table:?}");
+    assert!(
+        sub_noun_table.substitutions.is_empty(),
+        "{sub_noun_table:?}"
+    );
+    assert!(sub_noun_verdicts.iter().all(|v| !v.ok && v.gain == 0));
 }
 
 #[test]
@@ -900,6 +1098,25 @@ fn cli_unknown_help_dash_text_bom_partial_overlap_and_atomic_gate_staging() {
     let (snap_terms, _) = store.verify_and_read_for_gate().unwrap();
     assert_eq!(snap_terms.len(), 1);
     assert_eq!(snap_terms[0].name, "스냅샷용어");
+
+    // 음성 대조: 잔류 기록 자리에 디렉터리가 있어 삭제가 실패하면(NotFound 아님)
+    // 적재는 오류로 끝나고 manifest 를 써서 잔류 기록을 정당화하면 안 된다.
+    for stale in ["queries_done.jsonl", "failed.jsonl"] {
+        let bad_cache = root.join(format!("bad-cache-{stale}"));
+        fs::create_dir_all(bad_cache.join(stale)).unwrap();
+        let err = klaw_kb::import_snap::import_snapshot_to_cache(&snap_dir, &bad_cache, 1, 0)
+            .expect_err("잔류 기록 삭제 실패를 침묵 통과시키면 안 됨");
+        // 삭제 실패 자체에서 멈춰야 한다. manifest 작성 단계의 읽기 실패로 우연히
+        // 오류가 나는 경우와 구분해야 삭제 오류 전파 분기가 고정된다.
+        assert!(
+            err.contains("잔류 수집 기록을 지우지 못했습니다") && err.contains(stale),
+            "{stale}: {err}"
+        );
+        assert!(
+            !bad_cache.join("manifest.json").exists(),
+            "{stale} 삭제 실패 뒤 manifest 가 쓰이면 안 됨"
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
