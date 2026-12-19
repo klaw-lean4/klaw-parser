@@ -128,6 +128,15 @@ static SUFFIX_LOOKAHEAD: LazyLock<String> = LazyLock::new(|| {
 static PARTICLE_LOOKAHEAD: LazyLock<String> =
     LazyLock::new(|| suffix_lookahead(KB_PARTICLE_SUFFIXES));
 
+/// 지식베이스 규칙 표 적재 결과 및 탈락 항목 집계 (#11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TermLoadReport {
+    pub loaded_nouns: usize,
+    pub dropped_nouns: usize,
+    pub loaded_subs: usize,
+    pub dropped_subs: usize,
+}
+
 /// 지식베이스 용어 명사 보강 및 동의어 치환 표.
 #[derive(Default)]
 pub struct TermTable {
@@ -139,6 +148,8 @@ pub struct TermTable {
     meta: HashMap<String, String>,
     /// 긴 패턴 우선 + 한글 경계 보호 정규식.
     rx: Option<Regex>,
+    /// 적재·탈락 항목 수 요약.
+    pub report: TermLoadReport,
 }
 
 impl TermTable {
@@ -157,30 +168,85 @@ impl TermTable {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let v: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| format!("kb_term_rules.json 파싱 실패: {e}"))?;
+        let Some(obj) = v.as_object() else {
+            return Err("kb_term_rules.json 최상위는 JSON 객체여야 합니다".into());
+        };
+        if let Some(ver) = obj.get("version") {
+            match ver.as_u64() {
+                Some(1) => {}
+                Some(other) => {
+                    return Err(format!("지원하지 않는 kb_term_rules.json version: {other}"));
+                }
+                None => {
+                    return Err("kb_term_rules.json version 필드는 양의 정수(1)여야 합니다".into());
+                }
+            }
+        }
+        let mut report = TermLoadReport::default();
         let mut nouns = Vec::new();
-        if let Some(arr) = v.get("nouns").and_then(|x| x.as_array()) {
-            for item in arr {
-                if let Some(n) = item.get("noun").and_then(|x| x.as_str()) {
+        let mut seen_nouns = HashSet::new();
+        match obj.get("nouns") {
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    let Some(item_obj) = item.as_object() else {
+                        return Err("kb_term_rules.json nouns 항목은 JSON 객체여야 합니다".into());
+                    };
+                    let Some(n) = item_obj.get("noun").and_then(|x| x.as_str()) else {
+                        return Err("kb_term_rules.json nouns 항목에 문자열 noun 필드가 없습니다".into());
+                    };
                     if is_valid_noun(n) {
+                        if !seen_nouns.insert(n.to_string()) {
+                            return Err(format!("kb_term_rules.json 중복 noun: {n:?}"));
+                        }
                         nouns.push(n.to_string());
+                        report.loaded_nouns += 1;
+                    } else {
+                        report.dropped_nouns += 1;
                     }
                 }
             }
+            Some(_) => return Err("kb_term_rules.json nouns 필드는 배열이어야 합니다".into()),
+            None => {}
         }
         let mut subs = Vec::new();
-        if let Some(arr) = v.get("substitutions").and_then(|x| x.as_array()) {
-            for item in arr {
-                if let (Some(f), Some(t)) = (
-                    item.get("find").and_then(|x| x.as_str()),
-                    item.get("to").and_then(|x| x.as_str()),
-                ) {
+        let mut seen_finds: HashMap<String, String> = HashMap::new();
+        match obj.get("substitutions") {
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    let Some(item_obj) = item.as_object() else {
+                        return Err("kb_term_rules.json substitutions 항목은 JSON 객체여야 합니다".into());
+                    };
+                    let (Some(f), Some(t)) = (
+                        item_obj.get("find").and_then(|x| x.as_str()),
+                        item_obj.get("to").and_then(|x| x.as_str()),
+                    ) else {
+                        return Err(
+                            "kb_term_rules.json substitutions 항목에 문자열 find/to 필드가 없습니다"
+                                .into(),
+                        );
+                    };
                     if is_valid_sub(f, t) {
+                        if let Some(prev) = seen_finds.insert(f.to_string(), t.to_string()) {
+                            return Err(format!(
+                                "kb_term_rules.json 중복 find: {f:?} (기존 {prev:?}, 신규 {t:?})"
+                            ));
+                        }
                         subs.push((f.to_string(), t.to_string()));
+                        report.loaded_subs += 1;
+                    } else {
+                        report.dropped_subs += 1;
                     }
                 }
             }
+            Some(_) => return Err("kb_term_rules.json substitutions 필드는 배열이어야 합니다".into()),
+            None => {}
         }
-        Ok(Self::from_entries(nouns, subs))
+        if obj.get("nouns").is_none() && obj.get("substitutions").is_none() {
+            return Err("kb_term_rules.json 에 nouns 또는 substitutions 필드가 필요합니다".into());
+        }
+        let mut table = Self::from_entries(nouns, subs);
+        table.report = report;
+        Ok(table)
     }
 
     /// 인메모리 엔트리 목록에서 `TermTable`을 생성한다(단위 테스트 및 `klaw-kb` 게이트용).
@@ -219,11 +285,18 @@ impl TermTable {
                 .collect();
             Some(re(&pats.join("|")))
         };
+        let report = TermLoadReport {
+            loaded_nouns: noun_set.len(),
+            dropped_nouns: 0,
+            loaded_subs: to.len(),
+            dropped_subs: 0,
+        };
         Self {
             nouns: noun_set,
             to,
             meta,
             rx,
+            report,
         }
     }
 
@@ -253,29 +326,16 @@ impl TermTable {
             return (s.to_string(), Vec::new());
         }
         out.push_str(&s[last..]);
-        (py::join_ws(&out), used.into_iter().collect())
+        (out, used.into_iter().collect())
     }
 
-    /// 문장에 포함된 `nouns` 후보 어절을 돌려준다.
-    ///
-    /// `analyze::lattice`가 조사 분리 전의 전체 어절(`w`) 단위로 `nouns.contains(w)`를 검사하므로,
-    /// `knorm`과 동일하게 쉼표를 공백으로 바꾼 뒤 정확히 일치하는 어절만 수집한다.
+    /// 문장에 포함된 `nouns` 후보 어절(조사 부착 어간 포함)을 돌려준다 (#11).
     pub fn match_nouns(&self, s: &str) -> HashSet<String> {
-        let mut hit = HashSet::new();
-        if self.nouns.is_empty() {
-            return hit;
-        }
-        let replaced = s.replace(',', " ");
-        for w in py::split_ws(&replaced) {
-            if self.nouns.contains(w) {
-                hit.insert(w.to_string());
-            }
-        }
-        hit
+        match_noun_set(&self.nouns, s)
     }
 
     /// 출처 문장이 두 어절 이상이고, `ksem-front` 재시도 경로(`clean`·문장/절 분리·`knorm`)에서
-    /// `match_nouns`가 후보 명사를 조사 없는 독립 어절로 실제 적중하는지 확인한다 (#835).
+    /// 후보 명사를 조사 없는 독립 어절로 실제 적중하는지 확인한다 (#835).
     pub fn source_hits_noun(text: &str, noun: &str) -> bool {
         if noun.is_empty() {
             return false;
@@ -284,9 +344,12 @@ impl TermTable {
         if py::split_ws(&cleaned.replace(',', " ")).len() < 2 {
             return false;
         }
-        let single = Self::from_entries(vec![noun.to_string()], Vec::new());
+        let has_exact_word = |hay: &str| -> bool {
+            let replaced = hay.replace(',', " ");
+            py::split_ws(&replaced).contains(&noun)
+        };
         let (t_item, _) = crate::knorm::TABLE.apply(&cleaned);
-        if single.match_nouns(&t_item).contains(noun) {
+        if has_exact_word(&t_item) {
             return true;
         }
         for sent in crate::lexer::sentences(&cleaned) {
@@ -296,13 +359,41 @@ impl TermTable {
             }
             for cl in crate::lexer::clauses(s) {
                 let (t_cl, _) = crate::knorm::TABLE.apply(&cl);
-                if single.match_nouns(&t_cl).contains(noun) {
+                if has_exact_word(&t_cl) {
                     return true;
                 }
             }
         }
         false
     }
+}
+
+/// 명사 집합과 문장을 대조해, 독립 어절 또는 허용 조사가 붙은 어간이 집합에 있으면 그 명사 어간을 수집한다 (#11).
+pub(crate) fn match_noun_set(nouns: &HashSet<String>, s: &str) -> HashSet<String> {
+    let mut hit = HashSet::new();
+    if nouns.is_empty() {
+        return hit;
+    }
+    let replaced = s.replace(',', " ");
+    for raw_w in py::split_ws(&replaced) {
+        let w = raw_w.trim_matches(['.', ';', ':', '"', '\'', '“', '”', '‘', '’', '(', ')', '[', ']']);
+        if w.is_empty() {
+            continue;
+        }
+        if nouns.contains(w) {
+            hit.insert(w.to_string());
+            continue;
+        }
+        for &suf in KB_PARTICLE_SUFFIXES {
+            if let Some(stem) = w.strip_suffix(suf) {
+                if !stem.is_empty() && nouns.contains(stem) {
+                    hit.insert(stem.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    hit
 }
 
 /// 명사 규칙은 어절 단위 `match_nouns` 가 실제로 적중할 수 있는 형태만 남긴다 (#885).
@@ -340,6 +431,7 @@ pub fn has_default_entries() -> bool {
 /// 파일 경로는 읽기·해석 실패를 숨기지 않고 같은 메시지로 실패한다 — 캐시 버전 해시
 /// (`active_rules_bytes`)와 전역 표(`TABLE`)가 서로 다른 판단을 하지 않게 한다 (#638).
 /// 비UTF-8 경로나 비UTF-8 JSON 은 손실 변환하지 않고 실패한다 (#885).
+#[allow(clippy::large_enum_variant)]
 enum EnvRules {
     Unset,
     Off,
@@ -727,18 +819,37 @@ mod tests {
     fn invalid_entries_are_filtered_and_empty_tables_stay_empty() {
         let t = TermTable::from_json(
             r#"{
-              "nouns": [{"noun":""},{"noun":" "},{"noun":"토지 분할"},{"noun":"분할,병합"},{"noun":" 분할"},{}],
+              "version": 1,
+              "nouns": [{"noun":""},{"noun":" "},{"noun":"토지 분할"},{"noun":"분할,병합"},{"noun":" 분할"}],
               "substitutions": [
                 {"find":" ","to":"X"},{"find":"분할","to":"   "},{"find":"같다","to":"같다"},
-                {"find":" 신고","to":"통지"},{"find":"신고","to":"통지 "},{}
+                {"find":" 신고","to":"통지"},{"find":"신고","to":"통지 "}
               ]
             }"#,
         )
         .unwrap();
         assert!(t.is_empty(), "유효하지 않은 항목만 있는 표가 비어 있지 않음");
+        assert_eq!(t.report.dropped_nouns, 5);
+        assert_eq!(t.report.dropped_subs, 5);
         assert!(t.match_nouns("토지 분할,병합").is_empty());
         let s = "분할 토지 분할";
         assert_eq!(t.apply(s), (s.to_string(), vec![]));
+
+        // 스키마 오류(누락된 키, version 불일치, 비배열 필드, 중복 find/noun)는 즉시 Err 로 거부한다 (#11).
+        for bad in [
+            r#"{"version": 2, "nouns": [], "substitutions": []}"#,
+            r#"{"nouns": "not-array", "substitutions": []}"#,
+            r#"{"nouns": [], "substitutions": 123}"#,
+            r#"{"nouns": [{}], "substitutions": []}"#,
+            r#"{"nouns": [], "substitutions": [{"find": "신고"}]}"#,
+            r#"{"nouns": [{"noun":"세미나"},{"noun":"세미나"}], "substitutions": []}"#,
+            r#"{"nouns": [], "substitutions": [{"find":"신고","to":"통지"},{"find":"신고","to":"보고"}]}"#,
+        ] {
+            assert!(
+                TermTable::from_json(bad).is_err(),
+                "손상된 kb_term_rules JSON 이 통과됨: {bad}"
+            );
+        }
 
         let t2 = TermTable::from_entries(
             vec!["토지 분할".into(), "세미나".into()],
@@ -746,6 +857,7 @@ mod tests {
         );
         assert!(t2.apply("회의 세미나").1.is_empty(), "find == to 가 적용됨");
         assert!(t2.match_nouns("토지 분할 세미나") == ["세미나".to_string()].into_iter().collect());
+        assert!(t2.match_nouns("세미나를 개최한다").contains("세미나"));
         assert!(has_default_entries(), "기본 표의 유효 규칙이 있는데 비어 있다고 판정");
     }
 }

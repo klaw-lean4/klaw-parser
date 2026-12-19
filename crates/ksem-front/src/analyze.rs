@@ -34,7 +34,7 @@ static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
 static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:[,;]\s*|\s+)(?:또는|및|혹은|그리고)\s*$"));
 static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S)|[ㅇ○]\s+(?=\S))")
+    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S|$)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S|$)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S|$)|[ㅇ○]\s+(?=\S|$))")
 });
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
@@ -241,6 +241,26 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
                 let mut set: BTreeSet<(&'static str, String)> = tags.into_iter().collect();
                 set.insert(("N", (*w).to_string()));
                 tags = set.into_iter().collect();
+            } else if !nouns.is_empty() {
+                // `nouns`에 등재된 명사 어간에 조사가 붙은 어절(예: 용언 어미 오인으로 ADNW만 남던 경우)에 조사 격 태그를 보강한다 (#11).
+                for &(suf, ptag) in crate::grammar::PARTICLES {
+                    if let Some(stem) = w.strip_suffix(suf) {
+                        if !stem.is_empty() && nouns.contains(stem) {
+                            let stem_last = stem.chars().next_back().unwrap();
+                            let stem_pb = crate::grammar::batchim_phonetic(stem_last);
+                            if (suf == "과" && stem_pb == 0) || (suf == "와" && stem_pb > 0) {
+                                continue;
+                            }
+                            if suf == "은" && crate::grammar::batchim(stem_last) == 0 {
+                                continue;
+                            }
+                            let mut set: BTreeSet<(&'static str, String)> = tags.into_iter().collect();
+                            set.insert((ptag, stem.to_string()));
+                            tags = set.into_iter().collect();
+                            break;
+                        }
+                    }
+                }
             }
             if followed_by_bare_deung(words, i)
                 && tags.iter().any(|(t, s)| *t == "N" && s == w)
@@ -269,13 +289,80 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
     out
 }
 
-fn ir_contains_text(ir: &Ir, needle: &str) -> bool {
-    ir.subj.as_deref().is_some_and(|s| s.contains(needle))
-        || ir.obj.as_deref().is_some_and(|s| s.contains(needle))
-        || ir.verb.contains(needle)
-        || ir.conds.iter().any(|s| s.contains(needle))
-        || ir.excs.iter().any(|s| s.contains(needle))
-        || ir.args.iter().any(|s| s.contains(needle))
+fn str_has_boundary_token(s: &str, kw: &str) -> bool {
+    const TRIM_CHARS: &[char] = &[
+        '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '─', ',', ';', '.', '(', ')', '[', ']',
+        '"', '\'', '“', '”', '‘', '’', '「', '」', '『', '』', ':',
+    ];
+    for raw_tok in split_ws(s) {
+        let tok = raw_tok.strip_prefix("OBJ:")
+            .or_else(|| raw_tok.strip_prefix("DAT:"))
+            .or_else(|| raw_tok.strip_prefix("FROM:"))
+            .or_else(|| raw_tok.strip_prefix("UNTIL:"))
+            .or_else(|| raw_tok.strip_prefix("INS:"))
+            .or_else(|| raw_tok.strip_prefix("NOM:"))
+            .or_else(|| raw_tok.strip_prefix("BARE:"))
+            .or_else(|| raw_tok.strip_prefix("COM:"))
+            .unwrap_or(raw_tok);
+        for piece in tok.split(['(', ')', '[', ']', ',', ';']) {
+            let cleaned = piece.trim_matches(TRIM_CHARS);
+            if cleaned == kw {
+                return true;
+            }
+            if let Some(rest) = cleaned.strip_prefix(kw) {
+                // `이상한`·`이하얀`처럼 더 긴 어근의 일부인 경우는 제외하고 조사·이다 활용만 허용한다 (#11).
+                if matches!(
+                    rest,
+                    "은" | "는" | "이" | "가" | "을" | "를" | "의" | "에" | "에서" | "으로" | "로"
+                        | "과" | "와" | "도" | "만" | "부터" | "까지" | "이나" | "나" | "인" | "임"
+                        | "이다" | "입니다" | "이고" | "이며" | "이면" | "이므로"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ir_has_boundary_token(ir: &Ir, kw: &str) -> bool {
+    ir.subj.as_deref().is_some_and(|s| str_has_boundary_token(s, kw))
+        || ir.obj.as_deref().is_some_and(|s| str_has_boundary_token(s, kw))
+        || str_has_boundary_token(&ir.verb, kw)
+        || ir.conds.iter().any(|s| str_has_boundary_token(s, kw))
+        || ir.excs.iter().any(|s| str_has_boundary_token(s, kw))
+        || ir.args.iter().any(|s| str_has_boundary_token(s, kw))
+}
+
+fn v_has_boundary_token(v: &V, kw: &str) -> bool {
+    match v {
+        V::Str(s) => str_has_boundary_token(s, kw),
+        V::List(xs) => xs.iter().any(|x| v_has_boundary_token(x, kw)),
+        V::Dict(kvs) => kvs
+            .iter()
+            .any(|(k, val)| k != "mod" && v_has_boundary_token(val, kw)),
+        _ => false,
+    }
+}
+
+fn push_unique_strs(dst: &mut Vec<String>, src: &[String]) {
+    for s in src {
+        if !dst.contains(s) {
+            dst.push(s.clone());
+        }
+    }
+}
+
+fn push_unique_v_strs(dst: &mut Vec<String>, v: Option<&V>) {
+    if let Some(V::List(xs)) = v {
+        for x in xs {
+            if let V::Str(s) = x {
+                if !dst.contains(s) {
+                    dst.push(s.clone());
+                }
+            }
+        }
+    }
 }
 
 fn str_preserves_com_stem(s: &str, stem: &str) -> bool {
@@ -437,16 +524,30 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
             if spans.len() >= 2 || (spans.len() == 1 && marks[0].0 == 0) {
                 let mut item_irs = Vec::new();
                 let mut all_ok = true;
+                let mut inline_refs: Vec<String> = Vec::new();
+                let mut inline_aliases: Vec<String> = Vec::new();
+                let mut inline_excl: Vec<String> = Vec::new();
+                let mut inline_incl: Vec<String> = Vec::new();
+                push_unique_strs(&mut inline_refs, &lx.refs);
+                push_unique_strs(&mut inline_aliases, &lx.aliases);
+                push_unique_strs(&mut inline_excl, &lx.excl);
+                push_unique_strs(&mut inline_incl, &lx.incl);
                 for (start, end) in spans {
                     let part = strip(&clause[start..end]);
-                    if part.is_empty() {
-                        continue;
+                    if part.is_empty() || py::is_match(&INLINE_ITEM_MARK_RX, part) {
+                        // 빈 번호 항목(예: "1.  2. 신고할 것" 또는 끝의 "2.")은 침묵 건너뛰지 않고 목록 매칭을 거부한다 (#11).
+                        all_ok = false;
+                        break;
                     }
                     let (ok, mut v) = analyze_item_inner(part, nouns);
                     if !ok {
                         all_ok = false;
                         break;
                     }
+                    push_unique_v_strs(&mut inline_refs, v.get("refs"));
+                    push_unique_v_strs(&mut inline_aliases, v.get("aliases"));
+                    push_unique_v_strs(&mut inline_excl, v.get("paren_excl"));
+                    push_unique_v_strs(&mut inline_incl, v.get("paren_incl"));
                     if let V::Dict(ref mut kvs) = v {
                         if let Some((_, ir_v)) = kvs.iter().find(|(k, _)| k == "ir") {
                             item_irs.push(ir_v.clone());
@@ -455,7 +556,22 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
                 }
                 if all_ok && !item_irs.is_empty() {
                     let ir = dict! {"mod" => V::s("ITEMS"), "items" => V::List(item_irs)};
-                    return (true, with(&base, vec![("rule", V::s("inline_items")), ("mod", V::s("ITEMS")), ("readings", V::i(1)), ("ir", V::List(vec![ir]))]));
+                    return (
+                        true,
+                        with(
+                            &base,
+                            vec![
+                                ("refs", V::strs(&inline_refs)),
+                                ("aliases", V::strs(&inline_aliases)),
+                                ("paren_excl", V::strs(&inline_excl)),
+                                ("paren_incl", V::strs(&inline_incl)),
+                                ("rule", V::s("inline_items")),
+                                ("mod", V::s("ITEMS")),
+                                ("readings", V::i(1)),
+                                ("ir", V::List(vec![ir])),
+                            ],
+                        ),
+                    );
                 }
             }
         }
@@ -627,7 +743,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
     if !b_kws.is_empty()
         && !top_irs
             .iter()
-            .any(|ir| b_kws.iter().all(|kw| ir_contains_text(ir, kw)))
+            .any(|ir| b_kws.iter().all(|kw| ir_has_boundary_token(ir, kw)))
     {
         return (false, with(&base, vec![("rule", V::s(p.rule)), ("mod", V::s(p.mode)), ("reason", V::s("boundaryMismatch"))]));
     }
@@ -659,15 +775,7 @@ fn rank(mut irs: Vec<V>) -> Vec<V> {
 
 fn fixed(s: &str) -> (String, Vec<String>, HashSet<String>) {
     let (t, mut used) = knorm::TABLE.apply(s);
-    let mut hit = HashSet::new();
-    if !knorm::TABLE.nouns.is_empty() {
-        let replaced = t.replace(',', " ");
-        for w in split_ws(&replaced) {
-            if knorm::TABLE.nouns.contains(w) {
-                hit.insert(w.to_string());
-            }
-        }
-    }
+    let hit = knorm::TABLE.match_nouns(&t);
     let mut n_used: Vec<String> = hit.iter().map(|w| format!("N:{w}")).collect();
     n_used.sort();
     used.extend(n_used);
@@ -811,16 +919,19 @@ pub(crate) fn analyze_cleaned_item_with_table(s: &str, table: &kterm::TermTable)
 }
 
 fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
-    if s.is_empty() {
-        return (true, dict! {"rule" => V::s("empty"), "readings" => V::i(1), "ir" => V::List(vec![])});
+    if strip(s).is_empty() {
+        return (
+            false,
+            dict! {"reason" => V::s("emptyItem"), "refs" => V::List(vec![])},
+        );
     }
     let sents = sentences(s);
     if sents.len() > 1 && py::is_match(&ITEM_END_RX, s) {
         let mut all_ok = true;
         let mut first_rule: Option<String> = None;
         let mut first_ir: Option<Vec<V>> = None;
-        let mut first_readings: V = V::i(1);
-        let mut first_trunc = false;
+        let mut first_readings: i64 = 1;
+        let mut any_trunc = false;
         let mut merged_refs: Vec<String> = Vec::new();
         let mut extra_clauses: Vec<V> = Vec::new();
         let mut first_fail: Option<V> = None;
@@ -833,13 +944,7 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
                     continue;
                 }
                 let (ok_c, res_c) = analyze_clause_with(cl, nouns);
-                if let Some(V::List(rs)) = res_c.get("refs") {
-                    for rv in rs {
-                        if let V::Str(rs_str) = rv {
-                            merged_refs.push(rs_str.clone());
-                        }
-                    }
-                }
+                push_unique_v_strs(&mut merged_refs, res_c.get("refs"));
                 if !ok_c {
                     all_ok = false;
                     if first_fail.is_none() {
@@ -847,6 +952,8 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
                     }
                     continue;
                 }
+                let cl_trunc = matches!(res_c.get("readings_truncated"), Some(V::Bool(true)));
+                any_trunc |= cl_trunc;
                 if first_ir.is_none() {
                     if let Some(V::Str(r)) = res_c.get("rule") {
                         first_rule = Some(r.clone());
@@ -854,11 +961,14 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
                     if let Some(V::List(irs)) = res_c.get("ir") {
                         first_ir = Some(irs.clone());
                     }
-                    if let Some(rd) = res_c.get("readings") {
-                        first_readings = rd.clone();
+                    if let Some(V::Int(rd)) = res_c.get("readings") {
+                        first_readings = i64::try_from(rd.clone()).unwrap_or(1).max(1);
                     }
-                    first_trunc = matches!(res_c.get("readings_truncated"), Some(V::Bool(true)));
                 } else {
+                    if let Some(V::Int(rd)) = res_c.get("readings") {
+                        let r_cnt = i64::try_from(rd.clone()).unwrap_or(1).max(1);
+                        first_readings = first_readings.saturating_mul(r_cnt);
+                    }
                     let mut c_out = res_c;
                     c_out.set("sent", V::i(si as i64));
                     c_out.set("role", V::s(if is_proviso { "proviso" } else { "main" }));
@@ -870,11 +980,11 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
             if let (Some(rule), Some(ir)) = (first_rule, first_ir) {
                 let mut out = dict! {
                     "rule" => V::s(&rule),
-                    "readings" => first_readings,
+                    "readings" => V::i(first_readings),
                     "ir" => V::List(ir),
                     "refs" => V::strs(&merged_refs)
                 };
-                if first_trunc {
+                if any_trunc {
                     out.set("readings_truncated", V::Bool(true));
                 }
                 if !extra_clauses.is_empty() {
@@ -890,11 +1000,32 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     if py::is_match(&ITEM_END_RX, s) && lex_pred(&lex_refs(s, None).s).is_some() {
         return analyze_clause_with(s.trim_end_matches('.'), nouns);
     }
-    let s_clean = py::sub(&ITEM_TRAIL_CONJ_RX, s.trim_end_matches(['.', ';', ',', ' ']), "", 1);
+    let s_trimmed = s.trim_end_matches(['.', ';', ',', ' ']);
+    let s_clean = if py::is_match(&ITEM_TRAIL_CONJ_RX, s_trimmed) {
+        let stripped = py::sub(&ITEM_TRAIL_CONJ_RX, s_trimmed, "", 1);
+        // "신고 또는"처럼 앞에 쉼표/세미콜론이 없는 맨몸 끝 접속어는 불완전 절단이므로 제거하지 않고 실패시킨다 (#11).
+        let suffix_part = &s_trimmed[stripped.len()..];
+        if !suffix_part.trim_start().starts_with([',', ';']) {
+            let lx_bad = lex_refs(s_trimmed, None);
+            return (
+                false,
+                dict! {
+                    "reason" => V::s("danglingConj"),
+                    "refs" => V::strs(&lx_bad.refs),
+                    "at" => V::s(suffix_part.trim()),
+                },
+            );
+        }
+        stripped
+    } else {
+        s_trimmed.to_string()
+    };
     let mut arith = Vec::new();
     let lx = lex_refs(&s_clean, Some(&mut arith));
     let ax = arith_of(s, &lx.s, &arith);
-    let refs = V::strs(&lx.refs);
+    let mut dedup_refs = Vec::new();
+    push_unique_strs(&mut dedup_refs, &lx.refs);
+    let refs = V::strs(&dedup_refs);
     let words = split_ws(&lx.s);
     let withax = |head: Vec<(&str, V)>, tail: Vec<(&str, V)>| -> V {
         let mut d: Vec<(String, V)> = head.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
@@ -917,8 +1048,31 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
         d2
     };
     if words.is_empty() {
+        if lx.excl.is_empty() && lx.incl.is_empty() {
+            return (
+                false,
+                withax(
+                    vec![("reason", V::s("emptyItem")), ("refs", refs)],
+                    vec![],
+                ),
+            );
+        }
         let ir = dict! {"mod" => V::s("ITEM"), "np" => V::s(""), "refs" => refs.clone()};
         return (true, withax(vec![("rule", V::s("refOnly")), ("readings", V::i(1)), ("ir", V::List(vec![ir])), ("refs", refs)], vec![]));
+    }
+    if words.len() == 1
+        && words[0].starts_with("⟦R")
+        && words[0].ends_with('⟧')
+        && words[0][4..words[0].len() - 3].bytes().all(|b| b.is_ascii_digit())
+    {
+        // 본문 없이 참조 표지(`⟦Rk⟧`)만 남은 호는 불완전 절단이므로 공허 통과시키지 않는다 (#11, INV-03).
+        return (
+            false,
+            withax(
+                vec![("reason", V::s("refOnlyItem")), ("refs", refs)],
+                vec![("at", V::s(words[0]))],
+            ),
+        );
     }
     if words.len() > 90 {
         return (false, withax(vec![("reason", V::s("tooLong")), ("refs", refs)], vec![]));
@@ -984,9 +1138,7 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     let b_kws = extract_boundary_tokens(&lx.s);
     if !b_kws.is_empty() {
         let all_kept = uniq.iter().any(|(_, ir_v)| {
-            let mut dumped = String::new();
-            ir_v.dumps(&mut dumped);
-            b_kws.iter().all(|kw| dumped.contains(kw))
+            b_kws.iter().all(|kw| v_has_boundary_token(ir_v, kw))
         });
         if !all_kept {
             return (false, withax(vec![("reason", V::s("boundaryMismatch")), ("refs", refs)], vec![]));
@@ -1018,7 +1170,7 @@ fn split_comma_chunks(cl: &str, max_words: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
-    for seg in cl.split(|c| c == ',' || c == ';') {
+    for seg in cl.split([',', ';']) {
         let seg = strip(seg);
         if seg.is_empty() {
             continue;
@@ -1124,9 +1276,7 @@ fn retry_long_clause_inner(cl: &str, si: usize, role: &str, table: &kterm::TermT
     if chunks.len() >= 2 {
         let mut out = Vec::new();
         for ch in chunks {
-            let Some(sub) = analyze_long_piece(&ch, si, role, table, depth + 1) else {
-                return None;
-            };
+            let sub = analyze_long_piece(&ch, si, role, table, depth + 1)?;
             out.extend(sub);
         }
         if !out.is_empty() {
