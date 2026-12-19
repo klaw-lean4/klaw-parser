@@ -769,7 +769,11 @@ pub fn analyze_item_with_table(text: &str, table: &kterm::TermTable) -> (bool, V
     analyze_cleaned_item_with_table(&s, table)
 }
 
-fn analyze_cleaned_item_with_table(s: &str, table: &kterm::TermTable) -> (bool, V) {
+pub(crate) fn is_deleted_only(cleaned: &str) -> bool {
+    py::is_match(&DELETED_ONLY_RX, cleaned)
+}
+
+pub(crate) fn analyze_cleaned_item_with_table(s: &str, table: &kterm::TermTable) -> (bool, V) {
     static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
     let (ok, res) = analyze_item_inner(s, &EMPTY);
     if ok {
@@ -1207,7 +1211,7 @@ pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTab
     analyze_cleaned_text_with_table(&t, table)
 }
 
-fn analyze_cleaned_text_with_table(t: &str, table: &kterm::TermTable) -> Vec<V> {
+pub(crate) fn analyze_cleaned_text_with_table(t: &str, table: &kterm::TermTable) -> Vec<V> {
     let mut out = Vec::new();
     if t.is_empty() || py::is_match(&DELETED_ONLY_RX, t) {
         return out;

@@ -15,6 +15,7 @@ pub mod lexer;
 pub mod py;
 pub mod prov;
 mod pytables;
+pub mod sentence_ir;
 
 pub use analyze::{
     analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item, analyze_item_with_table,
@@ -27,6 +28,12 @@ pub use gpu_client::{
 pub use lexer::clean;
 pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
 pub use py::V;
+pub use sentence_ir::{
+    emit_sentence_ir_stream, parse_ast_unit_with_table, parse_ast_units,
+    parse_ast_units_with_table, read_ast_units_jsonl, read_sentence_ir_jsonl,
+    verify_sentence_ir_rows, write_sentence_ir_jsonl, SentenceIrError, SentenceIrReport,
+    AST_SCHEMA_ID, SENTENCE_IR_PRODUCER, SENTENCE_IR_SCHEMA_ID,
+};
 
 /// 오류 응답 한 줄(`{"err": ...}`).
 pub fn err_line(msg: &str) -> String {
