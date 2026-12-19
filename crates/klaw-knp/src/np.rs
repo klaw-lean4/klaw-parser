@@ -13,6 +13,10 @@ pub const MAX_UNITS: usize = 512;
 /// 한 줄이 가리킬 수 있는 인용의 수 상한. 자리표시자 문자열을 개수만큼 먼저 만들므로, 거대한
 /// `n_refs` 한 줄이 분석 전에 메모리 할당으로 죽지 않게 막는다(#815).
 pub const MAX_REFS: usize = 10_000;
+/// 입력 원문 한 줄의 바이트 상한(#11).
+pub const MAX_TEXT_BYTES: usize = 524_288;
+/// 템플릿 치환 뒤 형태소 분석·캐시 열쇠에 들어갈 수 있는 본문 바이트 상한(#11).
+pub const MAX_BODY_BYTES: usize = 131_072;
 const CONTEXT: &str = "에 관한 규정";
 
 mod klaw_py {
@@ -498,6 +502,18 @@ pub fn units_from_body(
     if !is_valid_pfx(pfx) {
         return Err(format!("잘못된 pfx 값입니다: {pfx:?}"));
     }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(format!(
+            "본문 길이가 상한({MAX_BODY_BYTES} 바이트)을 넘었습니다: {}",
+            body.len()
+        ));
+    }
+    if refs.len() > MAX_REFS {
+        return Err(format!(
+            "인용 개수가 상한({MAX_REFS})을 넘었습니다: {}",
+            refs.len()
+        ));
+    }
     let blen = body.chars().count();
     let toks: Vec<(String, String, usize, usize)> = kiwi
         .tokenize(&format!("{body}{CONTEXT}"))?
@@ -521,8 +537,29 @@ fn is_word_char(c: char) -> bool {
     !is_space(c)
         && ((c.is_alphabetic() && !('\u{2160}'..='\u{2188}').contains(&c))
             || is_decimal(c)
+            || matches!(c, '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{00BC}'..='\u{00BE}')
             || c == '·'
             || c == 'ㆍ')
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{302A}'..='\u{302F}'
+            | '\u{3099}'..='\u{309A}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn needs_token_cover(c: char) -> bool {
+    is_word_char(c)
+        || c == '_'
+        || matches!(c, '\u{2070}'..='\u{209F}' | '\u{2150}'..='\u{215E}')
+        || is_combining_mark(c)
 }
 
 /// 받침 없는 한글 음절(LV, U+AC00..=U+D7A3) 뒤에 결합 종성 자모(U+11A8..=U+11C2, `ᆫ`·`ᆯ`·`ᆷ`·`ᆸ` 등)가
@@ -575,6 +612,9 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
         if form.is_empty() {
             return Err(format!("kiwi 토큰의 표기가 비어 있습니다(시작 {start})"));
         }
+        if *len == 0 {
+            return Err(format!("kiwi 토큰의 길이가 0 입니다(시작 {start})"));
+        }
         for c in covered
             .iter_mut()
             .take(start.saturating_add(*len).min(blen))
@@ -583,7 +623,7 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
             *c = true;
         }
     }
-    if let Some(i) = (0..blen).find(|&i| !covered[i] && is_word_char(cs[i])) {
+    if let Some(i) = (0..blen).find(|&i| !covered[i] && needs_token_cover(cs[i])) {
         return Err(format!(
             "kiwi 토큰이 본문 {i}번째 글자({:?})를 덮지 않습니다",
             cs[i]
@@ -1434,11 +1474,87 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
 /// - 이 층이 만들 수 없는 단위(빈 표기·동사 V)는 거부한다.
 /// - 자리표시자 번호는 인용 개수 안에 있어야 하고, 본문에 있는 번호와 단위에 있는 번호의 개수가
 ///   같아야 한다. 범위 밖 번호는 `finish` 가 되돌리지 못해 제어 문자가 든 표기가 결과에 남는다.
-pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &str) -> bool {
-    if !is_valid_pfx(pfx) {
+fn valid_unit_kind_sequence(units: &[(K, String)], stripped: &[(String, bool)]) -> bool {
+    if units.is_empty() {
+        return true;
+    }
+    if units.len() > MAX_UNITS {
         return false;
     }
-    if units.iter().any(|(k, s)| s.is_empty() || *k == K::V) {
+    if !units.iter().any(|(k, _)| *k == K::N) || units.last().map(|(k, _)| *k) != Some(K::N) {
+        return false;
+    }
+    if matches!(units[0].0, K::Gen | K::Cj | K::Case | K::Cv) {
+        return false;
+    }
+    for (i, (k, _)) in units.iter().enumerate() {
+        let k = *k;
+        let (ref text, has_ph) = stripped[i];
+        let prev = if i > 0 { Some(units[i - 1].0) } else { None };
+        let next = units.get(i + 1).map(|(nk, _)| *nk);
+        let has_later_vetm = units[i + 1..].iter().any(|(uk, _)| *uk == K::Vetm);
+        let has_earlier_arg = units[0..i].iter().any(|(uk, _)| matches!(uk, K::Adv | K::Case));
+        match k {
+            K::V => return false,
+            K::N => {}
+            K::Gen => {
+                if has_ph
+                    || !matches!(prev, Some(K::N | K::Case))
+                    || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None)
+                    || !matches!(text.as_str(), "의" | "ㅅ")
+                {
+                    return false;
+                }
+            }
+            K::Cj => {
+                if has_ph
+                    || prev != Some(K::N)
+                    || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None)
+                {
+                    return false;
+                }
+            }
+            K::Case => {
+                if has_ph
+                    || !matches!(prev, Some(K::N | K::Case))
+                    || !has_later_vetm
+                    || text
+                        .chars()
+                        .any(|c| is_decimal(c) || c.is_ascii_alphabetic() || c == '·' || c == 'ㆍ')
+                {
+                    return false;
+                }
+            }
+            K::Adv => {
+                if has_ph || !has_later_vetm {
+                    return false;
+                }
+            }
+            K::Cv => {
+                if !has_earlier_arg || !has_later_vetm {
+                    return false;
+                }
+            }
+            K::Det => {
+                if has_ph || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None) {
+                    return false;
+                }
+            }
+            K::Vetm => {
+                if matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &str) -> bool {
+    if !is_valid_pfx(pfx) || body.len() > MAX_BODY_BYTES || n_refs > MAX_REFS {
+        return false;
+    }
+    if units.len() > MAX_UNITS || units.iter().any(|(k, s)| s.is_empty() || *k == K::V) {
         return false;
     }
     // 인용이 없으면 자리표시자도 없다. 본문에 제어 문자가 있어도 표지를 요구하지 않는다.
@@ -1509,8 +1625,8 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
     let want: String = want_raw.chars().filter(|c| is_word_char(*c)).collect();
     let mut got_raw = String::new();
     let mut got_ph = vec![0usize; n_refs];
+    let mut stripped_units: Vec<(String, bool)> = Vec::with_capacity(units.len());
     for (_, s) in units {
-        // 자리표시자는 앞 명사와 합쳐질 수 있다(`승인` + 인용 → `승인각 호`). 표기 부분만 빼고 본다.
         let stripped = match marker {
             Some(m) => strip_placeholder_text(m, s, n_refs),
             None => Some((s.clone(), Vec::new())),
@@ -1518,10 +1634,15 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
         let Some((text, counts)) = stripped else {
             return false;
         };
+        let has_ph = counts.iter().any(|&c| c > 0);
         for (i, c) in counts.iter().enumerate() {
             got_ph[i] += c;
         }
         push_composed(&mut got_raw, &text);
+        stripped_units.push((text, has_ph));
+    }
+    if !valid_unit_kind_sequence(units, &stripped_units) {
+        return false;
     }
     let got: String = got_raw.chars().filter(|c| is_word_char(*c)).collect();
     want == got && want_ph == got_ph
@@ -1572,6 +1693,15 @@ fn strip_placeholder_text(marker: char, s: &str, n_refs: usize) -> Option<(Strin
 
 /// `_analyze_body(body, n_refs, pfx)` (캐시 없이)
 pub fn analyze_body(kiwi: &Kiwi, body: &str, n_refs: usize, pfx: &str) -> Result<Res, String> {
+    if body.len() > MAX_BODY_BYTES || n_refs > MAX_REFS {
+        return Ok(Res {
+            ok: false,
+            why: Some("grammar"),
+            readings: vec![],
+            heads: vec![],
+            truncated: true,
+        });
+    }
     let (_marker, phs) = placeholders(body, n_refs)?;
     let us = units_from_body(kiwi, body, &phs, pfx)?;
     let us = match us {
@@ -2557,5 +2687,46 @@ mod fix815_tests {
             "arena 노드 수가 너무 큽니다: {}",
             ar.nodes.len()
         );
+    }
+
+
+    #[test]
+    fn token_layout_rejects_zero_len_and_uncovered_superscript_fraction_underscore_combining() {
+        // 1) 길이 0 토큰 거부(음성) vs 길이 1 정상 토큰 허용(양성)
+        assert!(check_token_layout(&[tok("가", "NNG", 0, 0)], "가").is_err());
+        assert!(check_token_layout(&[tok("가", "NNG", 0, 1)], "가").is_ok());
+
+        // 2) 위첨자(²), 분수(½), 밑줄(_), 결합 표시(\u{0301}) 미덮음 거부(음성) vs 덮음 허용(양성)
+        for (body, missing_toks, covered_toks) in [
+            (
+                "m²",
+                vec![tok("m", "SL", 0, 1)],
+                vec![tok("m²", "SL", 0, 2)],
+            ),
+            (
+                "1½",
+                vec![tok("1", "SN", 0, 1)],
+                vec![tok("1", "SN", 0, 1), tok("½", "SL", 1, 1)],
+            ),
+            (
+                "a_b",
+                vec![tok("a", "SL", 0, 1), tok("b", "SL", 2, 1)],
+                vec![tok("a", "SL", 0, 1), tok("_", "SW", 1, 1), tok("b", "SL", 2, 1)],
+            ),
+            (
+                "가\u{0301}",
+                vec![tok("가", "NNG", 0, 1)],
+                vec![tok("가", "NNG", 0, 1), tok("\u{0301}", "SW", 1, 1)],
+            ),
+        ] {
+            assert!(
+                check_token_layout(&missing_toks, body).is_err(),
+                "미덮음 글자가 통과됨: {body:?}"
+            );
+            assert!(
+                check_token_layout(&covered_toks, body).is_ok(),
+                "정상 덮음 토큰이 거부됨: {body:?}"
+            );
+        }
     }
 }

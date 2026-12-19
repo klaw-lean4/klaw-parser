@@ -23,15 +23,17 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const USAGE: &str = "usage: klaw-knp table|tokens|bodies --texts FILE [--out FILE|-] [--templates FILE|-] [--jobs N] [--window N] \
+const USAGE: &str = "usage: klaw-knp table|tokens|bodies --texts FILE [--out FILE|-] [--templates FILE|-] [--jobs N (0=default pool)] [--window N] \
 [--kiwi-lib FILE] [--kiwi-model DIR]";
 
-/// 스레드 풀을 만들 수 있는 상한. 이보다 큰 `--jobs` 는 오류다.
+/// 스레드 풀을 만들 수 있는 상한(`0`은 기본 rayon 스레드 풀). 이보다 큰 `--jobs` 는 오류다.
 const MAX_JOBS: usize = 1024;
 /// 배치 크기 상한. 이보다 큰 `--window` 는 오류다(예전에는 그 크기만큼 벡터를 미리 잡다 죽었다).
 const MAX_WINDOW: usize = 1_048_576;
 /// 배치 벡터의 초기 할당 상한. `--window` 가 커도 이만큼만 미리 잡는다.
 const PREALLOC: usize = 4096;
+/// 입력 JSONL 한 줄의 원시 바이트 상한(1 MiB). 개행 없는 거대 입력 한 줄이 메모리를 고갈시키지 않게 막는다(#11).
+const MAX_LINE_BYTES: usize = 1_048_576;
 
 const KNOWN_FLAGS: &[&str] = &[
     "texts",
@@ -350,17 +352,30 @@ impl Sink {
                 placed.push(i);
             }
         }
-        // 확정됐으므로 백업을 지우고 임시 파일 기록을 비운다(Drop 이 새 산출물을 건드리지 않게).
+        // 표준 출력 등 비임시 스트림을 백업 삭제 전에 먼저 비운다. 여기서 실패하면 놓았던 파일 산출물도
+        // 백업으로 되돌려 파일만 확정되고 표준 출력은 실패한 부분 확정 상태를 남기지 않는다(#11).
+        let mut stream_err = None;
+        for s in &mut sinks {
+            if s.tmp.is_some() {
+                continue;
+            }
+            let Some(mut w) = s.w.take() else {
+                continue;
+            };
+            if let Err(e) = w.flush() {
+                stream_err = Some(e.to_string());
+                break;
+            }
+        }
+        if let Some(err) = stream_err {
+            rollback(&sinks, &backups, &placed);
+            return Err(err);
+        }
         for bak in backups.into_iter().flatten() {
             let _ = std::fs::remove_file(&bak);
         }
         for s in sinks.iter_mut() {
             s.tmp = None;
-        }
-        for s in sinks.iter_mut() {
-            if let Some(mut w) = s.w.take() {
-                w.flush().map_err(|e| e.to_string())?;
-            }
         }
         Ok(())
     }
@@ -402,19 +417,65 @@ fn args_utf8() -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// 입력에서 한 배치를 읽는다. 빈 줄은 줄 차례 대응을 깨므로 오류다.
+fn read_bounded_line<B: BufRead>(
+    rd: &mut B,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    lineno: usize,
+) -> Result<Option<String>, String> {
+    buf.clear();
+    loop {
+        let available = rd
+            .fill_buf()
+            .map_err(|e| format!("texts 줄 {lineno}: {e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl_pos) > max_bytes {
+                return Err(format!(
+                    "texts 줄 {lineno}: 줄 길이가 상한({max_bytes} 바이트)을 넘었습니다"
+                ));
+            }
+            buf.extend_from_slice(&available[0..nl_pos]);
+            rd.consume(nl_pos + 1);
+            break;
+        }
+        if buf.len().saturating_add(available.len()) > max_bytes {
+            return Err(format!(
+                "texts 줄 {lineno}: 줄 길이가 상한({max_bytes} 바이트)을 넘었습니다"
+            ));
+        }
+        buf.extend_from_slice(available);
+        let consumed = available.len();
+        rd.consume(consumed);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(std::mem::take(buf))
+        .map(Some)
+        .map_err(|e| format!("texts 줄 {lineno}: UTF-8 이 아닙니다: {e}"))
+}
+
 fn read_batch<B: BufRead>(
-    lines: &mut std::io::Lines<B>,
+    rd: &mut B,
+    raw_buf: &mut Vec<u8>,
     lineno: &mut usize,
     window: usize,
     cmd: &str,
 ) -> Result<Vec<String>, String> {
     let mut batch: Vec<String> = Vec::with_capacity(window.min(PREALLOC));
-    for l in lines.by_ref() {
-        *lineno += 1;
-        let l = l.map_err(|e| format!("texts 줄 {}: {e}", *lineno))?;
+    while batch.len() < window {
+        let next_no = *lineno + 1;
+        let Some(l) = read_bounded_line(rd, raw_buf, MAX_LINE_BYTES, next_no)? else {
+            break;
+        };
+        *lineno = next_no;
         if l.trim().is_empty() {
-            // 건너뛰면 입력 N줄이 출력 M줄이 되어 줄 차례 대응이 깨진다.
             return Err(format!("texts 줄 {}: 빈 줄입니다(줄 차례를 지키려면 빈 줄을 넣지 마세요)", *lineno));
         }
         if cmd == "bodies" {
@@ -423,9 +484,6 @@ fn read_batch<B: BufRead>(
             let text = serde_json::from_str::<String>(&l)
                 .map_err(|e| format!("texts 줄 {}: JSON 문자열이 아님: {e}", *lineno))?;
             batch.push(text);
-        }
-        if batch.len() >= window {
-            break;
         }
     }
     Ok(batch)
@@ -457,14 +515,14 @@ fn run() -> Result<(), String> {
     check_paths(&cmd, &texts_path, out_path.as_deref(), tpl_path.as_deref())?;
 
     // 입력을 먼저 연다. 모델을 못 열어 실패하더라도 기존 산출물을 절삭하지 않는다.
-    let rd = BufReader::new(
+    let mut rd = BufReader::new(
         File::open(&texts_path).map_err(|e| format!("texts {}: {e}", texts_path.display()))?,
     );
     // 첫 배치를 모델·산출물을 건드리기 전에 읽는다. 빈 입력을 `texts=0` 성공으로 끝내면
     // 기존 산출물을 빈 파일로 만들기 때문이다(#815).
     let mut lineno = 0usize;
-    let mut lines = rd.lines();
-    let mut batch = read_batch(&mut lines, &mut lineno, window, &cmd)?;
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
     if batch.is_empty() {
         return Err(format!("texts {}: 줄이 없습니다(빈 파일): 기존 산출물을 건드리지 않습니다", texts_path.display()));
     }
@@ -500,7 +558,7 @@ fn run() -> Result<(), String> {
             for r in res {
                 out.write_line(&r?)?;
             }
-            batch = read_batch(&mut lines, &mut lineno, window, &cmd)?;
+            batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
             continue;
         }
         if cmd == "tokens" {
@@ -509,6 +567,12 @@ fn run() -> Result<(), String> {
                 .enumerate()
                 .map(|(i, t)| {
                     let line = batch_first + i;
+                    if t.len() > klaw_knp::np::MAX_TEXT_BYTES {
+                        return Err(format!(
+                            "tokens 줄 {line}: 입력 본문이 상한({} 바이트)을 넘었습니다",
+                            klaw_knp::np::MAX_TEXT_BYTES
+                        ));
+                    }
                     let toks = an.kiwi.tokenize(t).map_err(|e| format!("tokens 줄 {line}: {e}"))?;
                     let v: Vec<serde_json::Value> =
                         toks.into_iter().map(|k| serde_json::json!([k.form, k.tag, k.start, k.len])).collect();
@@ -518,7 +582,7 @@ fn run() -> Result<(), String> {
             for r in res {
                 out.write_line(&r?)?;
             }
-            batch = read_batch(&mut lines, &mut lineno, window, &cmd)?;
+            batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
             continue;
         }
         let want_tpl = tpl.is_some();
@@ -547,7 +611,7 @@ fn run() -> Result<(), String> {
             }
         }
         // 다음 배치. 마지막이면 빈 벡터를 받아 위에서 빠져나간다.
-        batch = read_batch(&mut lines, &mut lineno, window, &cmd)?;
+        batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
     }
     let mut sinks = vec![out];
     if let Some(t) = tpl {
@@ -802,6 +866,69 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&out_p).unwrap(), "새 out\n");
         assert_eq!(std::fs::read_to_string(&tpl_p).unwrap(), "새 tpl\n");
         assert_eq!(leftover(&dir), Vec::<String>::new(), "확정 뒤 임시·백업 파일이 남으면 안 됩니다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "모의 표준 출력 파이프 끊김",
+            ))
+        }
+    }
+
+    #[test]
+    fn sink_rolls_back_file_when_stream_flush_fails_and_read_batch_caps_line_bytes() {
+        let dir = std::env::temp_dir().join(format!("klaw_knp_sink_rb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out_file = dir.join("out.jsonl");
+        std::fs::write(&out_file, "기존 산출물\n").unwrap();
+        let mut file_sink = Sink::open(Some(&out_file), "out").unwrap();
+        file_sink.write_line("새 산출물").unwrap();
+        let stream_sink = Sink {
+            w: Some(Box::new(FailingWriter)),
+            tmp: None,
+        };
+        assert!(Sink::commit_all(vec![file_sink, stream_sink]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&out_file).unwrap(),
+            "기존 산출물\n",
+            "표준 출력 실패 시 파일 산출물이 부분 확정되면 안 됨"
+        );
+        assert_eq!(leftover(&dir), Vec::<String>::new());
+
+        let fresh_file = dir.join("fresh.jsonl");
+        let mut fresh_sink = Sink::open(Some(&fresh_file), "out").unwrap();
+        fresh_sink.write_line("새 산출물").unwrap();
+        let stream_sink2 = Sink {
+            w: Some(Box::new(FailingWriter)),
+            tmp: None,
+        };
+        assert!(Sink::commit_all(vec![fresh_sink, stream_sink2]).is_err());
+        assert!(!fresh_file.exists(), "부분 확정된 새 파일이 남으면 안 됨");
+        assert_eq!(leftover(&dir), Vec::<String>::new());
+
+        let ok_json = format!("\"{}\"\n", "가".repeat(32));
+        let mut ok_rd = std::io::Cursor::new(ok_json.into_bytes());
+        let mut buf = Vec::new();
+        let mut lineno = 0usize;
+        let got = read_batch(&mut ok_rd, &mut buf, &mut lineno, 8, "table").unwrap();
+        assert_eq!(got.len(), 1);
+
+        let huge_line = format!("\"{}\"\n", "a".repeat(MAX_LINE_BYTES + 16));
+        let mut bad_rd = std::io::Cursor::new(huge_line.into_bytes());
+        let mut lineno2 = 0usize;
+        let err = read_batch(&mut bad_rd, &mut buf, &mut lineno2, 8, "table").unwrap_err();
+        assert!(err.contains("상한"), "상한 초과 오류 메시지 누락: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
