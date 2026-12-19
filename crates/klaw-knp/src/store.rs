@@ -298,7 +298,7 @@ fn strip_rust_for_hash(src: &str) -> String {
         Ok(out)
     };
 
-    let filter = |tokens: &[Tok<'_>]| -> Result<Vec<Tok<'_>>, ()> {
+    fn filter<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
         let match_outer = |idx: usize| -> Result<Option<usize>, ()> {
             if idx + 2 >= tokens.len()
                 || tokens[idx] != Tok::Punct("#")
@@ -471,7 +471,7 @@ fn strip_rust_for_hash(src: &str) -> String {
             i += 1;
         }
         Ok(out)
-    };
+    }
 
     let Ok(tokens) = lex() else {
         return format!("RAW\0{src}");
@@ -689,10 +689,11 @@ fn file_mtime(md: &std::fs::Metadata) -> u128 {
 fn model_fingerprint(model_path: &str) -> String {
     let p = Path::new(model_path);
     let Ok(md) = std::fs::metadata(p) else {
-        return model_path.to_string();
+        return format!("missing_model:{}", sha_full(&["missing_model", model_path]));
     };
     if md.is_file() {
-        let digest = hash_file_sha16(p).unwrap_or_else(|| "io_err".to_string());
+        let digest = hash_file_sha16(p)
+            .unwrap_or_else(|| format!("io_err:{}", sha_full(&["io_err", model_path])));
         return format!("f:{}:{digest}", md.len());
     }
     let mut entries = Vec::new();
@@ -702,7 +703,7 @@ fn model_fingerprint(model_path: &str) -> String {
     }
     collect_model_entries(p, p, 0, &mut entries, &mut seen);
     if entries.is_empty() {
-        return model_path.to_string();
+        return format!("empty_model:{}", sha_full(&["empty_model", model_path]));
     }
     entries.sort_by(|a, b| (&a.0, a.1, &a.3).cmp(&(&b.0, b.1, &b.3)));
     let mut fp = String::from("d");
@@ -716,12 +717,37 @@ pub fn namespaces(model_path: &str) -> (String, String) {
     namespaces_with_lib(model_path, None)
 }
 
+fn resolve_and_hash_libkiwi(lib_path: &Path) -> String {
+    if let Some(h) = hash_file_sha16(lib_path) {
+        return h;
+    }
+    // 시스템 동적 로더 검색 경로(LD_LIBRARY_PATH / PATH)에 있는 단독 파일명인 경우 탐색해 해싱한다.
+    if lib_path.components().count() == 1 {
+        for var in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH"] {
+            if let Some(paths) = std::env::var_os(var) {
+                for dir in std::env::split_paths(&paths) {
+                    let cand = dir.join(lib_path);
+                    if let Some(h) = hash_file_sha16(&cand) {
+                        return h;
+                    }
+                }
+            }
+        }
+    }
+    // 지정된 라이브러리 해싱 실패 시 미지정(None -> "")과 절대 동일해지지 않도록 구분 센티널을 부여한다.
+    format!(
+        "unreadable_lib:{}",
+        sha_full(&["unreadable_lib", &lib_path.to_string_lossy()])
+    )
+}
+
 /// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산한다 (#20).
 pub fn namespaces_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> (String, String) {
     let fp = model_fingerprint(model_path);
-    let lib_sha = libkiwi_path
-        .and_then(hash_file_sha16)
-        .unwrap_or_default();
+    let lib_sha = match libkiwi_path {
+        Some(p) => resolve_and_hash_libkiwi(p),
+        None => String::new(),
+    };
     namespaces_for_src_with_lib(&fp, &lib_sha, include_str!("kiwi.rs"), include_str!("np.rs"))
 }
 
@@ -796,6 +822,14 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path, model_path: &str) -> Result<Store, String> {
+        Self::open_with_lib(path, model_path, None)
+    }
+
+    pub fn open_with_lib(
+        path: &Path,
+        model_path: &str,
+        libkiwi_path: Option<&Path>,
+    ) -> Result<Store, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -815,7 +849,7 @@ impl Store {
              ) WITHOUT ROWID;",
         )
         .map_err(|e| e.to_string())?;
-        let (ns_morph, ns_gram) = namespaces(model_path);
+        let (ns_morph, ns_gram) = namespaces_with_lib(model_path, libkiwi_path);
         let mut st = Store {
             conn,
             ns_morph,
@@ -832,8 +866,15 @@ impl Store {
     }
 
     pub fn open_default(model_path: &str) -> Option<Store> {
+        Self::open_default_with_lib(model_path, None)
+    }
+
+    pub fn open_default_with_lib(
+        model_path: &str,
+        libkiwi_path: Option<&Path>,
+    ) -> Option<Store> {
         let path = default_store_path()?;
-        match Store::open(&path, model_path) {
+        match Store::open_with_lib(&path, model_path, libkiwi_path) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("[주의] 명사구 캐시를 열 수 없어 캐시 없이 계산합니다: {e}");
@@ -1851,5 +1892,45 @@ mod fix815_tests {
             m_none, m_missing,
             "libkiwi 읽기 실패가 None 과 동일한 네임스페이스로 침묵 폴백되면 안 됩니다"
         );
+    }
+
+    #[test]
+    fn inv10_store_open_with_lib_isolates_morph_cache_on_libkiwi_byte_change() {
+        let dir = tmpdir("store_open_lib");
+        let db = dir.join("knp.sqlite");
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("dict.bin"), b"kiwi-model-v1").unwrap();
+        let lib_a = dir.join("lib_a");
+        let lib_b = dir.join("lib_b");
+        std::fs::create_dir_all(&lib_a).unwrap();
+        std::fs::create_dir_all(&lib_b).unwrap();
+        let lib_file_a = lib_a.join("libkiwi.so");
+        let lib_file_b = lib_b.join("libkiwi.so");
+        std::fs::write(&lib_file_a, b"libkiwi-binary-v1").unwrap();
+        std::fs::write(&lib_file_b, b"libkiwi-binary-v1").unwrap();
+
+        let mut st1 = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
+        st1.put_morph("법령", 0, "Q1", &Some(vec![(K::N, "법령".to_string())]));
+        st1.flush().unwrap();
+        let ns1 = st1.ns_morph.clone();
+        drop(st1);
+
+        // 음성 대조: 다른 경로라도 동일 libkiwi 바이트면 같은 ns_morph 로 적중해야 함
+        let mut st_same = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_b)).unwrap();
+        assert_eq!(st_same.ns_morph, ns1);
+        assert!(st_same.get_morph("법령", 0, "Q1").is_some());
+        drop(st_same);
+
+        // 양성 대조: libkiwi 바이너리 바이트가 바뀌면 Store::open_with_lib 의 ns_morph 가 바뀌어 옛 캐시가 미스되어야 함
+        std::fs::write(&lib_file_a, b"libkiwi-binary-v2").unwrap();
+        let mut st2 = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
+        assert_ne!(st2.ns_morph, ns1, "Store::open_with_lib must update ns_morph on libkiwi byte edit");
+        assert!(
+            st2.get_morph("법령", 0, "Q1").is_none(),
+            "old morph cache entry must miss after libkiwi binary replacement"
+        );
+        drop(st2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
