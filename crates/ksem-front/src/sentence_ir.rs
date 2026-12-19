@@ -130,6 +130,8 @@ pub enum SentenceIrError {
     CounterOverflow {
         field: &'static str,
     },
+    /// `--require-all-parsed` 위반: 파싱되지 않은(failed + skipped) 단위·절 수.
+    /// 기존 공개 variant 이름과 필드 구성을 유지해 다운스트림 소스 호환을 깨지 않는다.
     FormalizationFailuresPresent {
         failed_units: u64,
         failed_clauses: u64,
@@ -220,7 +222,7 @@ impl fmt::Display for SentenceIrError {
                 failed_clauses,
             } => write!(
                 f,
-                "형식화 실패가 존재합니다: failed_units={failed_units}, failed_clauses={failed_clauses}"
+                "모든 단위·절이 파싱되지 않았습니다(--require-all-parsed): failed_units={failed_units}, failed_clauses={failed_clauses}"
             ),
             Self::ThreadPool(msg) => write!(f, "스레드 풀 생성 실패: {msg}"),
             Self::Conservation { level, source } => {
@@ -696,6 +698,27 @@ pub fn parse_ast_unit_with_table(
     parse_ast_unit_indexed(1, unit, table).map(|(_, rows)| rows)
 }
 
+/// `[수식]` 자리표시자 전용 텍스트인지 판정한다.
+/// 끝 문장부호(`[수식]:`, `[수식];`)와 괄호 감싸기(`([수식])`) 변형도 포함하되,
+/// `[수식]에 따라 산정한다`처럼 규범 텍스트 일부로 쓰인 경우는 거짓을 돌려준다.
+fn is_formula_placeholder_only(cleaned: &str) -> bool {
+    let mut s = cleaned.trim();
+    loop {
+        let before = s;
+        s = s
+            .trim()
+            .trim_end_matches([':', '：', ';', '.', ',', '。', '、'])
+            .trim();
+        if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+            s = inner;
+        }
+        if s == before {
+            break;
+        }
+    }
+    !s.is_empty() && crate::py::is_match(&crate::lexer::FORMULA_ONLY, s)
+}
+
 fn parse_ast_unit_indexed(
     line: usize,
     unit: &AstUnit,
@@ -758,6 +781,19 @@ fn parse_ast_unit_indexed(
                 coord: unit.coord.clone(),
                 clause_index: 0,
                 envelope_reason: "deleted_clause_text".to_string(),
+            }],
+        ));
+    }
+
+    // 호·목 단위를 포함한 `[수식]` 자리표시자 전용 텍스트는 비규범 수식으로 스킵해
+    // `parsed_readings(modality=ITEM, consequence="[수식]: / ([수식])")` 같은 공허한 읽기를 만들지 않는다.
+    if is_formula_placeholder_only(&cleaned) {
+        return Ok((
+            UnitOutcome::Skipped,
+            vec![ClauseParseResult::SkippedByEnvelope {
+                coord: unit.coord.clone(),
+                clause_index: 0,
+                envelope_reason: "non_normative_formula_or_table".to_string(),
             }],
         ));
     }
@@ -1203,6 +1239,33 @@ pub fn read_sentence_ir_jsonl(
     read_sentence_ir_reader(BufReader::new(input.as_bytes()))
 }
 
+/// `--require-all-parsed` 계약: 보존 등식과 0건 스트림을 먼저 검증한 뒤 failed·skipped 없이
+/// 모든 단위·절이 `ParsedReadings`여야 한다. 단독 호출도 0건·손상 리포트를 공허 통과시키지 않는다 (INV-03).
+pub fn ensure_all_parsed(report: &SentenceIrReport) -> Result<(), SentenceIrError> {
+    report.validate()?;
+    let failed_units = report
+        .units
+        .failed
+        .checked_add(report.units.skipped)
+        .ok_or(SentenceIrError::CounterOverflow {
+            field: "units.failed+skipped",
+        })?;
+    let failed_clauses = report
+        .clauses
+        .failed
+        .checked_add(report.clauses.skipped)
+        .ok_or(SentenceIrError::CounterOverflow {
+            field: "clauses.failed+skipped",
+        })?;
+    if failed_units > 0 || failed_clauses > 0 {
+        return Err(SentenceIrError::FormalizationFailuresPresent {
+            failed_units,
+            failed_clauses,
+        });
+    }
+    Ok(())
+}
+
 /// `klaw.spec.v1.ast` 입력 스트림을 읽어 `klaw.spec.v1.sentence_ir` 스트림으로 변환·검증·방출한다.
 pub fn emit_sentence_ir_stream<B: BufRead, W: Write>(
     reader: B,
@@ -1219,11 +1282,8 @@ pub fn emit_sentence_ir_stream<B: BufRead, W: Write>(
             actual: report.units.input,
         });
     }
-    if require_all_parsed && (report.units.failed > 0 || report.clauses.failed > 0) {
-        return Err(SentenceIrError::FormalizationFailuresPresent {
-            failed_units: report.units.failed,
-            failed_clauses: report.clauses.failed,
-        });
+    if require_all_parsed {
+        ensure_all_parsed(&report)?;
     }
     write_sentence_ir_jsonl(writer, producer, &rows, Some(ast_header.expected_rows))
 }
@@ -1557,5 +1617,358 @@ mod tests {
         let mut other_ver = mk_unit("제1조", None, None, None, "갑은 을에게 지급한다.", live_envelope());
         other_ver.coord.0.mst = "2".to_string();
         assert_eq!(parse_ast_units(&[u1, other_ver]).unwrap().1.units.input, 2);
+    }
+
+    #[test]
+    fn item_formula_only_text_is_skipped_like_non_item_units() {
+        let units = vec![
+            mk_unit("제1조", Some(1), Some("1"), None, "[수식]", live_envelope()),
+            mk_unit("제2조", Some(1), None, None, "[수식]", live_envelope()),
+            mk_unit("제3조", Some(1), Some("1"), None, "[수식].", live_envelope()),
+            mk_unit("제4조", Some(1), Some("1"), None, "[수식]:", live_envelope()),
+            mk_unit("제5조", Some(1), Some("1"), None, "([수식])", live_envelope()),
+            mk_unit("제6조", Some(1), None, None, "[수식]:", live_envelope()),
+            mk_unit("제7조", Some(1), Some("1"), None, "[수식];", live_envelope()),
+            mk_unit(
+                "제8조",
+                Some(1),
+                Some("1"),
+                None,
+                "상호 또는 대표자의 변경",
+                live_envelope(),
+            ),
+            mk_unit(
+                "제9조",
+                Some(1),
+                Some("1"),
+                None,
+                "[수식]에 따라 산정한다",
+                live_envelope(),
+            ),
+        ];
+        let (rows, report) = parse_ast_units(&units).unwrap();
+        let reason_of = |art: &str| -> Option<String> {
+            rows.iter().find_map(|r| match r {
+                ClauseParseResult::SkippedByEnvelope {
+                    coord,
+                    envelope_reason,
+                    ..
+                } if coord.1 == art => Some(envelope_reason.clone()),
+                _ => None,
+            })
+        };
+        let readings_of = |art: &str| -> &[ClauseReading] {
+            match rows
+                .iter()
+                .find(|r| matches!(r, ClauseParseResult::ParsedReadings { coord, .. } if coord.1 == art))
+            {
+                Some(ClauseParseResult::ParsedReadings { readings, .. }) => readings,
+                other => panic!("{art}: ParsedReadings 가 아님: {other:?}"),
+            }
+        };
+
+        // item `[수식]` 전용 텍스트(문장부호·괄호 변형 포함)와 비-item 변형은 모두
+        // 같은 비규범 수식 스킵으로 보존하고 공허 읽기를 만들지 않는다 (INV-03, INV-10).
+        for art in ["제1조", "제2조", "제3조", "제4조", "제5조", "제6조", "제7조"] {
+            assert_eq!(
+                reason_of(art).as_deref(),
+                Some("non_normative_formula_or_table"),
+                "{art}"
+            );
+        }
+        assert_eq!(
+            report.units,
+            Conservation {
+                input: 9,
+                ok: 2,
+                failed: 0,
+                skipped: 7,
+            }
+        );
+
+        // 음성 대조 1: 실제 호·목 텍스트는 ITEM 읽기로 파싱되고 "[수식]" 같은 공허 읽기를 만들지 않는다.
+        let readings = readings_of("제8조");
+        assert!(!readings.is_empty());
+        assert!(
+            readings.iter().all(|r| r.modality == "ITEM"),
+            "readings={readings:?}"
+        );
+        assert!(
+            readings.iter().all(|r| r.consequence != "[수식]"),
+            "readings={readings:?}"
+        );
+
+        // 음성 대조 2: `[수식]` 을 부분 포함한 규범 텍스트는 스킵되지 않고 읽기로 파싱된다.
+        let partial = readings_of("제9조");
+        assert!(!partial.is_empty(), "제9조 readings 없음");
+        assert!(
+            partial.iter().all(|r| r.modality == "DECL"),
+            "readings={partial:?}"
+        );
+        assert!(
+            partial.iter().any(|r| r.consequence.contains("산정")),
+            "readings={partial:?}"
+        );
+    }
+
+    #[test]
+    fn item_formula_only_variants_are_skipped_and_partial_text_is_not() {
+        // 양성 대조: 괄호·콜론 변형도 `[수식]` 전용 텍스트로 스킵한다.
+        for (idx, text) in ["[수식]:", "([수식])", "([수식]):", "[수식]：", "([수식] [수식])"]
+            .into_iter()
+            .enumerate()
+        {
+            let unit = mk_unit(
+                &format!("제{}조", idx + 1),
+                Some(1),
+                Some("1"),
+                None,
+                text,
+                live_envelope(),
+            );
+            let (rows, report) = parse_ast_units(&[unit]).unwrap();
+            assert_eq!(report.units.skipped, 1, "{text}");
+            assert!(
+                matches!(
+                    &rows[0],
+                    ClauseParseResult::SkippedByEnvelope { envelope_reason, .. }
+                        if envelope_reason == "non_normative_formula_or_table"
+                ),
+                "{text}: {rows:?}"
+            );
+        }
+
+        // 음성 대조: 부분 포함 규범 텍스트와 단위 주석이 붙은 텍스트는 스킵하지 않는다.
+        for (idx, text) in [
+            "[수식]에 따라 산정한다.",
+            "다음 각 호의 [수식]",
+            "[수식] (단위: 원)",
+            "([수식]에 따라 산정한다)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let unit = mk_unit(
+                &format!("제{}조", idx + 11),
+                Some(1),
+                Some("1"),
+                None,
+                text,
+                live_envelope(),
+            );
+            let (rows, report) = parse_ast_units(&[unit]).unwrap();
+            assert_eq!(report.units.skipped, 0, "{text}");
+            assert!(
+                !matches!(rows[0], ClauseParseResult::SkippedByEnvelope { .. }),
+                "{text}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn require_all_parsed_rejects_skipped_units_and_clauses() {
+        let mut del_env = live_envelope();
+        del_env.lifecycle = Lifecycle::Deleted;
+        let skipped_unit = mk_unit("제1조", None, None, None, "제1조 삭제", del_env);
+        let mut ast_buf = Vec::new();
+        let header = StreamHeader {
+            schema_id: AST_SCHEMA_ID.to_string(),
+            producer: "unit-test".to_string(),
+            expected_rows: 1,
+        };
+        serde_json::to_writer(&mut ast_buf, &header).unwrap();
+        ast_buf.push(b'\n');
+        serde_json::to_writer(&mut ast_buf, &skipped_unit).unwrap();
+        ast_buf.push(b'\n');
+
+        // 기본 모드: 전부 스킵인 스트림도 보존 등식을 지켜 통과한다.
+        let mut out = Vec::new();
+        let rep = emit_sentence_ir_stream(
+            BufReader::new(ast_buf.as_slice()),
+            &mut out,
+            SENTENCE_IR_PRODUCER,
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rep.units,
+            Conservation {
+                input: 1,
+                ok: 0,
+                failed: 0,
+                skipped: 1,
+            }
+        );
+
+        // --require-all-parsed: failed==0 이어도 skipped>0 이면 거부(출력 0바이트)
+        let mut out_strict = Vec::new();
+        assert!(matches!(
+            emit_sentence_ir_stream(
+                BufReader::new(ast_buf.as_slice()),
+                &mut out_strict,
+                SENTENCE_IR_PRODUCER,
+                1,
+                true
+            ),
+            Err(SentenceIrError::FormalizationFailuresPresent {
+                failed_units: 1,
+                failed_clauses: 1,
+            })
+        ));
+        assert!(out_strict.is_empty());
+
+        // 절 단위 스킵(parsed + skipped 혼합)도 ensure_all_parsed 가 거부한다.
+        let mixed = SentenceIrReport {
+            units: Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+            clauses: Conservation {
+                input: 2,
+                ok: 1,
+                failed: 0,
+                skipped: 1,
+            },
+        };
+        assert!(matches!(
+            ensure_all_parsed(&mixed),
+            Err(SentenceIrError::FormalizationFailuresPresent {
+                failed_units: 0,
+                failed_clauses: 1,
+            })
+        ));
+
+        // 음성 대조: 전부 파싱된 리포트와 AST 는 통과한다.
+        let all_ok_report = SentenceIrReport {
+            units: Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+            clauses: Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        assert!(ensure_all_parsed(&all_ok_report).is_ok());
+        let live_only = vec![mk_unit(
+            "제2조",
+            Some(1),
+            None,
+            None,
+            "시장은 허가를 취소할 수 있다.",
+            live_envelope(),
+        )];
+        let (_, rep_live) = parse_ast_units(&live_only).unwrap();
+        assert!(ensure_all_parsed(&rep_live).is_ok());
+    }
+
+    #[test]
+    fn ensure_all_parsed_rejects_zero_and_broken_reports() {
+        // 0건 스트림은 failed·skipped 가 모두 0이어도 공허 통과하지 않는다 (INV-03).
+        let zero = SentenceIrReport {
+            units: Conservation {
+                input: 0,
+                ok: 0,
+                failed: 0,
+                skipped: 0,
+            },
+            clauses: Conservation {
+                input: 0,
+                ok: 0,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        assert!(matches!(
+            ensure_all_parsed(&zero),
+            Err(SentenceIrError::EmptyStream)
+        ));
+
+        // 단위 입력이 있어도 절 입력이 0건이면 여전히 공허 통과할 수 없다 (INV-03).
+        let zero_clauses = SentenceIrReport {
+            units: Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+            clauses: Conservation {
+                input: 0,
+                ok: 0,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        assert!(matches!(
+            ensure_all_parsed(&zero_clauses),
+            Err(SentenceIrError::EmptyStream)
+        ));
+
+        // 보존 등식이 깨진 리포트도 Ok 로 통과하지 않는다 (INV-02).
+        let broken_units = SentenceIrReport {
+            units: Conservation {
+                input: 2,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+            clauses: Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        assert!(matches!(
+            ensure_all_parsed(&broken_units),
+            Err(SentenceIrError::Conservation {
+                level: "units",
+                ..
+            })
+        ));
+        let broken_clauses = SentenceIrReport {
+            units: Conservation {
+                input: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+            clauses: Conservation {
+                input: 2,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        assert!(matches!(
+            ensure_all_parsed(&broken_clauses),
+            Err(SentenceIrError::Conservation {
+                level: "clauses",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ensure_all_parsed_rejects_empty_and_formula_partial_text_is_not_skipped() {
+        // 0건 리포트는 단독 호출 시에도 거부되어야 한다.
+        let empty = SentenceIrReport {
+            units: Conservation { input: 0, ok: 0, failed: 0, skipped: 0 },
+            clauses: Conservation { input: 0, ok: 0, failed: 0, skipped: 0 },
+        };
+        assert!(matches!(ensure_all_parsed(&empty), Err(SentenceIrError::EmptyStream)));
+
+        // 부분 포함 규범 텍스트는 스킵되지 않아야 한다.
+        let u_norm = mk_unit("제1조", Some(1), Some("1"), None, "[수식]에 따라 산정한다.", live_envelope());
+        let (rows, rep) = parse_ast_units(&[u_norm]).unwrap();
+        assert_eq!(rep.units.skipped, 0);
+        assert!(!matches!(rows[0], ClauseParseResult::SkippedByEnvelope { .. }));
     }
 }

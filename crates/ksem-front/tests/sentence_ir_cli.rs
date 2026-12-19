@@ -367,3 +367,366 @@ fn cli_argument_errors_exit_2_without_panic() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn skipped_only_stream_requires_all_parsed_policy() {
+    let mut del_env = live_envelope();
+    del_env.lifecycle = Lifecycle::Deleted;
+    let mut skel_env = live_envelope();
+    skel_env.is_context_skeleton = true;
+    let mut no_sem_env = live_envelope();
+    no_sem_env.norm_semantic_enabled = false;
+
+    let units = vec![
+        AstUnit {
+            coord: UnitCoord(sample_doc(), "제1조".into(), Some(1), None, None),
+            heading: None,
+            text: "제1조 삭제".into(),
+            envelope: del_env,
+        },
+        AstUnit {
+            coord: UnitCoord(sample_doc(), "제2조".into(), Some(1), None, None),
+            heading: None,
+            text: "시장은 허가를 취소할 수 있다.".into(),
+            envelope: skel_env,
+        },
+        AstUnit {
+            coord: UnitCoord(sample_doc(), "제3조".into(), Some(1), None, None),
+            heading: None,
+            text: "보조 참고 문장이다.".into(),
+            envelope: no_sem_env,
+        },
+        AstUnit {
+            coord: UnitCoord(sample_doc(), "제4조".into(), Some(1), Some("1".into()), None),
+            heading: None,
+            text: "[수식]".into(),
+            envelope: live_envelope(),
+        },
+    ];
+
+    // 1) 기본 모드: 전부 스킵이어도 보존 등식과 함께 rc 0 으로 방출된다.
+    let mut child = Command::new(BIN)
+        .args(["sentence-ir"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&encode_ast_stream(&units))
+        .unwrap();
+    let emit = child.wait_with_output().unwrap();
+    assert!(
+        emit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+
+    let out_text = String::from_utf8(emit.stdout.clone()).unwrap();
+    let rows: Vec<serde_json::Value> = out_text
+        .lines()
+        .skip(1)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r["status"] == "skipped_by_envelope"));
+    let reasons: Vec<&str> = rows
+        .iter()
+        .map(|r| r["envelope_reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "lifecycle=deleted",
+            "is_context_skeleton=true",
+            "norm_semantic_enabled=false",
+            "non_normative_formula_or_table",
+        ]
+    );
+
+    // 2) verify-ir 기본 모드: rc 0, units 4 skipped 4
+    let mut v_ok = Command::new(BIN)
+        .args(["verify-ir"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    v_ok.stdin.as_mut().unwrap().write_all(&emit.stdout).unwrap();
+    let v_res = v_ok.wait_with_output().unwrap();
+    assert!(
+        v_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&v_res.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&v_res.stdout).unwrap();
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["units"]["input"], 4);
+    assert_eq!(summary["units"]["ok"], 0);
+    assert_eq!(summary["units"]["failed"], 0);
+    assert_eq!(summary["units"]["skipped"], 4);
+    assert_eq!(summary["clauses"]["skipped"], 4);
+
+    // 3) verify-ir --require-all-parsed: failed==0 이지만 skipped>0 이므로 rc 1
+    let mut v_strict = Command::new(BIN)
+        .args(["verify-ir", "--require-all-parsed"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    v_strict
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&emit.stdout)
+        .unwrap();
+    let strict_res = v_strict.wait_with_output().unwrap();
+    assert_eq!(strict_res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&strict_res.stderr);
+    assert!(err.contains("failed_units=4"), "stderr={err}");
+    assert!(err.contains("failed_clauses=4"), "stderr={err}");
+    assert!(!err.contains("panicked"));
+
+    // 4) sentence-ir --require-all-parsed --out: rc 1, 기존 산출물 보존 + .tmp 잔재 0
+    let dir = temp_test_dir("require-all-skipped");
+    let ast_path = dir.join("ast.jsonl");
+    let out_path = dir.join("existing_out.jsonl");
+    fs::write(&ast_path, encode_ast_stream(&units)).unwrap();
+    fs::write(&out_path, "SENTINEL\n").unwrap();
+    let strict_emit = Command::new(BIN)
+        .args([
+            "sentence-ir",
+            "--input",
+            ast_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--require-all-parsed",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(strict_emit.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&out_path).unwrap(), "SENTINEL\n");
+    let leftover_tmps = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+
+    // 5) 절 단위 스킵(parsed_readings + skipped_by_envelope 혼합)도 --require-all-parsed 가 rc 1 로 거부
+    let mixed_stream = concat!(
+        "{\"schema_id\":\"klaw.spec.v1.sentence_ir\",\"producer\":\"test\",\"expected_rows\":2}\n",
+        "{\"status\":\"parsed_readings\",\"coord\":[{\"corpus\":\"law\",\"raw_id\":\"1\",\"mst\":\"1\",\"eff_date\":\"2026-01-01\"},\"제1조\",1,null,null],\"clause_index\":0,\"readings\":[{\"reading_id\":\"r0\",\"modality\":\"DECL\",\"subject\":null,\"condition\":null,\"consequence\":\"신고하여야 한다\"}]}\n",
+        "{\"status\":\"skipped_by_envelope\",\"coord\":[{\"corpus\":\"law\",\"raw_id\":\"1\",\"mst\":\"1\",\"eff_date\":\"2026-01-01\"},\"제1조\",1,null,null],\"clause_index\":1,\"envelope_reason\":\"is_context_skeleton=true\"}\n"
+    );
+    let mut vm = Command::new(BIN)
+        .args(["verify-ir", "--require-all-parsed"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    vm.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(mixed_stream.as_bytes())
+        .unwrap();
+    let vm_res = vm.wait_with_output().unwrap();
+    assert_eq!(vm_res.status.code(), Some(1));
+    // 스킵 절은 failed_clauses 로 합산 보고된다(skipped 필드는 공개 API 에 노출하지 않는다 — PR #2 형태 유지).
+    assert!(
+        String::from_utf8_lossy(&vm_res.stderr).contains("failed_clauses=1"),
+        "stderr={}",
+        String::from_utf8_lossy(&vm_res.stderr)
+    );
+    let mut v_ok2 = Command::new(BIN)
+        .args(["verify-ir"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    v_ok2
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(mixed_stream.as_bytes())
+        .unwrap();
+    let v_ok2_res = v_ok2.wait_with_output().unwrap();
+    assert!(v_ok2_res.status.success());
+    let s2: serde_json::Value = serde_json::from_slice(&v_ok2_res.stdout).unwrap();
+    assert_eq!(s2["units"]["ok"], 1);
+    assert_eq!(s2["clauses"]["ok"], 1);
+    assert_eq!(s2["clauses"]["skipped"], 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn output_target_contract_holds_portably() {
+    let dir = temp_test_dir("out-portable");
+    let ast_path = dir.join("ast.jsonl");
+    let units = vec![AstUnit {
+        coord: UnitCoord(sample_doc(), "제1조".into(), Some(1), None, None),
+        heading: None,
+        text: "시장은 허가를 취소할 수 있다.".into(),
+        envelope: live_envelope(),
+    }];
+    fs::write(&ast_path, encode_ast_stream(&units)).unwrap();
+    let run = |out: &str| {
+        Command::new(BIN)
+            .args([
+                "sentence-ir",
+                "--input",
+                ast_path.to_str().unwrap(),
+                "--out",
+                out,
+            ])
+            .output()
+            .unwrap()
+    };
+
+    // 1) 디렉터리 --out: OS 와 무관하게 거부(rc 1)
+    let res = run(dir.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("디렉터리"));
+
+    // 2) 아직 없는 경로 --out: 새 정규 파일로 생성
+    let fresh = dir.join("fresh.jsonl");
+    let res = run(fresh.to_str().unwrap());
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let fresh_text = fs::read_to_string(&fresh).unwrap();
+    assert!(
+        fresh_text.starts_with("{\"schema_id\":\"klaw.spec.v1.sentence_ir\""),
+        "out={fresh_text}"
+    );
+    assert_eq!(fresh_text.lines().count(), 2);
+
+    // 3) 기존 정규 파일 --out: 원자적 교체 성공 + .tmp 잔재 0
+    fs::write(&fresh, "SENTINEL\n").unwrap();
+    let res = run(fresh.to_str().unwrap());
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(fs::read_to_string(&fresh).unwrap(), fresh_text);
+    let leftover_tmps = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+
+    // 4) 양성 대조: --out - 는 표준출력으로 정상 방출
+    let res = run("-");
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = String::from_utf8(res.stdout).unwrap();
+    assert!(
+        out.starts_with("{\"schema_id\":\"klaw.spec.v1.sentence_ir\""),
+        "out={out}"
+    );
+    assert_eq!(out.lines().count(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_symlink_and_non_regular_targets_are_rejected_without_side_effects() {
+    use std::os::unix::fs::{symlink, FileTypeExt};
+    use std::path::Path;
+
+    let dir = temp_test_dir("out-targets");
+    let ast_path = dir.join("ast.jsonl");
+    let units = vec![AstUnit {
+        coord: UnitCoord(sample_doc(), "제1조".into(), Some(1), None, None),
+        heading: None,
+        text: "시장은 허가를 취소할 수 있다.".into(),
+        envelope: live_envelope(),
+    }];
+    fs::write(&ast_path, encode_ast_stream(&units)).unwrap();
+    let run = |out: &str| {
+        Command::new(BIN)
+            .args([
+                "sentence-ir",
+                "--input",
+                ast_path.to_str().unwrap(),
+                "--out",
+                out,
+            ])
+            .output()
+            .unwrap()
+    };
+    let leftover_tmps = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count()
+    };
+
+    // 1) 심볼릭 링크 --out: 거부(rc 1), 링크·대상 파일·.tmp 모두 무변경
+    let target = dir.join("target.jsonl");
+    let link = dir.join("link.jsonl");
+    fs::write(&target, "TARGET_SENTINEL\n").unwrap();
+    symlink(&target, &link).unwrap();
+    let res = run(link.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("심볼릭 링크"), "stderr={err}");
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "TARGET_SENTINEL\n");
+    assert_eq!(leftover_tmps(), 0);
+
+    // 2) 댕글링 심볼릭 링크 --out: 링크 대상이 없어도 거부(rc 1), 링크·대상 경로·.tmp 무변경
+    let missing_target = dir.join("missing_target.jsonl");
+    let dangling = dir.join("dangling.jsonl");
+    symlink(&missing_target, &dangling).unwrap();
+    let res = run(dangling.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("심볼릭 링크"), "stderr={err}");
+    assert!(fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!missing_target.exists());
+    assert_eq!(leftover_tmps(), 0);
+
+    // 3) FIFO --out: 정규 파일이 아니므로 거부(rc 1), FIFO 객체 유지
+    let fifo = dir.join("out.fifo");
+    let mkfifo = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo 실행");
+    assert!(mkfifo.success(), "mkfifo 실패");
+    let res = run(fifo.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("정규 파일이 아닙니다"), "stderr={err}");
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert_eq!(leftover_tmps(), 0);
+
+    // 4) /dev/null 같은 비정규 파일 --out: 거부(rc 1)
+    if Path::new("/dev/null").exists() {
+        let res = run("/dev/null");
+        assert_eq!(res.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(err.contains("정규 파일이 아닙니다"), "stderr={err}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
