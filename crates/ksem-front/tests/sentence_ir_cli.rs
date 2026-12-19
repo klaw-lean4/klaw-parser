@@ -487,7 +487,8 @@ fn skipped_only_stream_requires_all_parsed_policy() {
     let strict_res = v_strict.wait_with_output().unwrap();
     assert_eq!(strict_res.status.code(), Some(1));
     let err = String::from_utf8_lossy(&strict_res.stderr);
-    assert!(err.contains("skipped_units=4"), "stderr={err}");
+    assert!(err.contains("failed_units=4"), "stderr={err}");
+    assert!(err.contains("failed_clauses=4"), "stderr={err}");
     assert!(!err.contains("panicked"));
 
     // 4) sentence-ir --require-all-parsed --out: rc 1, 기존 산출물 보존 + .tmp 잔재 0
@@ -536,7 +537,12 @@ fn skipped_only_stream_requires_all_parsed_policy() {
         .unwrap();
     let vm_res = vm.wait_with_output().unwrap();
     assert_eq!(vm_res.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&vm_res.stderr).contains("skipped_clauses=1"));
+    // 스킵 절은 failed_clauses 로 합산 보고된다(skipped 필드는 공개 API 에 노출하지 않는다 — PR #2 형태 유지).
+    assert!(
+        String::from_utf8_lossy(&vm_res.stderr).contains("failed_clauses=1"),
+        "stderr={}",
+        String::from_utf8_lossy(&vm_res.stderr)
+    );
     let mut v_ok2 = Command::new(BIN)
         .args(["verify-ir"])
         .stdin(Stdio::piped())
@@ -560,13 +566,9 @@ fn skipped_only_stream_requires_all_parsed_policy() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 #[test]
-fn output_symlink_and_non_regular_targets_are_rejected_without_side_effects() {
-    use std::os::unix::fs::symlink;
-    use std::path::Path;
-
-    let dir = temp_test_dir("out-targets");
+fn output_target_contract_holds_portably() {
+    let dir = temp_test_dir("out-portable");
     let ast_path = dir.join("ast.jsonl");
     let units = vec![AstUnit {
         coord: UnitCoord(sample_doc(), "제1조".into(), Some(1), None, None),
@@ -575,30 +577,48 @@ fn output_symlink_and_non_regular_targets_are_rejected_without_side_effects() {
         envelope: live_envelope(),
     }];
     fs::write(&ast_path, encode_ast_stream(&units)).unwrap();
+    let run = |out: &str| {
+        Command::new(BIN)
+            .args([
+                "sentence-ir",
+                "--input",
+                ast_path.to_str().unwrap(),
+                "--out",
+                out,
+            ])
+            .output()
+            .unwrap()
+    };
 
-    // 1) 심볼릭 링크 --out: 거부(rc 1), 링크·대상 파일·.tmp 모두 무변경
-    let target = dir.join("target.jsonl");
-    let link = dir.join("link.jsonl");
-    fs::write(&target, "TARGET_SENTINEL\n").unwrap();
-    symlink(&target, &link).unwrap();
-    let res = Command::new(BIN)
-        .args([
-            "sentence-ir",
-            "--input",
-            ast_path.to_str().unwrap(),
-            "--out",
-            link.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    // 1) 디렉터리 --out: OS 와 무관하게 거부(rc 1)
+    let res = run(dir.to_str().unwrap());
     assert_eq!(res.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&res.stderr);
-    assert!(err.contains("심볼릭 링크"), "stderr={err}");
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(fs::read_to_string(&target).unwrap(), "TARGET_SENTINEL\n");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("디렉터리"));
+
+    // 2) 아직 없는 경로 --out: 새 정규 파일로 생성
+    let fresh = dir.join("fresh.jsonl");
+    let res = run(fresh.to_str().unwrap());
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let fresh_text = fs::read_to_string(&fresh).unwrap();
+    assert!(
+        fresh_text.starts_with("{\"schema_id\":\"klaw.spec.v1.sentence_ir\""),
+        "out={fresh_text}"
+    );
+    assert_eq!(fresh_text.lines().count(), 2);
+
+    // 3) 기존 정규 파일 --out: 원자적 교체 성공 + .tmp 잔재 0
+    fs::write(&fresh, "SENTINEL\n").unwrap();
+    let res = run(fresh.to_str().unwrap());
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(fs::read_to_string(&fresh).unwrap(), fresh_text);
     let leftover_tmps = fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -606,48 +626,8 @@ fn output_symlink_and_non_regular_targets_are_rejected_without_side_effects() {
         .count();
     assert_eq!(leftover_tmps, 0);
 
-    // 2) /dev/null 같은 비정규 파일 --out: 거부(rc 1)
-    if Path::new("/dev/null").exists() {
-        let res = Command::new(BIN)
-            .args([
-                "sentence-ir",
-                "--input",
-                ast_path.to_str().unwrap(),
-                "--out",
-                "/dev/null",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(res.status.code(), Some(1));
-        let err = String::from_utf8_lossy(&res.stderr);
-        assert!(err.contains("정규 파일이 아닙니다"), "stderr={err}");
-    }
-
-    // 3) 디렉터리 --out: 거부(rc 1)
-    let res = Command::new(BIN)
-        .args([
-            "sentence-ir",
-            "--input",
-            ast_path.to_str().unwrap(),
-            "--out",
-            dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(res.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&res.stderr).contains("디렉터리"));
-
-    // 4) 음성 대조: --out - 는 표준출력으로 정상 방출
-    let res = Command::new(BIN)
-        .args([
-            "sentence-ir",
-            "--input",
-            ast_path.to_str().unwrap(),
-            "--out",
-            "-",
-        ])
-        .output()
-        .unwrap();
+    // 4) 양성 대조: --out - 는 표준출력으로 정상 방출
+    let res = run("-");
     assert!(
         res.status.success(),
         "stderr: {}",
@@ -659,6 +639,94 @@ fn output_symlink_and_non_regular_targets_are_rejected_without_side_effects() {
         "out={out}"
     );
     assert_eq!(out.lines().count(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_symlink_and_non_regular_targets_are_rejected_without_side_effects() {
+    use std::os::unix::fs::{symlink, FileTypeExt};
+    use std::path::Path;
+
+    let dir = temp_test_dir("out-targets");
+    let ast_path = dir.join("ast.jsonl");
+    let units = vec![AstUnit {
+        coord: UnitCoord(sample_doc(), "제1조".into(), Some(1), None, None),
+        heading: None,
+        text: "시장은 허가를 취소할 수 있다.".into(),
+        envelope: live_envelope(),
+    }];
+    fs::write(&ast_path, encode_ast_stream(&units)).unwrap();
+    let run = |out: &str| {
+        Command::new(BIN)
+            .args([
+                "sentence-ir",
+                "--input",
+                ast_path.to_str().unwrap(),
+                "--out",
+                out,
+            ])
+            .output()
+            .unwrap()
+    };
+    let leftover_tmps = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count()
+    };
+
+    // 1) 심볼릭 링크 --out: 거부(rc 1), 링크·대상 파일·.tmp 모두 무변경
+    let target = dir.join("target.jsonl");
+    let link = dir.join("link.jsonl");
+    fs::write(&target, "TARGET_SENTINEL\n").unwrap();
+    symlink(&target, &link).unwrap();
+    let res = run(link.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("심볼릭 링크"), "stderr={err}");
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "TARGET_SENTINEL\n");
+    assert_eq!(leftover_tmps(), 0);
+
+    // 2) 댕글링 심볼릭 링크 --out: 링크 대상이 없어도 거부(rc 1), 링크·대상 경로·.tmp 무변경
+    let missing_target = dir.join("missing_target.jsonl");
+    let dangling = dir.join("dangling.jsonl");
+    symlink(&missing_target, &dangling).unwrap();
+    let res = run(dangling.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("심볼릭 링크"), "stderr={err}");
+    assert!(fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!missing_target.exists());
+    assert_eq!(leftover_tmps(), 0);
+
+    // 3) FIFO --out: 정규 파일이 아니므로 거부(rc 1), FIFO 객체 유지
+    let fifo = dir.join("out.fifo");
+    let mkfifo = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo 실행");
+    assert!(mkfifo.success(), "mkfifo 실패");
+    let res = run(fifo.to_str().unwrap());
+    assert_eq!(res.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("정규 파일이 아닙니다"), "stderr={err}");
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert_eq!(leftover_tmps(), 0);
+
+    // 4) /dev/null 같은 비정규 파일 --out: 거부(rc 1)
+    if Path::new("/dev/null").exists() {
+        let res = run("/dev/null");
+        assert_eq!(res.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(err.contains("정규 파일이 아닙니다"), "stderr={err}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

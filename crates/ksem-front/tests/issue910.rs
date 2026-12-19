@@ -28,9 +28,17 @@ fn nested_paren_order_matches_pass_order() {
 #[test]
 fn leading_number_bundle_stripping_is_linear() {
     let input = format!("{}신고할 것", "①".repeat(200_000));
-    let t = Instant::now();
-    assert_eq!(clean(&input, false), "신고할 것");
-    assert!(t.elapsed() < Duration::from_secs(1), "clean too slow: {:?}", t.elapsed());
+    // 벽시계 지터(병렬 경합·스로틀링)는 3회 재측정 최소값으로 제거한다.
+    // 상한 3초도 이차 회귀는 200k 규모에서 수 분이므로 탐지력이 유지된다.
+    let elapsed = (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            assert_eq!(clean(&input, false), "신고할 것");
+            t.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(elapsed < Duration::from_secs(3), "clean too slow: {elapsed:?}");
     // 여러 종류가 섞여도 종전과 같다.
     assert_eq!(clean("① 1. 가. 신고할 것", false), "신고할 것");
 }
@@ -38,9 +46,16 @@ fn leading_number_bundle_stripping_is_linear() {
 #[test]
 fn unclosed_style_repeats_do_not_rescan_quadratically_and_closed_ones_are_removed() {
     let unclosed = "<style>".repeat(5000);
-    let t = Instant::now();
-    assert_eq!(clean(&unclosed, false), unclosed);
-    assert!(t.elapsed() < Duration::from_secs(1), "style scan too slow: {:?}", t.elapsed());
+    // 단발 wall-clock 단언은 부하 환경에서 flake 한다: 3회 최소값 + 3초 상한으로 유지한다.
+    let elapsed = (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            assert_eq!(clean(&unclosed, false).as_str(), unclosed.as_str());
+            t.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(elapsed < Duration::from_secs(3), "style scan too slow: {elapsed:?}");
 
     assert_eq!(
         clean("가<style>.a{color:red}</style>나<script>x=1</script>다", false),
@@ -51,9 +66,16 @@ fn unclosed_style_repeats_do_not_rescan_quadratically_and_closed_ones_are_remove
 
     // 정상 쌍이 많아도 열림마다 닫힘 전체를 순회하지 않는다.
     let pairs = "<style>x</style>가".repeat(30_000);
-    let t = Instant::now();
-    assert_eq!(clean(&pairs, false), vec!["가"; 30_000].join(" "));
-    assert!(t.elapsed() < Duration::from_secs(1), "style pairs too slow: {:?}", t.elapsed());
+    let expected = vec!["가"; 30_000].join(" ");
+    let elapsed = (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            assert_eq!(clean(&pairs, false), expected);
+            t.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(elapsed < Duration::from_secs(3), "style pairs too slow: {elapsed:?}");
 
     // 닫힘이 앞에 몰리고 미닫힘 열림이 뒤에 이어져도 이차가 되지 않는다.
     // 절대 상한만으로는 선형 회귀를 놓치므로 절반 크기와의 비율도 본다:

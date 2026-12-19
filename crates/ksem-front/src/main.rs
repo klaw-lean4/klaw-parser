@@ -213,7 +213,10 @@ impl AtomicFileSink {
             .map_err(|e| format!("출력 fsync 실패: {e}"))?;
         drop(file);
 
-        // `create` 이후 교체 구간에 링크·디바이스로 바뀐 경우까지 막기 위해 rename 직전에 다시 확인한다.
+        // `create` 이후 `rename` 직전에 대상이 링크·디바이스로 바뀐 경우를 한 번 더 걸러내는 방어선이다.
+        // 다만 `validate_output_target` 과 `rename` 사이 TOCTOU 창은 좁힐 뿐 제거하지 못한다.
+        // `rename` 은 심볼릭 링크를 따라가지 않고 링크 항목 자체를 교체하므로 링크 대상 파일은 오염되지 않는다.
+        // 부모 디렉터리가 심볼릭 링크인 경로·하드링크 분리, `rename` 후 부모 디렉터리 fsync 는 이 검증의 범위 밖이다.
         validate_output_target(&self.dst_path)?;
         let tmp = self.tmp_path.take().expect("tmp_path active");
         if let Err(e) = std::fs::rename(&tmp, &self.dst_path) {
