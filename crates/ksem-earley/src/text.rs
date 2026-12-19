@@ -315,7 +315,8 @@ pub fn run_streaming<R: BufRead, W: Write>(
 
                     let mut written_closed: Option<PathBuf> = None;
                     if let Some(ref dir) = closed_dir {
-                        let (ts, bs, ws) = crate::lean_closed_tables(gr, &c.items, c.n);
+                        let (ts, bs, ws) = crate::lean_closed_tables(gr, &c.items, c.n)
+                            .map_err(|e| format!("Lean 표 직렬화 실패: {e}"))?;
                         let (srs, rrs) = crate::lean_req(gr);
                         let (gs, ls, _) = crate::lean_cert(gr, &cur_lat, &[]);
                         let body = format!(

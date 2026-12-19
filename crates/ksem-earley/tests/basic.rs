@@ -62,7 +62,7 @@ fn limits_are_errors_not_truncation_or_panic() {
         );
     }
     // 빈 항목에 거대한 n을 넘겨도 OOM 없이 즉시 반환
-    let (ts, _bs, ws) = lean_closed_tables(&g, &[], 1_000_000_000);
+    let (ts, _bs, ws) = lean_closed_tables(&g, &[], 1_000_000_000).unwrap();
     assert_eq!(ts, "[]");
     assert_eq!(ws, "[]");
 }
@@ -256,7 +256,7 @@ fn start_symbol_lattice_tags_slot_aliasing_and_verifier_bounds_do_not_panic() {
     // root_index / lean_closed_tables / prune_certificate: 범위 밖 항목·역전 근거 무패닉 및 usize::MAX 미방출
     cert.push((bogus, Just::Pred));
     assert!(root_index(&c, &cert, 0).is_some());
-    let _ = lean_closed_tables(&g, &bad_items, 1);
+    assert!(lean_closed_tables(&g, &bad_items, 1).is_err());
     assert!(prune_certificate(&cert, 999).is_empty());
     let forward_ref_cert = vec![
         (c.items[0].clone(), Just::Scan(1)),
@@ -410,4 +410,62 @@ fn text_streaming_cert_validation_dump_exclusivity_and_cli_exit_codes() {
     broken_pipe.stdin.take().unwrap().write_all(valid_input).unwrap();
     let broken_status = broken_pipe.wait().unwrap();
     assert_eq!(broken_status.code(), Some(2));
+}
+
+#[test]
+fn lean_closed_tables_rows_follow_items_and_enforce_byte_budget_and_ranges() {
+    let g = g(); // 규칙 2개, 기호 3개
+    let c = recognize(&g, &[vec![1]], 0).unwrap();
+    // 양성: 작은 차트의 표는 항목을 모두 보존하고 byLhs 를 그대로 싣는다.
+    let (ts, bs, ws) = lean_closed_tables(&g, &c.items, c.n).unwrap();
+    assert_eq!(bs, format!("{:?}", g.by_lhs));
+    for it in &c.items {
+        assert!(ts.contains(&format!("({}, {})", it.dot, it.org)), "T 누락: {it:?}");
+        if g.rules[it.ri].rhs.get(it.dot).is_some() {
+            assert!(ws.contains(&format!("({}, {}, {})", it.ri, it.dot, it.org)), "W 누락: {it:?}");
+        }
+    }
+    // 표 행 수는 `n` 이 아니라 실제 최대 항목 위치(`k`)에서 정해진다.
+    let probe = c
+        .items
+        .iter()
+        .find(|it| it.org == 0 && g.rules[it.ri].rhs.get(it.dot).is_some())
+        .cloned()
+        .unwrap();
+    let vec_hdr = std::mem::size_of::<Vec<()>>();
+    let row_bytes = 2 * vec_hdr + (g.rules.len() + g.num_syms) * vec_hdr;
+    let entry_bytes = 2 * vec_hdr;
+    let max_ok_rows = (MAX_LEAN_TABLE_BYTES - entry_bytes) / row_bytes;
+    // 양성 경계: 예산 안 최대 행 수까지는 통과하고, 실제 k+1 행만 만든다.
+    let mut ok_item = probe.clone();
+    ok_item.k = max_ok_rows - 1;
+    let (ts_ok, _, ws_ok) =
+        lean_closed_tables(&g, std::slice::from_ref(&ok_item), max_ok_rows + 10).unwrap();
+    assert!(ts_ok.starts_with("[[],\n [],"));
+    assert!(ts_ok.contains(&format!("({}, {})", ok_item.dot, ok_item.org)));
+    assert!(ws_ok.contains(&format!("({}, {}, {})", ok_item.ri, ok_item.dot, ok_item.org)));
+    // 음성 경계: 한 행만 더 필요해도 할당 전에 명시적 Err.
+    let mut over_item = probe.clone();
+    over_item.k = max_ok_rows;
+    let err = lean_closed_tables(&g, &[over_item], max_ok_rows).unwrap_err();
+    assert!(err.contains("상한 초과"), "err={err}");
+    // 행 수가 usize 를 넘는 입력도 Err.
+    let mut max_item = probe.clone();
+    max_item.k = usize::MAX;
+    assert!(lean_closed_tables(&g, &[max_item], usize::MAX).is_err());
+
+    // 음성: 범위 밖 항목은 조용히 버리지 않고 Err.
+    let mut k_over_n = probe.clone();
+    k_over_n.k = 5;
+    assert!(lean_closed_tables(&g, &[k_over_n], 4).is_err());
+    let mut org_over_k = probe.clone();
+    org_over_k.k = 1;
+    org_over_k.org = 2;
+    assert!(lean_closed_tables(&g, &[org_over_k], 4).is_err());
+    let mut dot_over_rhs = probe.clone();
+    dot_over_rhs.dot = 99;
+    assert!(lean_closed_tables(&g, &[dot_over_rhs], 4).is_err());
+    let mut ri_over_rules = probe.clone();
+    ri_over_rules.ri = 99;
+    assert!(lean_closed_tables(&g, &[ri_over_rules], 4).is_err());
 }

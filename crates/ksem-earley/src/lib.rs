@@ -13,6 +13,10 @@ pub const MAX_SYMS: usize = 64;
 /// 세대 표(`Stamped`) 한 장의 최대 칸 수(67,108,864칸 = 256 MiB, `id_bits <= 26 <= 31`).
 pub const MAX_TABLE_CELLS: usize = 1 << 26;
 
+/// [`lean_closed_tables`]가 Lean 표 직렬화에 쓸 수 있는 할당 바이트 예산(64 MiB).
+/// `Vec` 머리글리(24바이트)·행 머리글리·항목 저장 공간을 합산한 보수 추정치로 검사합니다.
+pub const MAX_LEAN_TABLE_BYTES: usize = 64 << 20;
+
 /// C판 상한. 기본값은 C판과 같고, `MAX_TABLE_CELLS` 범위 안에서 바꿔 쓸 수 있습니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -982,38 +986,68 @@ pub fn check_closed_with(
 }
 
 /// Lean `closedT` 에 넣을 색인(`T`, `byLhs`, `W`)을 Lean 식으로 씁니다.
-/// 거대한 `n`이나 범위 밖 항목이 들어와도 거대 할당·패닉 없이 안전하게 직렬화합니다.
-pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, String, String) {
+///
+/// 표 행은 항목이 실제로 있는 최대 위치(`k`)까지만 만듭니다(뒤쪽 빈 행은 어차피 잘리므로 결과가 같습니다).
+/// 범위 밖 항목(`k > n`, `ri >= rules.len()`, `dot > |rhs|`, `org > k`, 범위 밖 우변 기호)은 조용히 버리지 않고
+/// `Err`로 알리며, `Vec` 머리글리를 포함한 바이트 추정치가 [`MAX_LEAN_TABLE_BYTES`]를 넘으면 할당 전에 `Err`로 거부합니다.
+pub fn lean_closed_tables(
+    g: &Grammar,
+    items: &[Item],
+    n: usize,
+) -> Result<(String, String, String), String> {
     let nr = g.rules.len();
-    let row_width = nr.max(g.num_syms).max(1);
-    let max_allowed_rows = (MAX_TABLE_CELLS / row_width).max(1);
-    let max_item_rows = items
-        .iter()
-        .filter(|it| it.k <= n && it.ri < nr)
-        .map(|it| it.k.saturating_add(1))
-        .max()
-        .unwrap_or(0);
-    let default_rows = n.saturating_add(1);
-    let rows = if default_rows <= max_allowed_rows {
-        default_rows
-    } else {
-        max_item_rows.min(max_allowed_rows)
+    let nsym = g.num_syms;
+    if nr == 0 || nsym == 0 || nsym > MAX_SYMS {
+        return Err(format!("유효하지 않은 문법: 규칙 {nr}개, 기호 {nsym}개"));
+    }
+    let mut max_k: Option<usize> = None;
+    for (idx, it) in items.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else {
+            return Err(format!("범위 밖 규칙 번호: 항목 {idx}"));
+        };
+        if it.k > n || it.org > it.k || it.dot > r.rhs.len() {
+            return Err(format!("범위 밖 항목 좌표: 항목 {idx}"));
+        }
+        if r.rhs.get(it.dot).is_some_and(|&s| s >= nsym) {
+            return Err(format!("범위 밖 우변 기호: 항목 {idx}"));
+        }
+        max_k = Some(max_k.map_or(it.k, |m| m.max(it.k)));
+    }
+    let rows = match max_k {
+        None => 0,
+        Some(k) => k.checked_add(1).ok_or_else(|| "Lean 표 행 수 넘침".to_string())?,
     };
+    // `Vec` 머리글리 기준 바이트 추정: 바깥 두 표의 행 머리글리 + 행마다 nr+nsym 칸 머리글리 + 항목 저장(양쪽 합 보수치).
+    let vec_hdr = std::mem::size_of::<Vec<()>>();
+    let row_bytes = vec_hdr
+        .checked_mul(2)
+        .and_then(|h| nr.checked_add(nsym)?.checked_mul(vec_hdr)?.checked_add(h))
+        .ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    let table_bytes = rows.checked_mul(row_bytes).ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    let entry_bytes = items
+        .len()
+        .checked_mul(vec_hdr.saturating_mul(2))
+        .ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    let total_bytes = table_bytes
+        .checked_add(entry_bytes)
+        .ok_or_else(|| "Lean 표 크기 계산 넘침".to_string())?;
+    if total_bytes > MAX_LEAN_TABLE_BYTES {
+        return Err(format!(
+            "Lean 표 상한 초과: 행 {rows}개, 칸 {}개, 추정 {total_bytes} bytes > {} bytes",
+            rows.saturating_mul(nr.saturating_add(nsym)),
+            MAX_LEAN_TABLE_BYTES
+        ));
+    }
+    if rows == 0 {
+        return Ok(("[]".to_string(), format!("{:?}", g.by_lhs), "[]".to_string()));
+    }
     let mut t = vec![vec![Vec::<(usize, usize)>::new(); nr]; rows];
-    let mut w = vec![vec![Vec::<(usize, usize, usize)>::new(); g.num_syms]; rows];
+    let mut w = vec![vec![Vec::<(usize, usize, usize)>::new(); nsym]; rows];
     for it in items {
-        if it.k >= rows || it.k > n || it.ri >= nr {
-            continue;
-        }
         let r = &g.rules[it.ri];
-        if it.org > it.k || it.dot > r.rhs.len() {
-            continue;
-        }
         t[it.k][it.ri].push((it.dot, it.org));
         if let Some(&s) = r.rhs.get(it.dot) {
-            if s < g.num_syms {
-                w[it.k][s].push((it.ri, it.dot, it.org));
-            }
+            w[it.k][s].push((it.ri, it.dot, it.org));
         }
     }
     // 뒤쪽 빈 칸은 잘라 식을 줄인다(getD 가 [] 를 돌려주므로 뜻은 같다).
@@ -1040,8 +1074,7 @@ pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, Str
         ws.push_str(&format!("{:?}", row));
     }
     ws.push(']');
-    let bl: Vec<Vec<usize>> = g.by_lhs.clone();
-    (ts, format!("{:?}", bl), ws)
+    Ok((ts, format!("{:?}", g.by_lhs), ws))
 }
 
 /// 파이썬 `_SYM_REQ` 와 같은 고정점: 기호를 어떻게 펼쳐도 반드시 나오는 단말 품사 마스크.
