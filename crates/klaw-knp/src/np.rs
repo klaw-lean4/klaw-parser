@@ -209,7 +209,7 @@ fn has_valid_gak_left_boundary(cs: &[char], i: usize) -> bool {
     if i == 0 || !is_ref_word_char(cs[i - 1]) {
         return true;
     }
-    // `제1항각호`, `제1호각목`, `제2조의3각호`, `제1조의2항각호` 처럼 조·항·호 단위 인용 바로 뒤에 공백 없이 붙은 경우만 허용한다.
+    // `제1항각호`, `제1호각목`, `제2조의3각호`, `제1조의2항각호`, `제1조의2호각목` 처럼 조·항·호 단위 인용 바로 뒤에 공백 없이 붙은 경우만 허용한다.
     let prev = cs[i - 1];
     if !matches!(prev, '조' | '항' | '호') && !is_decimal(prev) {
         return false;
@@ -235,7 +235,7 @@ fn has_valid_gak_left_boundary(cs: &[char], i: usize) -> bool {
         while p > 0 && is_decimal(cs[p - 1]) {
             p -= 1;
         }
-        if prev == '항' && p >= 2 && cs[p - 1] == '의' && cs[p - 2] == '조' {
+        if matches!(prev, '항' | '호') && p >= 2 && cs[p - 1] == '의' && cs[p - 2] == '조' {
             p -= 2;
         }
     }
@@ -253,12 +253,19 @@ fn has_valid_gak_right_boundary(cs: &[char], e: usize) -> bool {
     const JOSAS: &[&str] = &[
         "에서부터",
         "으로부터",
+        "에게서부터",
+        "한테서부터",
         "에게서는",
         "에게서도",
         "에게서만",
+        "한테서는",
+        "한테서도",
+        "한테서만",
         "에서는",
         "에서도",
         "에서만",
+        "께서부터",
+        "한테부터",
         "께서는",
         "께서도",
         "께서만",
@@ -267,6 +274,7 @@ fn has_valid_gak_right_boundary(cs: &[char], e: usize) -> bool {
         "한테만",
         "에게는",
         "에게서",
+        "한테서",
         "으로만",
         "에서의",
         "으로의",
@@ -2416,14 +2424,29 @@ mod fix815_tests {
             "각호에게서는",
             "각호에게서도",
             "각호에게서만",
+            "각호한테서",
+            "각호한테서는",
+            "각호한테서도",
+            "각호한테서만",
+            "각호에게서부터",
+            "각호한테서부터",
+            "각호께서부터",
+            "각호한테부터",
             "제1호각목",
             "제1조의2항각호",
+            "제1조의2호각목",
         ] {
             let (_body, refs, _pfx) = template_of(s);
             assert_eq!(refs.len(), 1, "인용 경계가 누락됨: {s}");
         }
         // 단어 내부 오탐 방지 (음성 케이스)
-        for s in ["삼각호수에 관한 사항", "각호께서도하는 일", "각호한테도는 않다"] {
+        for s in [
+            "삼각호수에 관한 사항",
+            "각호께서도하는 일",
+            "각호한테도는 않다",
+            "각호한테서도하는 일",
+            "제1조의2호각목수",
+        ] {
             let (_body, refs, _pfx) = template_of(s);
             assert!(refs.is_empty(), "오탐: {s} -> {refs:?}");
         }
