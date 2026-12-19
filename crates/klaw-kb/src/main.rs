@@ -11,7 +11,7 @@ use klaw_kb::extract::{
 };
 use klaw_kb::gate::{compute_unique_rescued, run_gate, verify_emitted_table};
 use klaw_kb::import_snap::import_snapshot_to_cache;
-use klaw_kb::store::{write_atomic_synced, KbStore, COLLECTED_FILES};
+use klaw_kb::store::{write_atomic_synced, KbStore};
 use ksem_front::kterm::TermTable;
 use ksem_front::{analyze_item_with_table, analyze_text_with_table};
 use std::collections::{BTreeMap, BTreeSet};
@@ -562,24 +562,50 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
 }
 
 fn normalize_path_for_compare(p: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(p) {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    if let Ok(c) = fs::canonicalize(&cleaned) {
         return c;
     }
-    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-        let base = if parent.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+    let mut cur = cleaned.as_path();
+    let mut tail = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
         };
-        return base.join(name);
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
     }
-    p.to_path_buf()
+    cleaned
 }
 
 fn check_accept_path_safe(
     accept_path: &Path,
     cache_dir: &Path,
     build_dir: &Path,
+    work_dir: &Path,
     verdict_path: &Path,
 ) -> Result<(), String> {
     if accept_path.as_os_str().is_empty() || accept_path.to_string_lossy().trim().is_empty() {
@@ -594,20 +620,25 @@ fn check_accept_path_safe(
     let acc = normalize_path_for_compare(accept_path);
     let cache_norm = normalize_path_for_compare(cache_dir);
     let build_norm = normalize_path_for_compare(build_dir);
+    let work_norm = normalize_path_for_compare(work_dir);
     let verdict_norm = normalize_path_for_compare(verdict_path);
-    if acc == cache_norm || acc == build_norm || acc == verdict_norm {
+    if acc == verdict_norm || acc == work_norm {
         return Err(format!(
-            "--accept 경로가 입력/판정 경로와 충돌합니다: {}",
+            "--accept 경로가 판정 작업 경로와 충돌합니다: {}",
             accept_path.display()
         ));
     }
-    for fname in COLLECTED_FILES {
-        if acc == cache_norm.join(fname) {
-            return Err(format!(
-                "--accept 경로가 캐시 입력 파일과 겹칩니다: {}",
-                accept_path.display()
-            ));
-        }
+    if acc.starts_with(&cache_norm) {
+        return Err(format!(
+            "--accept 경로가 캐시 디렉터리 내부를 가리킵니다: {}",
+            accept_path.display()
+        ));
+    }
+    if acc.starts_with(&build_norm) {
+        return Err(format!(
+            "--accept 경로가 빌드 입력 디렉터리 내부를 가리킵니다: {}",
+            accept_path.display()
+        ));
     }
     Ok(())
 }
@@ -630,6 +661,7 @@ fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
             Path::new(out_json),
             Path::new(cache_dir),
             Path::new(build_dir),
+            Path::new(work_dir),
             &verdict_path,
         )?;
     }
@@ -675,8 +707,22 @@ fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
             .map_err(|e| format!("규칙 표 직렬화 실패: {e}"))?;
         let payload = format!("{data}\n");
         verify_emitted_table(&table, &payload)?;
-        write_atomic_synced(Path::new(out_json), payload.as_bytes())?;
+        // 두 산출물(verdict.jsonl, --accept)은 서로 다른 디렉터리에 놓일 수 있어 단일 rename 으로 묶을 수 없다.
+        // 메모리에서 직렬화·소비자 왕복 검증(verify_emitted_table)을 먼저 끝낸 뒤 판정 기록을 먼저 교체하고,
+        // 규칙 표 교체에 실패하면 직전 판정 기록을 복원(없었으면 제거)해 불일치 조합이 남는 창을 최소화한다 (INV-07).
+        let prev_verdict = fs::read(&verdict_path).ok();
         write_atomic_synced(&verdict_path, verdict_buf.as_bytes())?;
+        if let Err(e) = write_atomic_synced(Path::new(out_json), payload.as_bytes()) {
+            match prev_verdict {
+                Some(prev) => {
+                    let _ = write_atomic_synced(&verdict_path, &prev);
+                }
+                None => {
+                    let _ = fs::remove_file(&verdict_path);
+                }
+            }
+            return Err(e);
+        }
         println!(
             "[klaw-kb gate] 실패 문장 {}종, 후보 {}건, 채택 {}건(명사 {}·치환 {}), 새로 읽힌 건수(고유 가중합) {}({}종, 규칙별 단순합 {}), 탈락 사유: {:?}",
             failures.len(),

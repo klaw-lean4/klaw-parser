@@ -18,7 +18,7 @@ cargo build --locked --release -p klaw-kb
 target/release/klaw-kb fetch \
   --cache /경로/kb-terms-cache \
   --from-build /경로/build_out \
-  --targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt \
+  --targets lstrmAI,dlytrmRlt,lstrmRlt \
   --max-queries 300 \
   --rps 4
 ```
@@ -26,12 +26,12 @@ target/release/klaw-kb fetch \
 - `--cache <DIR>`: 수집 캐시 디렉터리(저장소 외부 경로 전용, 이어받기 `queries_done.jsonl` 지원)
 - `--from-build <OUT>`: `OUT/sem/*.jsonl` 실패 문장에서 우선 조회 어휘를 스트리밍 추출
 - `--queries <FILE>`: 빌드 출력 대신 직접 작성한 질의어 목록 파일(한 줄에 하나) 사용
-- `--targets`: 수집할 API 타깃(기본: `lstrmAI,dlytrm,dlytrmRlt,lstrmRlt`; 선택: `lstrmRltJo`, `joRltLstrm`). 모르는 타깃은 수집을 시작하기 전에 오류다.
+- `--targets`: 수집할 API 타깃(기본: `lstrmAI,dlytrmRlt,lstrmRlt`; 선택: `dlytrm`, `lstrmRltJo`, `joRltLstrm`). 모르는 타깃은 수집을 시작하기 전에 오류다.
 - `--max-queries N`: 최대 질의 수(기본: `300`, **1 이상**). `0`(상한 없음)은 허용하지 않는다.
 - `--rps`: 초당 요청 상한(기본: `4`, **0.01 이상 1000 이하**). 유한하지 않거나 범위 밖이면 시작 전에 오류다.
 - `--oc <KEY>`: 인증키(미지정 시 `KLAW_OC`, `LAW_OC` 환경변수 사용)
 - `--base-url <URL>`: 기본 `https://www.law.go.kr/DRF`. `http://` 는 인증키가 평문으로 나가지 않도록 루프백 목 서버(`127.0.0.1`·`localhost`)에만 허용하고, 질의 문자열·프래그먼트가 든 주소는 거부한다.
-- `--refresh`: 기존 수집 파일(`lstrm_ai.jsonl` 등과 `queries_done.jsonl`·`failed.jsonl`·`manifest.json`)을 `*.prev` 로 옮기고 다시 수집한다. 옛 수집 레코드가 게이트에 다시 들어가지 않는다.
+- `--refresh`: 기존 수집 파일(`lstrm_ai.jsonl` 등과 `queries_done.jsonl`·`failed.jsonl`·`manifest.json`·`failures.jsonl`)을 원자적으로 `*.prev` 로 옮기고(중간 실패 시 롤백) 다시 수집한다. 옛 수집 레코드가 게이트에 다시 들어가지 않는다.
 - `--queries` 와 `--from-build` 는 함께 쓸 수 없다(하나만 지정).
 - 페이지 종료는 파싱된 항목 수가 아니라 **원본 행 수**와 총건수로 판단한다. 이름이 비었거나 객체가 아닌 행은 버리되 `행 수와 제외 사유별 건수`를 경고로 남긴다. 총건수가 없거나 0인 응답은 짧은 페이지나 `MAX_PAGES`(10000)에서 끝내고, 같은 페이지가 반복되면 오류다.
 - 같은 캐시에 두 수집 과정이 동시에 쓰지 않도록 잠금 파일(`.klaw-kb.lock`)을 쓴다.
@@ -52,7 +52,7 @@ target/release/klaw-kb gate \
 - `--build <OUT>`: `OUT/sem/*.jsonl`이 있는 빌드 출력 디렉터리
 - `--work <DIR>`: 판정 기록(`verdict.jsonl`) 저장 디렉터리
 - `--min-gain`: 규칙 하나로 새로 파싱에 성공해야 하는 최소 가중 건수(기본: `2`, **1 이상**). `0` 은 허용하지 않는다.
-- `--accept <OUT_JSON>`: 통과한 규칙만 결정적 정렬 JSON으로 저장. 채택 규칙이 0건이면 기존 표를 빈 표로 바꾸지 않고 오류로 끝난다.
+- `--accept <OUT_JSON>`: 통과한 규칙만 소비자(`ksem_front::kterm::TermTable::from_json`) 왕복 검증을 거쳐 결정적 정렬 JSON으로 원자 저장한다. 채택 규칙이 0건이면 기존 표와 판정 기록(`verdict.jsonl`)을 덮어쓰지 않고 오류로 끝난다.
 - 치환 후보의 이득은 **실제로 내보낼 표**(채택된 명사 + 그 치환)로 잰다. 평가용 임시 명사를 따로 넣지 않는다.
 
 ### 3. `inspect` — 단건 변환·재파싱 추적
@@ -64,7 +64,7 @@ target/release/klaw-kb inspect \
   --item
 ```
 
-- `--rules` 는 필수다(빈 표로 조용히 분석하지 않는다). `--text` 가 비면 오류다.
+- `--rules` 는 필수다(빈 표로 조용히 분석하지 않는다). `--text` 가 비면 오류이며, `inspect` 옵션과 겹치지 않는 `--` 시작 문장도 값으로 받을 수 있다.
 - `--item`: 호·목(`analyze_item_with_table`) 모드로 분석(생략 시 문장 모드)
 
 ## 인자 규칙

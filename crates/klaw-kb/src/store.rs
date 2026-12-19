@@ -588,6 +588,15 @@ impl KbStore {
         };
         let mv: serde_json::Value = serde_json::from_str(&manifest_raw)
             .map_err(|e| format!("manifest.json JSON 손상: {e}"))?;
+        let manifest_ver = match mv.get("version").and_then(|x| x.as_u64()) {
+            Some(v @ (1 | 2)) => v,
+            Some(other) => {
+                return Err(format!("지원하지 않는 manifest.json version: {other}"));
+            }
+            None => {
+                return Err("manifest.json 에 유효한 version 정수가 없습니다".to_string());
+            }
+        };
         let Some(counts) = mv.get("counts").and_then(|x| x.as_object()) else {
             return Err("manifest.json 에 counts 객체가 없습니다".to_string());
         };
@@ -615,22 +624,51 @@ impl KbStore {
                 ));
             }
         }
-        if let Some(exp_done) = counts.get("queries_done").and_then(|x| x.as_u64()) {
-            let raw_ok = mv
-                .get("raw_lines")
-                .and_then(|r| r.get("queries_done"))
-                .and_then(|x| x.as_u64());
-            let actual_uniq = done_map.len() as u64;
-            let actual_raw = self.line_count_checked("queries_done.jsonl")?;
-            if raw_ok.is_some() {
-                if exp_done != actual_uniq {
-                    return Err(format!(
-                        "manifest.json queries_done 건수 불일치: manifest={exp_done}, 실제={actual_uniq}"
-                    ));
-                }
-            } else if exp_done != actual_uniq && exp_done != actual_raw {
+        let Some(exp_done) = counts.get("queries_done").and_then(|x| x.as_u64()) else {
+            return Err("manifest.json counts.queries_done 필드가 없거나 정수가 아닙니다".to_string());
+        };
+        let Some(exp_failed) = counts.get("failed").and_then(|x| x.as_u64()) else {
+            return Err("manifest.json counts.failed 필드가 없거나 정수가 아닙니다".to_string());
+        };
+        let actual_done_uniq = done_map.len() as u64;
+        let actual_done_raw = self.line_count_checked("queries_done.jsonl")?;
+        let (actual_failed_uniq_usize, actual_failed_raw) =
+            self.unique_query_key_count("failed.jsonl")?;
+        let actual_failed_uniq = actual_failed_uniq_usize as u64;
+
+        if manifest_ver >= 2 || mv.get("raw_lines").is_some() {
+            let Some(raw_obj) = mv.get("raw_lines").and_then(|x| x.as_object()) else {
+                return Err("manifest.json(v2) 에 raw_lines 객체가 없습니다".to_string());
+            };
+            let Some(exp_done_raw) = raw_obj.get("queries_done").and_then(|x| x.as_u64()) else {
+                return Err(
+                    "manifest.json raw_lines.queries_done 필드가 없거나 정수가 아닙니다".to_string(),
+                );
+            };
+            let Some(exp_failed_raw) = raw_obj.get("failed").and_then(|x| x.as_u64()) else {
+                return Err(
+                    "manifest.json raw_lines.failed 필드가 없거나 정수가 아닙니다".to_string(),
+                );
+            };
+            if exp_done != actual_done_uniq || exp_done_raw != actual_done_raw {
                 return Err(format!(
-                    "manifest.json queries_done 건수 불일치: manifest={exp_done}, 실제={actual_uniq}(원시 {actual_raw})"
+                    "manifest.json queries_done 건수 불일치: manifest=(고유 {exp_done}, 원시 {exp_done_raw}), 실제=(고유 {actual_done_uniq}, 원시 {actual_done_raw})"
+                ));
+            }
+            if exp_failed != actual_failed_uniq || exp_failed_raw != actual_failed_raw {
+                return Err(format!(
+                    "manifest.json failed 건수 불일치: manifest=(고유 {exp_failed}, 원시 {exp_failed_raw}), 실제=(고유 {actual_failed_uniq}, 원시 {actual_failed_raw})"
+                ));
+            }
+        } else {
+            if exp_done != actual_done_uniq && exp_done != actual_done_raw {
+                return Err(format!(
+                    "manifest.json queries_done 건수 불일치: manifest={exp_done}, 실제={actual_done_uniq}(원시 {actual_done_raw})"
+                ));
+            }
+            if exp_failed != actual_failed_uniq && exp_failed != actual_failed_raw {
+                return Err(format!(
+                    "manifest.json failed 건수 불일치: manifest={exp_failed}, 실제={actual_failed_uniq}(원시 {actual_failed_raw})"
                 ));
             }
         }

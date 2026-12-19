@@ -1561,73 +1561,114 @@ pub fn run_gate(
     table.nouns.sort_by(|a, b| a.noun.cmp(&b.noun));
     table.substitutions.sort_by(|a, b| a.find.cmp(&b.find));
 
-    // 3. 최종 표 전체(명사 + 치환 전체 조합) 재검증 (#12).
-    if table.substitutions.len() > 1 || (!table.nouns.is_empty() && !table.substitutions.is_empty())
-    {
-        loop {
-            let noun_list: Vec<String> = table.nouns.iter().map(|n| n.noun.clone()).collect();
-            let sub_list: Vec<(String, String)> = table
-                .substitutions
-                .iter()
-                .map(|s| (s.find.clone(), s.to.clone()))
-                .collect();
-            let combined = TermTable::from_entries(noun_list, sub_list);
-            let mut drop_find: Option<String> = None;
+    // 3. 최종 표 전체(명사 단독 다건·치환 다건·명사+치환 전체 조합) 재검증 (#12).
+    reverify_combined_table(&mut table, &mut verdicts, &active_fails, &sub_fails, min_gain);
 
-            for sub in &table.substitutions {
-                let sub_only =
-                    TermTable::from_entries(vec![], vec![(sub.find.clone(), sub.to.clone())]);
-                let mut gain = 0u64;
-                let mut bad_mod = false;
-                let mut src_ok = false;
-                for rec in &sub_fails {
-                    if rec.count == 0 || sub_only.apply(&rec.text).1.is_empty() {
+    (table, verdicts)
+}
+
+/// 최종 채택 후보 표(`nouns` + `substitutions`)를 전체 조합 `TermTable`로 다시 검증해,
+/// 다른 규칙과의 간섭이나 `src` 불일치로 깨진 치환·명사 규칙을 결정적으로 탈락시킨다 (#12).
+pub fn reverify_combined_table(
+    table: &mut RuleTable,
+    verdicts: &mut [GateVerdict],
+    active_fails: &[&FailureRecord],
+    sub_fails: &[&FailureRecord],
+    min_gain: u64,
+) {
+    if table.nouns.len() + table.substitutions.len() <= 1 {
+        return;
+    }
+    loop {
+        let noun_list: Vec<String> = table.nouns.iter().map(|n| n.noun.clone()).collect();
+        let sub_list: Vec<(String, String)> = table
+            .substitutions
+            .iter()
+            .map(|s| (s.find.clone(), s.to.clone()))
+            .collect();
+        let combined = TermTable::from_entries(noun_list, sub_list);
+        let mut drop_find: Option<String> = None;
+        let mut drop_noun: Option<String> = None;
+
+        for sub in &table.substitutions {
+            let sub_only =
+                TermTable::from_entries(vec![], vec![(sub.find.clone(), sub.to.clone())]);
+            let mut gain = 0u64;
+            let mut bad_mod = false;
+            let mut src_ok = false;
+            for rec in sub_fails {
+                if rec.count == 0 || sub_only.apply(&rec.text).1.is_empty() {
+                    continue;
+                }
+                let (ok, mods) = parse_with_table(rec, &combined);
+                if ok {
+                    if !modality_ok(&mods) {
+                        bad_mod = true;
                         continue;
                     }
-                    let (ok, mods) = parse_with_table(rec, &combined);
-                    if ok {
-                        if !modality_ok(&mods) {
-                            bad_mod = true;
-                            continue;
+                    gain = gain.saturating_add(rec.count);
+                    if rec.text == sub.src.text {
+                        src_ok = true;
+                    }
+                }
+            }
+            let below_min = min_gain > 0 && gain < min_gain;
+            if bad_mod || below_min || gain == 0 || !src_ok {
+                drop_find = Some(sub.find.clone());
+                break;
+            }
+        }
+
+        if drop_find.is_none() {
+            for noun in &table.nouns {
+                let mut noun_gain = 0u64;
+                let mut noun_bad_mod = false;
+                let mut src_matched = false;
+                let mut src_ok = true;
+                for rec in active_fails {
+                    if rec.text == noun.src.text {
+                        src_matched = true;
+                        let (ok, mods) = parse_with_table(rec, &combined);
+                        if !(ok && modality_ok(&mods)) {
+                            src_ok = false;
                         }
-                        gain = gain.saturating_add(rec.count);
-                        if rec.text == sub.src.text {
-                            src_ok = true;
+                    }
+                    if rec.count > 0 && source_shows_noun(&rec.text, &noun.noun) {
+                        let (ok, mods) = parse_with_table(rec, &combined);
+                        if ok {
+                            if !modality_ok(&mods) {
+                                noun_bad_mod = true;
+                            } else {
+                                noun_gain = noun_gain.saturating_add(rec.count);
+                            }
                         }
                     }
                 }
-                let below_min = min_gain > 0 && gain < min_gain;
-                if bad_mod || below_min || gain == 0 || !src_ok {
-                    drop_find = Some(sub.find.clone());
-                    break;
-                }
-            }
-
-            if drop_find.is_none() {
-                for noun in &table.nouns {
-                    let src_still_parses = active_fails
-                        .iter()
-                        .filter(|r| r.text == noun.src.text)
-                        .all(|r| {
-                            let (ok, mods) = parse_with_table(r, &combined);
-                            ok && modality_ok(&mods)
-                        });
-                    if !src_still_parses {
-                        if let Some(interfering) = table
+                let below_min = min_gain > 0 && noun_gain < min_gain;
+                if !src_matched || !src_ok || noun_bad_mod || noun_gain == 0 || below_min {
+                    let applied_interfering = table.substitutions.iter().find(|s| {
+                        let single = TermTable::from_entries(
+                            vec![],
+                            vec![(s.find.clone(), s.to.clone())],
+                        );
+                        !single.apply(&noun.src.text).1.is_empty()
+                    });
+                    if let Some(interfering) = applied_interfering.or_else(|| {
+                        table
                             .substitutions
                             .iter()
                             .find(|s| noun.src.text.contains(&s.find))
-                        {
-                            drop_find = Some(interfering.find.clone());
-                            break;
-                        }
+                    }) {
+                        drop_find = Some(interfering.find.clone());
+                    } else {
+                        drop_noun = Some(noun.noun.clone());
                     }
+                    break;
                 }
             }
+        }
 
-            let Some(bad_find) = drop_find else {
-                break;
-            };
+        if let Some(bad_find) = drop_find {
             if let Some(pos) = table.substitutions.iter().position(|s| s.find == bad_find) {
                 let removed = table.substitutions.remove(pos);
                 let label = format!("S:{}->{}", removed.find, removed.to);
@@ -1637,13 +1678,30 @@ pub fn run_gate(
                     v.gain = 0;
                     v.examples.clear();
                 }
-            } else {
-                break;
+                if table.nouns.len() + table.substitutions.len() <= 1 {
+                    break;
+                }
+                continue;
             }
         }
+        if let Some(bad_noun) = drop_noun {
+            if let Some(pos) = table.nouns.iter().position(|n| n.noun == bad_noun) {
+                let removed = table.nouns.remove(pos);
+                let label = format!("N:{}", removed.noun);
+                if let Some(v) = verdicts.iter_mut().find(|v| v.rule == label) {
+                    v.ok = false;
+                    v.why = Some("최종 조합 표 간섭으로 재검증 탈락".to_string());
+                    v.gain = 0;
+                    v.examples.clear();
+                }
+                if table.nouns.len() + table.substitutions.len() <= 1 {
+                    break;
+                }
+                continue;
+            }
+        }
+        break;
     }
-
-    (table, verdicts)
 }
 
 /// 최종 채택된 규칙 표 전체로 구제되는 고유 실패 문장 종수와 가중 건수 합을 계산한다 (#12).
@@ -1701,6 +1759,21 @@ pub fn verify_emitted_table(table: &RuleTable, json: &str) -> Result<TermTable, 
     }
     let loaded = TermTable::from_json(json)
         .map_err(|e| format!("소비자 TermTable::from_json 재해석 실패: {e}"))?;
+    if loaded.report.dropped_nouns > 0
+        || loaded.report.dropped_subs > 0
+        || loaded.report.loaded_nouns != table.nouns.len()
+        || loaded.report.loaded_subs != table.substitutions.len()
+    {
+        return Err(format!(
+            "소비자 TermTable 적재 건수 불일치: 기대(명사 {}, 치환 {}), 실제(적재 명사 {}/탈락 {}, 적재 치환 {}/탈락 {})",
+            table.nouns.len(),
+            table.substitutions.len(),
+            loaded.report.loaded_nouns,
+            loaded.report.dropped_nouns,
+            loaded.report.loaded_subs,
+            loaded.report.dropped_subs
+        ));
+    }
     for n in &table.nouns {
         if !loaded.match_nouns(&n.noun).contains(&n.noun) {
             return Err(format!(

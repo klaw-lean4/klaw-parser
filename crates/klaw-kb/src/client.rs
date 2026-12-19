@@ -73,24 +73,6 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-/// `application/x-www-form-urlencoded` 방식(공백은 `+`) 인코딩.
-fn url_encode_form(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
-}
-
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -256,7 +238,6 @@ impl KbClient {
     ///
     /// 원문뿐 아니라 대소문자가 자리마다 섞인 percent-encoding(`%2F%3a`)과 `+` 인코딩도 가린다 (#756, #12).
     pub fn redact(&self, s: &str) -> String {
-        let _ = url_encode_form;
         redact_secret_all_encodings(s, &self.oc)
     }
 
@@ -926,22 +907,6 @@ fn local_name(raw: &[u8]) -> String {
     }
 }
 
-/// 알려진 XML 루트 이름(정확히 일치). 부분 문자열로 넓히지 않는다 (#756).
-const XML_ROOTS: &[&str] = &[
-    "LsTrmSearch",
-    "LsTrmAIService",
-    "LsTrmService",
-    "DlytrmSearch",
-    "DlytrmService",
-    "DlytrmRltService",
-    "LstrmRltService",
-    "LstrmRltJoService",
-    "JoRltLstrmService",
-    "LawSearch",
-    "LawService",
-    "response",
-];
-
 fn is_allowed_xml_root(root: &str, allowed_roots: &[&str]) -> bool {
     let low = root.to_ascii_lowercase();
     if matches!(
@@ -953,7 +918,6 @@ fn is_allowed_xml_root(root: &str, allowed_roots: &[&str]) -> bool {
     if matches!(low.as_str(), "lawsearch" | "lawservice" | "response") {
         return true;
     }
-    let _ = XML_ROOTS;
     allowed_roots.iter().any(|r| r.eq_ignore_ascii_case(root))
 }
 
@@ -2108,8 +2072,7 @@ mod tests {
         .unwrap();
         let enc_upper = url_encode("ab cd/ef");
         let enc_lower = enc_upper.to_ascii_lowercase();
-        let enc_form = url_encode_form("ab cd/ef");
-        assert_eq!(enc_form, "ab+cd%2Fef");
+        let enc_form = "ab+cd%2Fef".to_string();
         for v in [enc_upper, enc_lower, enc_form, "ab+cd%2fef".to_string()] {
             assert!(
                 !client.redact(&format!("x={v}")).contains(&v),

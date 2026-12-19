@@ -10,11 +10,10 @@ use crate::client::{
     parse_term_relations,
 };
 use crate::model::{ArticleRelation, DailyTerm, LegalTerm, TermRelation};
-use crate::store::KbStore;
+use crate::store::{write_atomic_synced, KbStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -129,20 +128,12 @@ where
 }
 
 fn write_sorted_jsonl_atomic<T: Serialize>(dst: &Path, items: &BTreeSet<T>) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(items.len().saturating_mul(128));
+    for item in items {
+        serde_json::to_writer(&mut buf, item).map_err(|e| e.to_string())?;
+        buf.push(b'\n');
     }
-    let tmp = dst.with_extension(format!("jsonl.{}.tmp", std::process::id()));
-    {
-        let f = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        let mut w = BufWriter::with_capacity(256 * 1024, f);
-        for item in items {
-            serde_json::to_writer(&mut w, item).map_err(|e| e.to_string())?;
-            w.write_all(b"\n").map_err(|e| e.to_string())?;
-        }
-        w.flush().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))
+    write_atomic_synced(dst, &buf)
 }
 
 /// 스냅샷 루트(`snap/YYYY-MM-DD`)에서 가용한 모든 KB 타깃을 병렬 파싱해 `KbStore` 포맷으로 원자 저장한다.
@@ -153,6 +144,7 @@ pub fn import_snapshot_to_cache(
     limit: usize,
 ) -> Result<SnapImportReport, String> {
     let store = KbStore::open(cache_dir)?;
+    let _lock = store.lock()?;
 
     let lstrm_ai_files = collect_settled_xmls(&snap_dir.join("lstrmAI/list"), limit);
     let lstrm_body_files = collect_settled_xmls(&snap_dir.join("lstrm/body"), limit);
@@ -205,6 +197,12 @@ pub fn import_snapshot_to_cache(
     write_sorted_jsonl_atomic(&store.path("lstrm_rlt.jsonl"), &lstrm_relations)?;
     write_sorted_jsonl_atomic(&store.path("dlytrm_rlt.jsonl"), &dlytrm_relations)?;
     write_sorted_jsonl_atomic(&store.path("article_rlt.jsonl"), &article_relations)?;
+    for stale in ["queries_done.jsonl", "failed.jsonl"] {
+        let p = store.path(stale);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
     store.write_manifest()?;
 
     Ok(SnapImportReport {

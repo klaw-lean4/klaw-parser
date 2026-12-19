@@ -450,6 +450,91 @@ fn gate_modality_bidirectional_multiword_verdict_empty_id_and_consumer_contract(
     bad_table.nouns.push(dummy_rule);
     let bad_json = serde_json::to_string(&bad_table).unwrap();
     assert!(verify_emitted_table(&bad_table, &bad_json).is_err());
+
+    // 명사 단독 다건 표도 최종 결합 재검증 대상이며, 간섭 치환 없이 명사 자체가 결합 표에서 깨지면
+    // 해당 명사를 탈락시키고 판정 기록(GateVerdict)도 갱신해야 한다.
+    let ok_fail = FailureRecord {
+        text: "적극 또는 소극의 요건".to_string(),
+        count: 2,
+        reason: "itemGrammar".to_string(),
+        at: "적극".to_string(),
+        tail: String::new(),
+        law: "000001".to_string(),
+        art: 1,
+        unit: "item".to_string(),
+    };
+    let broken_fail = FailureRecord {
+        text: "엉터리 또는".to_string(),
+        count: 2,
+        reason: "danglingConj".to_string(),
+        at: "또는".to_string(),
+        tail: String::new(),
+        law: "000002".to_string(),
+        art: 2,
+        unit: "item".to_string(),
+    };
+    let mut noun_only_table = RuleTable {
+        version: 1,
+        nouns: vec![
+            NounRule {
+                noun: "적극".to_string(),
+                term_id: "1".to_string(),
+                source: "lstrmAI".to_string(),
+                src: RuleSource {
+                    law: "000001".to_string(),
+                    art: 1,
+                    text: ok_fail.text.clone(),
+                },
+            },
+            NounRule {
+                noun: "엉터리".to_string(),
+                term_id: "2".to_string(),
+                source: "lstrmAI".to_string(),
+                src: RuleSource {
+                    law: "000002".to_string(),
+                    art: 2,
+                    text: broken_fail.text.clone(),
+                },
+            },
+        ],
+        substitutions: Vec::new(),
+    };
+    let mut noun_verdicts = vec![
+        klaw_kb::model::GateVerdict {
+            rule: "N:적극".to_string(),
+            to: None,
+            ok: true,
+            why: None,
+            gain: 2,
+            examples: vec![ok_fail.text.clone()],
+        },
+        klaw_kb::model::GateVerdict {
+            rule: "N:엉터리".to_string(),
+            to: None,
+            ok: true,
+            why: None,
+            gain: 2,
+            examples: vec![broken_fail.text.clone()],
+        },
+    ];
+    let active_refs = vec![&ok_fail, &broken_fail];
+    klaw_kb::gate::reverify_combined_table(
+        &mut noun_only_table,
+        &mut noun_verdicts,
+        &active_refs,
+        &[],
+        2,
+    );
+    assert_eq!(noun_only_table.nouns.len(), 1);
+    assert_eq!(noun_only_table.nouns[0].noun, "적극");
+    let dropped_v = noun_verdicts.iter().find(|v| v.rule == "N:엉터리").unwrap();
+    assert!(!dropped_v.ok);
+    assert_eq!(
+        dropped_v.why.as_deref(),
+        Some("최종 조합 표 간섭으로 재검증 탈락")
+    );
+    assert_eq!(dropped_v.gain, 0);
+    assert!(dropped_v.examples.is_empty());
 }
 
 #[test]
@@ -619,19 +704,32 @@ fn cli_unknown_help_dash_text_bom_partial_overlap_and_atomic_gate_staging() {
     fs::write(&verdict_file, "OLD_VERDICT\n").unwrap();
     fs::write(&accept_file, "OLD_RULES\n").unwrap();
 
-    // --accept 가 캐시 입력 파일을 가리키면 거부해야 한다.
-    let (col_code, _, col_err) = run_kb(&[
-        "gate",
-        "--cache",
-        cache_dir.to_str().unwrap(),
-        "--build",
-        build_dir.to_str().unwrap(),
-        "--work",
-        work_dir.to_str().unwrap(),
-        "--accept",
-        cache_dir.join("lstrm_ai.jsonl").to_str().unwrap(),
-    ]);
-    assert_eq!(col_code, 1, "{col_err}");
+    // --accept 가 캐시 내부 파일(.prev/.lock 포함)이나 빌드 하위 파일(sem/*.jsonl)을 가리키면 거부해야 한다.
+    for bad_accept in [
+        cache_dir.join("lstrm_ai.jsonl"),
+        cache_dir.join("lstrm_ai.jsonl.prev"),
+        cache_dir.join(".klaw-kb.lock"),
+        build_dir.join("sem").join("law1.jsonl"),
+        verdict_file.clone(),
+    ] {
+        let (col_code, _, col_err) = run_kb(&[
+            "gate",
+            "--cache",
+            cache_dir.to_str().unwrap(),
+            "--build",
+            build_dir.to_str().unwrap(),
+            "--work",
+            work_dir.to_str().unwrap(),
+            "--accept",
+            bad_accept.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            col_code,
+            1,
+            "충돌 경로 거부 실패 ({}): {col_err}",
+            bad_accept.display()
+        );
+    }
 
     // 채택 0건(--min-gain 999) 오류 종료 시 기존 verdict.jsonl 과 기존 규칙 표가 모두 그대로 유지되어야 한다.
     let (zero_code, _, _) = run_kb(&[
@@ -674,6 +772,90 @@ fn cli_unknown_help_dash_text_bom_partial_overlap_and_atomic_gate_staging() {
     let saved_rules = fs::read_to_string(&accept_file).unwrap();
     assert!(saved_rules.contains("\"적극\""), "{saved_rules}");
     assert_ne!(fs::read_to_string(&verdict_file).unwrap(), "OLD_VERDICT\n");
+
+    // manifest.json version 위조, counts.queries_done/failed 누락, raw_lines 불일치는 모두 거부해야 한다.
+    let store = KbStore::open_existing(&cache_dir).unwrap();
+    let orig_manifest = fs::read_to_string(cache_dir.join("manifest.json")).unwrap();
+    let bad_ver = orig_manifest.replace("\"version\": 2", "\"version\": 99");
+    fs::write(cache_dir.join("manifest.json"), bad_ver).unwrap();
+    assert!(store.verify_and_read_for_gate().is_err());
+
+    let mut mv_no_done: serde_json::Value = serde_json::from_str(&orig_manifest).unwrap();
+    mv_no_done["counts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("queries_done");
+    fs::write(
+        cache_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&mv_no_done).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.verify_and_read_for_gate().is_err(),
+        "counts.queries_done 누락을 거부해야 함"
+    );
+
+    let mut mv_no_failed: serde_json::Value = serde_json::from_str(&orig_manifest).unwrap();
+    mv_no_failed["counts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("failed");
+    fs::write(
+        cache_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&mv_no_failed).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.verify_and_read_for_gate().is_err(),
+        "counts.failed 누락을 거부해야 함"
+    );
+
+    let mut mv_bad_raw: serde_json::Value = serde_json::from_str(&orig_manifest).unwrap();
+    mv_bad_raw["raw_lines"]["queries_done"] = serde_json::json!(999);
+    fs::write(
+        cache_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&mv_bad_raw).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.verify_and_read_for_gate().is_err(),
+        "raw_lines.queries_done 값 불일치를 거부해야 함"
+    );
+
+    let mut mv_bad_fraw: serde_json::Value = serde_json::from_str(&orig_manifest).unwrap();
+    mv_bad_fraw["raw_lines"]["failed"] = serde_json::json!(999);
+    fs::write(
+        cache_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&mv_bad_fraw).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.verify_and_read_for_gate().is_err(),
+        "raw_lines.failed 값 불일치를 거부해야 함"
+    );
+
+    fs::write(cache_dir.join("manifest.json"), &orig_manifest).unwrap();
+    store.append_failed("lstrmAI", "실패질의", "HTTP 500").unwrap();
+    assert!(
+        store.verify_and_read_for_gate().is_err(),
+        "manifest.json 기록 후 failed.jsonl 변조를 탐지해야 함"
+    );
+
+    // 이전 fetch 의 queries_done/failed 기록이 남아 있던 캐시에 import_snapshot_to_cache 를 덮어써도
+    // 잔류 기록이 정리되어 verify_and_read_for_gate 가 정합하게 통과해야 한다.
+    let snap_dir = root.join("snap");
+    fs::create_dir_all(snap_dir.join("lstrmAI/list")).unwrap();
+    fs::write(
+        snap_dir.join("lstrmAI/list/page_00001.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id=\"77\"><법령용어명>스냅샷용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>",
+    )
+    .unwrap();
+    store.mark_done("lstrmAI", "옛질의", 99).unwrap();
+    let rep = klaw_kb::import_snap::import_snapshot_to_cache(&snap_dir, &cache_dir, 1, 0).unwrap();
+    assert_eq!(rep.legal_terms, 1);
+    let (snap_terms, _) = store.verify_and_read_for_gate().unwrap();
+    assert_eq!(snap_terms.len(), 1);
+    assert_eq!(snap_terms[0].name, "스냅샷용어");
 
     let _ = fs::remove_dir_all(&root);
 }
