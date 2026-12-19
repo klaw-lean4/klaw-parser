@@ -1,15 +1,37 @@
-//! `ksem-front run [--jobs N]`: 표준 입력의 JSONL 요청을 줄마다 처리해 같은 순서로 표준 출력에 쓴다.
+//! `ksem-front` CLI:
+//! - `ksem-front run [--jobs N]`: 표준 입력 JSONL 요청을 줄마다 처리해 동일 순서로 표준 출력에 쓴다.
+//! - `ksem-front sentence-ir [--input FILE|-] [--out FILE|-] [--jobs N] [--producer NAME] [--require-all-parsed]`:
+//!   `klaw.spec.v1.ast` 스트림을 읽어 단위 보존(`input_units == ok + failed + skipped`)을 검증하고
+//!   `klaw.spec.v1.sentence_ir` 스트림을 원자적으로 방출한다.
+//! - `ksem-front verify-ir [--input FILE|-] [--expected-units N] [--require-all-parsed]`:
+//!   `klaw.spec.v1.sentence_ir` 스트림의 헤더·행 수·비공허·단위 보존 등식을 검증한다.
+use ksem_front::sentence_ir::{
+    emit_sentence_ir_stream, read_sentence_ir_reader, SentenceIrError, SENTENCE_IR_PRODUCER,
+};
 use rayon::prelude::*;
-use std::io::{BufRead, BufWriter, Write};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-const USAGE: &str = "쓰기: ksem-front run [--jobs N] < 요청.jsonl > 결과.jsonl";
+const USAGE: &str = "\
+쓰기: ksem-front run [--jobs N] < 요청.jsonl > 결과.jsonl
+      ksem-front sentence-ir [--input FILE|-] [--out FILE|-] [--jobs N] [--producer NAME] [--require-all-parsed]
+      ksem-front verify-ir [--input FILE|-] [--expected-units N] [--require-all-parsed]";
 /// 스레드 수 상한. 다른 바이너리(`klaw-xml`·`klaw-knp`)와 같은 값이다(#904).
 const MAX_JOBS: usize = 1024;
+static SINK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 사용법을 stderr 에 안내하고 종료 코드 2로 거부한다(패닉 금지).
 fn usage_error(msg: &str) -> ! {
     eprintln!("{msg}\n{USAGE}");
     std::process::exit(2);
+}
+
+fn data_error(err: impl std::fmt::Display) -> ! {
+    eprintln!("ksem-front: {err}");
+    std::process::exit(1);
 }
 
 /// 표준 입력에 지금 바로 읽을 수 있는 데이터(또는 EOF)가 있는지 논블로킹으로 본다.
@@ -30,7 +52,11 @@ fn stdin_ready_now() -> bool {
         fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
     }
     const POLLIN: i16 = 0x001;
-    let mut p = PollFd { fd: 0, events: POLLIN, revents: 0 };
+    let mut p = PollFd {
+        fd: 0,
+        events: POLLIN,
+        revents: 0,
+    };
     unsafe { poll(&mut p, 1, 0) > 0 }
 }
 
@@ -53,8 +79,334 @@ fn args_utf8() -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn main() {
-    let args = args_utf8().unwrap_or_else(|msg| usage_error(&msg));
+fn parse_jobs_value(v: &str) -> usize {
+    match v.parse::<usize>() {
+        Ok(n) if n > 0 && n <= MAX_JOBS => n,
+        Ok(n) if n > MAX_JOBS => {
+            usage_error(&format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {n}"))
+        }
+        _ => usage_error(&format!(
+            "잘못된 --jobs 값: {v} (1..={MAX_JOBS} 정수 N 필요)"
+        )),
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if x.dev() == y.dev() && x.ino() == y.ino() {
+                return true;
+            }
+        }
+    }
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return x == y;
+    }
+    normalize_path(a) == normalize_path(b)
+}
+
+fn normalize_path(p: &Path) -> PathBuf {
+    let parent = match p.parent() {
+        Some(x) if !x.as_os_str().is_empty() => x,
+        _ => Path::new("."),
+    };
+    let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match p.file_name() {
+        Some(f) => base.join(f),
+        None => base,
+    }
+}
+
+struct AtomicFileSink {
+    writer: Option<BufWriter<File>>,
+    tmp_path: Option<PathBuf>,
+    dst_path: PathBuf,
+}
+
+impl AtomicFileSink {
+    fn create(dst: &Path) -> Result<Self, String> {
+        if std::fs::metadata(dst).map(|m| m.is_dir()).unwrap_or(false) {
+            return Err(format!("출력 경로 {}: 디렉터리입니다", dst.display()));
+        }
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("출력 디렉터리 생성 실패 ({}): {e}", parent.display()))?;
+            }
+        }
+        let pid = std::process::id();
+        for _ in 0..1000 {
+            let seq = SINK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut name = OsString::from(".");
+            if let Some(n) = dst.file_name() {
+                name.push(n);
+            } else {
+                return Err(format!("잘못된 출력 파일 경로: {}", dst.display()));
+            }
+            name.push(format!(".{pid}.{seq}.{nanos}.tmp"));
+            let cand = match dst.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d.join(name),
+                _ => PathBuf::from(name),
+            };
+            match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                Ok(f) => {
+                    return Ok(Self {
+                        writer: Some(BufWriter::new(f)),
+                        tmp_path: Some(cand),
+                        dst_path: dst.to_path_buf(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("임시 파일 생성 실패 ({}): {e}", dst.display())),
+            }
+        }
+        Err(format!("임시 파일 이름 할당 실패: {}", dst.display()))
+    }
+
+    fn writer_mut(&mut self) -> &mut BufWriter<File> {
+        self.writer.as_mut().expect("AtomicFileSink writer active")
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        let mut bw = self.writer.take().ok_or("출력 스트림이 이미 닫혔습니다")?;
+        bw.flush().map_err(|e| format!("출력 flush 실패: {e}"))?;
+        let file = bw
+            .into_inner()
+            .map_err(|e| format!("출력 버퍼 확정 실패: {}", e.error()))?;
+        file.sync_all()
+            .map_err(|e| format!("출력 fsync 실패: {e}"))?;
+        drop(file);
+
+        if std::fs::symlink_metadata(&self.dst_path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(format!("출력 경로 {}: 디렉터리입니다", self.dst_path.display()));
+        }
+        let tmp = self.tmp_path.take().expect("tmp_path active");
+        if let Err(e) = std::fs::rename(&tmp, &self.dst_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("출력 원자 교체 실패 ({}): {e}", self.dst_path.display()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AtomicFileSink {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if let Some(tmp) = self.tmp_path.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+fn require_non_empty_flag_val<'a>(args: &'a [String], idx: usize, flag: &str) -> &'a str {
+    let Some(v) = args.get(idx + 1) else {
+        usage_error(&format!("{flag} 뒤에 값이 필요합니다"));
+    };
+    if v.trim().is_empty() {
+        usage_error(&format!("{flag} 값이 비어 있습니다"));
+    }
+    v.as_str()
+}
+
+fn open_input_reader(input_opt: Option<&str>) -> Box<dyn BufRead> {
+    match input_opt {
+        None | Some("-") => Box::new(BufReader::new(std::io::stdin())),
+        Some(p) => {
+            let path = Path::new(p);
+            if path.is_dir() {
+                data_error(format!("입력 경로 {}: 디렉터리입니다", path.display()));
+            }
+            let f = File::open(path)
+                .unwrap_or_else(|e| data_error(format!("입력 열기 실패 ({}): {e}", path.display())));
+            Box::new(BufReader::new(f))
+        }
+    }
+}
+
+fn run_sentence_ir(args: &[String]) {
+    let mut input: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut jobs: Option<usize> = None;
+    let mut producer: Option<String> = None;
+    let mut require_all_parsed = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                if input.is_some() {
+                    usage_error("--input 을 두 번 줬습니다");
+                }
+                input = Some(require_non_empty_flag_val(args, i, "--input").to_string());
+                i += 2;
+            }
+            "--out" => {
+                if out.is_some() {
+                    usage_error("--out 을 두 번 줬습니다");
+                }
+                out = Some(require_non_empty_flag_val(args, i, "--out").to_string());
+                i += 2;
+            }
+            "--jobs" => {
+                if jobs.is_some() {
+                    usage_error("--jobs 를 두 번 줬습니다 (앞의 값이 조용히 무시됩니다)");
+                }
+                let Some(v) = args.get(i + 1) else {
+                    usage_error("--jobs 뒤에 양의 정수 N이 필요하다");
+                };
+                jobs = Some(parse_jobs_value(v));
+                i += 2;
+            }
+            "--producer" => {
+                if producer.is_some() {
+                    usage_error("--producer 를 두 번 줬습니다");
+                }
+                producer = Some(require_non_empty_flag_val(args, i, "--producer").to_string());
+                i += 2;
+            }
+            "--require-all-parsed" => {
+                if require_all_parsed {
+                    usage_error("--require-all-parsed 를 두 번 줬습니다");
+                }
+                require_all_parsed = true;
+                i += 1;
+            }
+            other => usage_error(&format!("모르는 인자: {other}")),
+        }
+    }
+
+    if let (Some(in_s), Some(out_s)) = (input.as_deref(), out.as_deref()) {
+        if in_s != "-" && out_s != "-" && same_path(Path::new(in_s), Path::new(out_s)) {
+            usage_error("--input 과 --out 이 같은 파일입니다");
+        }
+    }
+
+    let reader = open_input_reader(input.as_deref());
+    let prod = producer.as_deref().unwrap_or(SENTENCE_IR_PRODUCER);
+    let jobs_n = jobs.unwrap_or(1);
+
+    match out.as_deref() {
+        None | Some("-") => {
+            let mut mem_buf = Vec::new();
+            if let Err(e) =
+                emit_sentence_ir_stream(reader, &mut mem_buf, prod, jobs_n, require_all_parsed)
+            {
+                data_error(e);
+            }
+            let stdout = std::io::stdout();
+            let mut lock = BufWriter::new(stdout.lock());
+            if let Err(e) = lock.write_all(&mem_buf).and_then(|_| lock.flush()) {
+                data_error(format!("표준출력 쓰기 실패: {e}"));
+            }
+        }
+        Some(out_p) => {
+            let mut sink =
+                AtomicFileSink::create(Path::new(out_p)).unwrap_or_else(|e| data_error(e));
+            if let Err(e) = emit_sentence_ir_stream(
+                reader,
+                sink.writer_mut(),
+                prod,
+                jobs_n,
+                require_all_parsed,
+            ) {
+                drop(sink);
+                data_error(e);
+            }
+            if let Err(e) = sink.commit() {
+                data_error(e);
+            }
+        }
+    }
+}
+
+fn run_verify_ir(args: &[String]) {
+    let mut input: Option<String> = None;
+    let mut expected_units: Option<u64> = None;
+    let mut require_all_parsed = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                if input.is_some() {
+                    usage_error("--input 을 두 번 줬습니다");
+                }
+                input = Some(require_non_empty_flag_val(args, i, "--input").to_string());
+                i += 2;
+            }
+            "--expected-units" => {
+                if expected_units.is_some() {
+                    usage_error("--expected-units 를 두 번 줬습니다");
+                }
+                let raw = require_non_empty_flag_val(args, i, "--expected-units");
+                let n = match raw.parse::<u64>() {
+                    Ok(v) if v > 0 => v,
+                    _ => usage_error(&format!(
+                        "잘못된 --expected-units 값: {raw} (1 이상의 정수 필요)"
+                    )),
+                };
+                expected_units = Some(n);
+                i += 2;
+            }
+            "--require-all-parsed" => {
+                if require_all_parsed {
+                    usage_error("--require-all-parsed 를 두 번 줬습니다");
+                }
+                require_all_parsed = true;
+                i += 1;
+            }
+            other => usage_error(&format!("모르는 인자: {other}")),
+        }
+    }
+
+    let reader = open_input_reader(input.as_deref());
+    let (header, _rows, report) = match read_sentence_ir_reader(reader) {
+        Ok(ok) => ok,
+        Err(e) => data_error(e),
+    };
+    if let Some(exp_u) = expected_units {
+        if report.units.input != exp_u {
+            data_error(SentenceIrError::UnitCountMismatch {
+                expected: exp_u,
+                actual: report.units.input,
+            });
+        }
+    }
+    if require_all_parsed && (report.units.failed > 0 || report.clauses.failed > 0) {
+        data_error(SentenceIrError::FormalizationFailuresPresent {
+            failed_units: report.units.failed,
+            failed_clauses: report.clauses.failed,
+        });
+    }
+
+    let summary = serde_json::json!({
+        "ok": true,
+        "schema_id": header.schema_id,
+        "producer": header.producer,
+        "expected_rows": header.expected_rows,
+        "units": report.units,
+        "clauses": report.clauses,
+    });
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = serde_json::to_writer(&mut stdout, &summary)
+        .map_err(std::io::Error::other)
+        .and_then(|_| stdout.write_all(b"\n"))
+        .and_then(|_| stdout.flush())
+    {
+        data_error(format!("표준출력 쓰기 실패: {e}"));
+    }
+}
+
+fn run_legacy_streaming(args: &[String]) {
     let mut jobs = 1usize;
     let mut seen_run = false;
     let mut seen_jobs = false;
@@ -75,13 +427,7 @@ fn main() {
                 let Some(v) = args.get(i + 1) else {
                     usage_error("--jobs 뒤에 양의 정수 N이 필요하다");
                 };
-                jobs = match v.parse::<usize>() {
-                    Ok(n) if n > 0 && n <= MAX_JOBS => n,
-                    Ok(n) if n > MAX_JOBS => {
-                        usage_error(&format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {n}"))
-                    }
-                    _ => usage_error(&format!("잘못된 --jobs 값: {v} (1..={MAX_JOBS} 정수 N 필요)")),
-                };
+                jobs = parse_jobs_value(v);
                 i += 1;
             }
             a => usage_error(&format!("모르는 인자: {a}")),
@@ -169,5 +515,14 @@ fn main() {
         if eof {
             break;
         }
+    }
+}
+
+fn main() {
+    let args = args_utf8().unwrap_or_else(|msg| usage_error(&msg));
+    match args.first().map(String::as_str) {
+        Some("sentence-ir") => run_sentence_ir(&args[1..]),
+        Some("verify-ir") => run_verify_ir(&args[1..]),
+        _ => run_legacy_streaming(&args),
     }
 }

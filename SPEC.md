@@ -11,8 +11,10 @@
    - 외부 런타임 의존성이 없다.
 2. **`ksem-front`**
    - `ksem-front run [--jobs N]`: 표준 입력 JSONL(`{"op": "text"|"item"|"clean"|"karith", "text": "...", "article": bool}`)을 줄 단위로 처리해 동일 순서의 JSONL(`{"out": [...]}`)을 표준 출력으로 반환한다.
+   - `ksem-front sentence-ir [--input FILE|-] [--out FILE|-] [--jobs N] [--producer NAME] [--require-all-parsed]`: `klaw-spec` (`v0.1.0`) `klaw.spec.v1.ast` 스트림(`StreamHeader` + `AstUnit`)을 읽어 단위 보존 등식(`input == ok + failed + skipped`)을 검증하고 `klaw.spec.v1.sentence_ir` 스트림(`StreamHeader` + `ClauseParseResult`)을 원자적으로 방출한다. 헤더·행 수 누락, 봉투·좌표 오류, 보존 등식 불일치 시 종료 코드 `1`로 실패한다.
+   - `ksem-front verify-ir [--input FILE|-] [--expected-units N] [--require-all-parsed]`: `klaw.spec.v1.sentence_ir` 스트림의 `StreamHeader.expected_rows`, 공허 `ParsedReadings` 부재, 단위·절 보존 등식을 검증한다.
    - 비정상 CLI 인자는 패닉 없이 종료 코드 `2`로 종료한다.
-   - `tests/sentences.txt`의 모든 법령 문장은 100% 파싱 성공(`ok: true`)을 유지해야 한다.
+   - `tests/sentences.txt`의 모든 법령 문장은 100% 파싱 성공(`ok: true` 및 `sentence_ir.v1` `failed == 0`)을 유지해야 한다.
 3. **`klaw-knp`**
    - `libkiwi` `0.25.0`을 `dlopen`(`libloading`)으로 동적 적재한다. 빌드 시점 링크 의존성은 없다.
    - `KLAW_KIWI_LIB` / `KLAW_KIWI_MODEL` 미설정 시 단위·경계 테스트는 정상 실행되며, `scripts/check.sh`의 `libkiwi` 실행 스모크는 `KLAW_REQUIRE_KIWI=1`이면 실패, 아니면 명시적 `SKIPPED (kiwi 없음)`을 출력한다.
