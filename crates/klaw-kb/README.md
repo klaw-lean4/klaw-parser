@@ -85,6 +85,6 @@ target/release/klaw-kb inspect \
 
 `ksem-front`와 `klaw-sem`은 다음 값으로 규칙 표를 제어할 수 있습니다(`crates/ksem-front/src/kterm.rs`).
 
-- 미설정 또는 빈 값: 내장 `crates/ksem-front/data/kb_term_rules.json` 사용
-- `0` / `off` / `false`: 지식베이스 재시도 비활성화
-- JSON 파일 경로: 지정한 규칙 표 파일로 런타임 오버라이드
+- 미설정 또는 빈 값(공백만 있는 값 포함): 내장 `crates/ksem-front/data/kb_term_rules.json` 사용
+- `0` / `off` / `false` / `no` / `n` / `f` / `disabled` / `disable` (앞뒤 공백 제거·대소문자 무시): 지식베이스 재시도 비활성화
+- 그 외 JSON 파일 경로(앞뒤 공백 제거): 지정한 규칙 표 파일로 런타임 오버라이드

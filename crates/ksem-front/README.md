@@ -51,10 +51,10 @@ target/release/ksem-front verify-ir [--input FILE|-] [--expected-units N] [--req
 
 | 환경변수 | 기본값 | 설명 |
 |---|---|---|
-| `KLAW_KB_TERMS` | 내장 `crates/ksem-front/data/kb_term_rules.json` | 지식베이스 용어 2차 재시도 규칙 표 제어 (`0`/`off`/`false`면 비활성화, 경로 지정 시 외부 JSON 파일 로드; `src/kterm.rs`) |
-| `KLAW_GPU_FORCE_CPU` | 미설정 | `1`로 설정 시 GPU 보조 프로세스를 끄고 CPU Earley 경로만 사용 (`src/gpu_client.rs`) |
-| `KLAW_GPU_BACKEND` | 미설정 (`KLAW_GPU` 폴백) | GPU 백엔드 지정 (`off`/`0`/`false`/`cpu`면 비활성화, 설정 시 `KLAW_GPU`보다 우선) |
-| `KLAW_GPU` | 미설정 | `KLAW_GPU_BACKEND` 미설정 시 참조하는 GPU 백엔드 제어 변수 (`off`/`0`/`false`/`cpu`면 비활성화) |
+| `KLAW_KB_TERMS` | 미설정·빈 값(공백뿐 포함): 내장 `crates/ksem-front/data/kb_term_rules.json` | 지식베이스 용어 2차 재시도 규칙 표 제어 (앞뒤 공백 제거·대소문자 무시 후 `0`·`off`·`false`·`no`·`n`·`f`·`disabled`·`disable` 8종이면 비활성화, 그 외 비어 있지 않은 값이면 외부 JSON 파일 경로 로드; `src/kterm.rs`) |
+| `KLAW_GPU_FORCE_CPU` | 미설정 | 정확히 `"1"`로 설정 시 GPU 보조 프로세스를 끄고 CPU Earley 경로만 사용 (`src/gpu_client.rs`) |
+| `KLAW_GPU_BACKEND` | 미설정 (`KLAW_GPU` 폴백) | GPU 백엔드 지정 (앞뒤 공백 제거·소문자화 후 비어 있지 않으면 `KLAW_GPU`보다 우선하며, `off`·`0`·`false`·`cpu`면 비활성화) |
+| `KLAW_GPU` | 미설정 | `KLAW_GPU_BACKEND`가 미설정이거나 빈 값(공백뿐인 값 포함)일 때 참조하는 GPU 백엔드 제어 변수 (앞뒤 공백 제거·소문자화 후 비어 있거나 `off`·`0`·`false`·`cpu`면 비활성화) |
 | `KLAW_GPU_BIN` | 자동 탐색 | `klaw-gpu` 보조 실행 파일 경로 직접 지정 |
 
 ## 현행 회귀 검증
