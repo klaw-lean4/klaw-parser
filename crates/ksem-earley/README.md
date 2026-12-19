@@ -15,6 +15,11 @@
 | [`src/lib.rs`](src/lib.rs) `lean_cert`, `lean_req`, `lean_closed_tables` | Lean 4 커널(`KLawC.Theories.EarleyCert`) `decide +kernel` 검증용 표·인증서 직렬화 |
 | [`src/text.rs`](src/text.rs) `run`, `run_with`, `run_streaming` | 외부 의존성 없는 줄 단위 텍스트 프로토콜(`G`/`R`/`S`/`L`/`E` → `C`/`T`/`OK`/`NO`) 스트리밍 실행기 |
 
+## 공개 필드 및 불변식 계약
+
+- `Grammar`와 `Chart`는 다운스트림 직렬화·GPU 커널 업로드(`ksem-front`, `klaw-gpu`)의 무복사 읽기를 위해 메타데이터 필드(`num_syms`, `nonterm`, `nullable`, `rules`, `by_lhs`, `items` 등)를 공개하되, 내부 색인(`dot_off`, `dots`, `slots`, `bp`)은 비공개로 봉인해 검증되지 않은 외부 리터럴 생성을 차단합니다.
+- 생성 이후 가변 참조로 공개 필드를 직접 수정하면 파싱·인증 건전성은 보장되지 않으나, 모든 공개 질의·인증·검증 함수(`slot`, `bps`, `extract_dag`, `certificate`, `check_certificate`, `check_closed_with`, `lean_closed_tables`)는 변조된 좌표에서도 패닉하지 않고 경계를 방어합니다.
+
 ## 상한 및 자원 경계
 
 - `MAX_SYMS = 64`: 기호 비트마스크가 `u64`이므로 문법 기호 수는 `1..=64`로 고정됩니다.

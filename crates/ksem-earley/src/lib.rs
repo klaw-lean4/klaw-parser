@@ -59,9 +59,12 @@ pub struct Rule {
 
 /// 검증된 문맥자유문법.
 ///
-/// 불변식: `Grammar::new`로 생성한 값을 변조하지 않아야 `by_lhs`·`dot_off`·`nullable`·`req`
-/// 건전성이 보장됩니다(공개 질의 함수는 변조 시에도 패닉하지 않고 경계를 방어합니다).
-/// 규칙 목록은 `(lhs, rhs)` 중복 없는 집합이어야 합니다.
+/// 불변식 및 공개 필드 계약:
+/// - 다운스트림 직렬화·GPU 커널 업로드(`ksem-front`, `klaw-gpu`)의 무복사 읽기를 위해 메타데이터 필드를
+///   공개하되, 내부 점 색인(`dot_off`, `dots`)은 비공개로 봉인해 외부 리터럴 생성을 차단합니다.
+/// - `Grammar::new`가 검증한 필드를 사후에 가변 참조로 변조하면 인식·유도 건전성이 깨질 수 있으나,
+///   모든 공개 질의·인증·검증 함수는 범위 밖 인덱스에 패닉하지 않고 방어합니다.
+/// - 규칙 목록은 `(lhs, rhs)` 중복 없는 집합이어야 합니다.
 #[derive(Clone, Debug)]
 pub struct Grammar {
     pub num_syms: usize,
@@ -321,7 +324,10 @@ thread_local! {
 
 /// 인식이 끝난 차트. 항목 번호는 삽입 순서입니다.
 ///
-/// 불변식: `recognize` / `recognize_with`가 만든 `g`·`n`·`items`를 변조하지 않아야 합니다.
+/// 불변식 및 공개 필드 계약:
+/// - `g`·`n`·`items`는 읽기 전용 검사를 위해 공개되며, 내부 슬롯·역포인터 판(`slots`, `bp`)은 비공개입니다.
+/// - `recognize` / `recognize_with`가 만든 필드를 사후 변조하면 차트 닫힘·인증 건전성이 깨질 수 있으나,
+///   `slot`·`bps`·`extract_dag`·`certificate` 등 공개 함수는 변조된 좌표에서도 패닉하지 않습니다.
 pub struct Chart<'g> {
     pub g: &'g Grammar,
     pub n: usize,
@@ -698,62 +704,114 @@ pub enum Just {
 /// 항목이 늘 앞에 오도록 늘어놓습니다. 근거를 찾지 못한 항목은 넣지 않습니다
 /// (인식기가 맞다면 없어야 하며, 그 수를 함께 돌려줍니다).
 pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
+    use std::collections::{HashMap, VecDeque};
+
+    struct CompEdge {
+        target: usize,
+        prev: usize,
+        gid: usize,
+    }
+
     let g = c.g;
     let nitems = c.items.len();
     let mut pos: Vec<Option<usize>> = vec![None; nitems];
-    let mut out: Vec<(Item, Just)> = Vec::with_capacity(nitems);
-    let mut unresolved: Vec<usize> = (0..nitems).collect();
-    let completed = |sym: usize, i: usize, j: usize, pos_ref: &[Option<usize>]| -> Option<usize> {
-        g.by_lhs.get(sym)?.iter().find_map(|&ri| {
-            let rlen = g.rules.get(ri)?.rhs.len();
-            let slot = c.slot(j, ri, rlen, i)?;
-            pos_ref.get(slot).copied().flatten()
-        })
-    };
-    loop {
-        let mut progress = false;
-        unresolved.retain(|&id| {
-            let it = &c.items[id];
-            let just = if it.dot == 0 {
-                if it.k == it.org && it.k <= c.n && g.rules.get(it.ri).is_some_and(|r| g.is_nonterm(r.lhs)) {
-                    Some(Just::Pred)
-                } else {
-                    None
-                }
-            } else {
-                let mut found = None;
-                for e in c.bps(id) {
-                    let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
-                    let Some(pp) = pos.get(p).copied().flatten() else { continue };
-                    match e.stem {
-                        Some(_) => {
-                            found = Some(Just::Scan(pp));
-                        }
-                        None => {
-                            if let Some(cc) = completed(e.sym, e.m, it.k, &pos) {
-                                found = Some(Just::Comp(pp, cc));
-                            }
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                found
-            };
-            if let Some(j) = just {
-                pos[id] = Some(out.len());
-                out.push((it.clone(), j));
-                progress = true;
-                false
-            } else {
-                true
+    let mut queued = vec![false; nitems];
+    let mut ready: VecDeque<(usize, Just)> = VecDeque::with_capacity(nitems);
+    let mut scan_waiters: Vec<Vec<usize>> = vec![Vec::new(); nitems];
+    let mut prev_edge_waiters: Vec<Vec<usize>> = vec![Vec::new(); nitems];
+    let mut comp_gid_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    let mut comp_edge_waiters: Vec<Vec<usize>> = Vec::new();
+    let mut comp_edges: Vec<CompEdge> = Vec::new();
+
+    for (id, it) in c.items.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else { continue };
+        if !g.is_nonterm(r.lhs) || it.k > c.n || it.org > it.k || it.dot > r.rhs.len() {
+            continue;
+        }
+        if it.dot == 0 {
+            if it.k == it.org {
+                queued[id] = true;
+                ready.push_back((id, Just::Pred));
             }
-        });
-        if !progress || unresolved.is_empty() {
-            break;
+            continue;
+        }
+        let expect_sym = r.rhs[it.dot - 1];
+        for e in c.bps(id) {
+            let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
+            let Some(ep) = c.items.get(p) else { continue };
+            if ep.k != e.m || ep.ri != it.ri || ep.dot + 1 != it.dot || ep.org != it.org {
+                continue;
+            }
+            match e.stem {
+                Some(_) => {
+                    if e.m + 1 == it.k && !g.is_nonterm(expect_sym) {
+                        scan_waiters[p].push(id);
+                    }
+                }
+                None => {
+                    if e.sym == expect_sym && g.is_nonterm(e.sym) && e.m <= it.k {
+                        let gid = match comp_gid_map.get(&(e.sym, e.m, it.k)) {
+                            Some(&gid) => gid,
+                            None => {
+                                let gid = comp_edge_waiters.len();
+                                comp_gid_map.insert((e.sym, e.m, it.k), gid);
+                                comp_edge_waiters.push(Vec::new());
+                                gid
+                            }
+                        };
+                        let eid = comp_edges.len();
+                        comp_edges.push(CompEdge { target: id, prev: p, gid });
+                        prev_edge_waiters[p].push(eid);
+                        comp_edge_waiters[gid].push(eid);
+                    }
+                }
+            }
         }
     }
+
+    let mut item_comp_gid: Vec<Option<usize>> = vec![None; nitems];
+    for (id, it) in c.items.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else { continue };
+        if g.is_nonterm(r.lhs) && it.k <= c.n && it.org <= it.k && it.dot == r.rhs.len() {
+            item_comp_gid[id] = comp_gid_map.get(&(r.lhs, it.org, it.k)).copied();
+        }
+    }
+
+    let mut comp_pos: Vec<Option<usize>> = vec![None; comp_edge_waiters.len()];
+    let mut out: Vec<(Item, Just)> = Vec::with_capacity(nitems);
+
+    while let Some((id, just)) = ready.pop_front() {
+        let cur_pos = out.len();
+        pos[id] = Some(cur_pos);
+        out.push((c.items[id].clone(), just));
+
+        for &target in &scan_waiters[id] {
+            if !queued[target] {
+                queued[target] = true;
+                ready.push_back((target, Just::Scan(cur_pos)));
+            }
+        }
+        for &eid in &prev_edge_waiters[id] {
+            let edge = &comp_edges[eid];
+            let Some(cc) = comp_pos[edge.gid] else { continue };
+            if !queued[edge.target] {
+                queued[edge.target] = true;
+                ready.push_back((edge.target, Just::Comp(cur_pos, cc)));
+            }
+        }
+        if let Some(gid) = item_comp_gid[id].filter(|&gid| comp_pos[gid].is_none()) {
+            comp_pos[gid] = Some(cur_pos);
+            for &eid in &comp_edge_waiters[gid] {
+                let edge = &comp_edges[eid];
+                let Some(pp) = pos[edge.prev] else { continue };
+                if !queued[edge.target] {
+                    queued[edge.target] = true;
+                    ready.push_back((edge.target, Just::Comp(pp, cur_pos)));
+                }
+            }
+        }
+    }
+
     let missing = nitems - out.len();
     (out, missing)
 }
@@ -931,10 +989,10 @@ pub fn check_closed_with(
         return Err("좌변이 단말인 규칙".into());
     }
     let need = |k: usize, rj: usize| !prune || g.rules[rj].req & !suffix.get(k).copied().unwrap_or(0) == 0;
-    // 1차 패스: 모든 항목의 규칙·위치·점 범위를 먼저 검증하고 위치별 색인(`by_k`)을 만든다.
-    // 이렇게 해야 완성 의무 검사에서 뒤쪽 항목의 잘못된 `p.ri`로 패닉하지 않는다.
-    let mut by_k: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-    use std::collections::HashSet;
+    // 1차 패스: 모든 항목의 규칙·위치·점 범위를 먼저 검증하고 `(위치, 대기 비단말)` 색인(`wait_nt`)을 만든다.
+    // 완성 항목마다 해당 위치의 전체 항목을 재스캔하지 않고 대기 비단말이 일치하는 항목만 선형 조회한다.
+    use std::collections::{HashMap, HashSet};
+    let mut wait_nt: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     let mut set: HashSet<(usize, usize, usize, usize)> = HashSet::with_capacity(items.len());
     for (x, it) in items.iter().enumerate() {
         let Some(r) = g.rules.get(it.ri) else {
@@ -946,7 +1004,9 @@ pub fn check_closed_with(
         if it.dot > r.rhs.len() {
             return Err(format!("범위 밖 점 위치: 항목 {x}"));
         }
-        by_k[it.k].push(x);
+        if r.rhs.get(it.dot).is_some_and(|&s| g.is_nonterm(s)) {
+            wait_nt.entry((it.k, r.rhs[it.dot])).or_default().push(x);
+        }
         set.insert((it.k, it.ri, it.dot, it.org));
     }
     let has = |k, ri, dot, org| set.contains(&(k, ri, dot, org));
@@ -955,6 +1015,7 @@ pub fn check_closed_with(
             return Err(format!("시작 예측 없음: 규칙 {ri}"));
         }
     }
+    let mut seen_comp: HashSet<(usize, usize, usize)> = HashSet::new();
     for (x, it) in items.iter().enumerate() {
         let r = &g.rules[it.ri];
         match r.rhs.get(it.dot) {
@@ -973,10 +1034,12 @@ pub fn check_closed_with(
                 }
             }
             None => {
-                for &pi in &by_k[it.org] {
-                    let p = &items[pi];
-                    if g.rules[p.ri].rhs.get(p.dot) == Some(&r.lhs) && !has(it.k, p.ri, p.dot + 1, p.org) {
-                        return Err(format!("완성 빠짐: 항목 {x}"));
+                if seen_comp.insert((r.lhs, it.org, it.k)) {
+                    for &pi in wait_nt.get(&(it.org, r.lhs)).map_or(&[][..], Vec::as_slice) {
+                        let p = &items[pi];
+                        if !has(it.k, p.ri, p.dot + 1, p.org) {
+                            return Err(format!("완성 빠짐: 항목 {x}"));
+                        }
                     }
                 }
             }
