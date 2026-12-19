@@ -60,10 +60,14 @@ fn parse_cli_opts(args: &[String]) -> Result<HashMap<String, String>, String> {
             return Err(format!("플래그 값이 비어 있음: {raw}\n{USAGE}"));
         };
         if v.starts_with("--") {
-            return Err(format!("플래그 값이 누락됨: {raw} (다음 인자: {v})\n{USAGE}"));
+            return Err(format!(
+                "플래그 값이 누락됨: {raw} (다음 인자: {v})\n{USAGE}"
+            ));
         }
         if opt.contains_key(k) {
-            return Err(format!("같은 플래그를 두 번 줬습니다: {raw} (앞의 값이 조용히 무시됩니다)\n{USAGE}"));
+            return Err(format!(
+                "같은 플래그를 두 번 줬습니다: {raw} (앞의 값이 조용히 무시됩니다)\n{USAGE}"
+            ));
         }
         opt.insert(k.to_string(), v.clone());
         i += 2;
@@ -105,7 +109,9 @@ fn parse_window(v: Option<&String>) -> Result<usize, String> {
 fn check_explicit_path(opt: &HashMap<String, String>, flag: &str) -> Result<(), String> {
     if let Some(v) = opt.get(flag) {
         if v.trim().is_empty() {
-            return Err(format!("--{flag} 값이 비어 있습니다: 지정하지 않으려면 플래그를 빼세요"));
+            return Err(format!(
+                "--{flag} 값이 비어 있습니다: 지정하지 않으려면 플래그를 빼세요"
+            ));
         }
     }
     Ok(())
@@ -143,7 +149,12 @@ fn normalize_path(p: &Path) -> PathBuf {
 }
 
 /// 입력·출력·템플릿 경로가 서로를 절삭하지 않는지, 명령에 맞는지 본다.
-fn check_paths(cmd: &str, texts: &Path, out: Option<&Path>, templates: Option<&Path>) -> Result<(), String> {
+fn check_paths(
+    cmd: &str,
+    texts: &Path,
+    out: Option<&Path>,
+    templates: Option<&Path>,
+) -> Result<(), String> {
     let out_file = out.filter(|o| *o != Path::new("-"));
     if let Some(o) = out_file {
         if same_path(texts, o) {
@@ -155,19 +166,30 @@ fn check_paths(cmd: &str, texts: &Path, out: Option<&Path>, templates: Option<&P
     }
     if let Some(t) = templates {
         if cmd != "table" {
-            return Err(format!("--templates 는 table 명령에서만 씁니다(지금 {cmd}): 쓰지 않고 파일만 절삭합니다"));
+            return Err(format!(
+                "--templates 는 table 명령에서만 씁니다(지금 {cmd}): 쓰지 않고 파일만 절삭합니다"
+            ));
         }
         if t != Path::new("-") && same_path(texts, t) {
-            return Err(format!("--templates 와 --texts 가 같은 파일입니다({}): 입력을 절삭합니다", t.display()));
+            return Err(format!(
+                "--templates 와 --texts 가 같은 파일입니다({}): 입력을 절삭합니다",
+                t.display()
+            ));
         }
         if let Some(o) = out_file {
             if t != Path::new("-") && same_path(o, t) {
-                return Err(format!("--templates 와 --out 이 같은 파일입니다({}): 두 산출물이 뒤섞입니다", t.display()));
+                return Err(format!(
+                    "--templates 와 --out 이 같은 파일입니다({}): 두 산출물이 뒤섞입니다",
+                    t.display()
+                ));
             }
         }
         // `-` 는 표준 출력이다. 둘 다 표준 출력이면 두 산출물이 뒤섞인다.
         if t == Path::new("-") && out.map(|o| o == Path::new("-")).unwrap_or(true) {
-            return Err("--templates - 와 --out - 을 함께 쓸 수 없습니다(두 산출물이 한 줄기에 뒤섞입니다)".into());
+            return Err(
+                "--templates - 와 --out - 을 함께 쓸 수 없습니다(두 산출물이 한 줄기에 뒤섞입니다)"
+                    .into(),
+            );
         }
     }
     Ok(())
@@ -175,7 +197,8 @@ fn check_paths(cmd: &str, texts: &Path, out: Option<&Path>, templates: Option<&P
 
 /// `bodies` 의 한 줄 `[body, n_refs]` 또는 `[body, n_refs, pfx]`.
 fn parse_body_line(line: &str) -> Result<(String, usize, String), String> {
-    let k: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("JSON 이 아님: {e}"))?;
+    let k: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("JSON 이 아님: {e}"))?;
     let a = k.as_array().ok_or("배열이 아님")?;
     if a.len() != 2 && a.len() != 3 {
         return Err(format!("원소가 2개 또는 3개여야 함(지금 {}개)", a.len()));
@@ -184,7 +207,10 @@ fn parse_body_line(line: &str) -> Result<(String, usize, String), String> {
     let n64 = a[1].as_u64().ok_or("n_refs 가 0 이상의 정수가 아님")?;
     let n = usize::try_from(n64).map_err(|_| format!("n_refs 가 너무 큼: {n64}"))?;
     if n > klaw_knp::np::MAX_REFS {
-        return Err(format!("n_refs 가 상한({})을 넘습니다: {n}", klaw_knp::np::MAX_REFS));
+        return Err(format!(
+            "n_refs 가 상한({})을 넘습니다: {n}",
+            klaw_knp::np::MAX_REFS
+        ));
     }
     let pfx = match a.get(2) {
         None => "Qref".to_string(),
@@ -239,22 +265,33 @@ fn create_unique(p: &Path, tag: &str) -> std::io::Result<(File, PathBuf)> {
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 만들지 못했습니다"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "임시 파일 이름을 만들지 못했습니다",
+    ))
 }
 
 impl Sink {
     fn open(p: Option<&Path>, label: &str) -> Result<Sink, String> {
         match p {
-            None => Ok(Sink { w: Some(Box::new(BufWriter::new(std::io::stdout()))), tmp: None }),
-            Some(x) if x == Path::new("-") => {
-                Ok(Sink { w: Some(Box::new(BufWriter::new(std::io::stdout()))), tmp: None })
-            }
+            None => Ok(Sink {
+                w: Some(Box::new(BufWriter::new(std::io::stdout()))),
+                tmp: None,
+            }),
+            Some(x) if x == Path::new("-") => Ok(Sink {
+                w: Some(Box::new(BufWriter::new(std::io::stdout()))),
+                tmp: None,
+            }),
             Some(x) => {
                 if x.is_dir() {
                     return Err(format!("{label} {}: 디렉터리입니다", x.display()));
                 }
-                let (f, tmp) = create_unique(x, "tmp").map_err(|e| format!("{label} {}: {e}", x.display()))?;
-                Ok(Sink { w: Some(Box::new(BufWriter::new(f))), tmp: Some((tmp, x.to_path_buf())) })
+                let (f, tmp) =
+                    create_unique(x, "tmp").map_err(|e| format!("{label} {}: {e}", x.display()))?;
+                Ok(Sink {
+                    w: Some(Box::new(BufWriter::new(f))),
+                    tmp: Some((tmp, x.to_path_buf())),
+                })
             }
         }
     }
@@ -286,7 +323,10 @@ impl Sink {
         // 대상 자리에 디렉터리가 생겼으면 바꾸기 전에 멈춘다.
         for s in &sinks {
             if let Some((_, dst)) = &s.tmp {
-                if std::fs::symlink_metadata(dst).map(|m| m.is_dir()).unwrap_or(false) {
+                if std::fs::symlink_metadata(dst)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                {
                     return Err(format!("{}: 디렉터리입니다", dst.display()));
                 }
             }
@@ -299,9 +339,11 @@ impl Sink {
                 Some((_, dst)) if std::fs::symlink_metadata(dst).is_ok() => {
                     let placed = create_unique(dst, "bak").and_then(|(f, bak)| {
                         drop(f);
-                        std::fs::rename(dst, &bak).map(|_| bak.clone()).inspect_err(|_| {
-                            let _ = std::fs::remove_file(&bak);
-                        })
+                        std::fs::rename(dst, &bak)
+                            .map(|_| bak.clone())
+                            .inspect_err(|_| {
+                                let _ = std::fs::remove_file(&bak);
+                            })
                     });
                     match placed {
                         Ok(bak) => Some(bak),
@@ -411,7 +453,12 @@ fn args_utf8() -> Result<Vec<String>, String> {
     for a in std::env::args_os().skip(1) {
         match a.into_string() {
             Ok(s) => out.push(s),
-            Err(os) => return Err(format!("명령행 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+            Err(os) => {
+                return Err(format!(
+                    "명령행 인자가 UTF-8 이 아닙니다: {}",
+                    os.to_string_lossy()
+                ))
+            }
         }
     }
     Ok(out)
@@ -476,7 +523,11 @@ fn read_batch<B: BufRead>(
         };
         *lineno = next_no;
         if l.trim().is_empty() {
-            return Err(format!("texts 줄 {}: 빈 줄입니다(줄 차례를 지키려면 빈 줄을 넣지 마세요)", *lineno));
+            // 건너뛰면 입력 N줄이 출력 M줄이 되어 줄 차례 대응이 깨진다.
+            return Err(format!(
+                "texts 줄 {}: 빈 줄입니다(줄 차례를 지키려면 빈 줄을 넣지 마세요)",
+                *lineno
+            ));
         }
         if cmd == "bodies" {
             batch.push(l);
@@ -489,8 +540,31 @@ fn read_batch<B: BufRead>(
     Ok(batch)
 }
 
+fn cache_sig_json() -> String {
+    serde_json::json!({
+        "schema": 1,
+        "binary": "klaw-knp",
+        "bin_hash": env!("KLAW_KNP_CODE_SEM_HASH"),
+        "sub_hashes": {
+            "np_grammar": env!("KLAW_KNP_SUB_NP_GRAMMAR_HASH"),
+            "store": env!("KLAW_KNP_SUB_STORE_HASH"),
+        }
+    })
+    .to_string()
+}
+
 fn run() -> Result<(), String> {
     let args = args_utf8()?;
+    if args.first().map(String::as_str) == Some("--cache-sig") {
+        if args.len() != 1 {
+            return Err(format!(
+                "--cache-sig 는 추가 인자를 받지 않습니다
+{USAGE}"
+            ));
+        }
+        println!("{}", cache_sig_json());
+        return Ok(());
+    }
     let cmd = args.first().cloned().unwrap_or_default();
     if cmd != "table" && cmd != "tokens" && cmd != "bodies" {
         return Err(USAGE.to_string());
@@ -524,10 +598,16 @@ fn run() -> Result<(), String> {
     let mut raw_buf = Vec::with_capacity(4096);
     let mut batch = read_batch(&mut rd, &mut raw_buf, &mut lineno, window, &cmd)?;
     if batch.is_empty() {
-        return Err(format!("texts {}: 줄이 없습니다(빈 파일): 기존 산출물을 건드리지 않습니다", texts_path.display()));
+        return Err(format!(
+            "texts {}: 줄이 없습니다(빈 파일): 기존 산출물을 건드리지 않습니다",
+            texts_path.display()
+        ));
     }
 
-    let an = Analyzer::load(opt.get("kiwi-lib").map(|s| s.as_str()), opt.get("kiwi-model").map(|s| s.as_str()))?;
+    let an = Analyzer::load(
+        opt.get("kiwi-lib").map(|s| s.as_str()),
+        opt.get("kiwi-model").map(|s| s.as_str()),
+    )?;
 
     let mut out = Sink::open(out_path.as_deref(), "out")?;
     let mut tpl = match tpl_path.as_deref() {
@@ -549,10 +629,12 @@ fn run() -> Result<(), String> {
                 .enumerate()
                 .map(|(i, l)| {
                     let line = batch_first + i;
-                    let (body, nrefs, pfx) = parse_body_line(l).map_err(|e| format!("bodies 줄 {line}: {e}"))?;
+                    let (body, nrefs, pfx) =
+                        parse_body_line(l).map_err(|e| format!("bodies 줄 {line}: {e}"))?;
                     let r = klaw_knp::np::analyze_body(&an.kiwi, &body, nrefs, &pfx)
                         .map_err(|e| format!("bodies 줄 {line}: {e}"))?;
-                    serde_json::to_string(&r.to_json()).map_err(|e| format!("bodies 줄 {line}: {e}"))
+                    serde_json::to_string(&r.to_json())
+                        .map_err(|e| format!("bodies 줄 {line}: {e}"))
                 })
                 .collect();
             for r in res {
@@ -573,9 +655,14 @@ fn run() -> Result<(), String> {
                             klaw_knp::np::MAX_TEXT_BYTES
                         ));
                     }
-                    let toks = an.kiwi.tokenize(t).map_err(|e| format!("tokens 줄 {line}: {e}"))?;
-                    let v: Vec<serde_json::Value> =
-                        toks.into_iter().map(|k| serde_json::json!([k.form, k.tag, k.start, k.len])).collect();
+                    let toks = an
+                        .kiwi
+                        .tokenize(t)
+                        .map_err(|e| format!("tokens 줄 {line}: {e}"))?;
+                    let v: Vec<serde_json::Value> = toks
+                        .into_iter()
+                        .map(|k| serde_json::json!([k.form, k.tag, k.start, k.len]))
+                        .collect();
                     serde_json::to_string(&v).map_err(|e| format!("tokens 줄 {line}: {e}"))
                 })
                 .collect();
@@ -657,7 +744,10 @@ mod tests {
     #[test]
     fn parse_cli_opts_rejects_repeated_flag() {
         let r = parse(&["--texts", "a.jsonl", "--texts", "b.jsonl"]);
-        assert!(r.is_err(), "같은 플래그의 반복은 마지막 값이 조용히 이기면 안 됨 (#755)");
+        assert!(
+            r.is_err(),
+            "같은 플래그의 반복은 마지막 값이 조용히 이기면 안 됨 (#755)"
+        );
     }
 
     #[test]
@@ -665,12 +755,21 @@ mod tests {
         assert_eq!(parse_jobs(None).unwrap(), 0);
         assert!(parse_jobs(Some(&"0".to_string())).unwrap() == 0);
         assert!(parse_jobs(Some(&"abc".to_string())).is_err());
-        assert!(parse_jobs(Some(&format!("{}0", MAX_JOBS))).is_err(), "거대한 --jobs 는 오류여야 함");
+        assert!(
+            parse_jobs(Some(&format!("{}0", MAX_JOBS))).is_err(),
+            "거대한 --jobs 는 오류여야 함"
+        );
 
         assert_eq!(parse_window(None).unwrap(), 4096);
-        assert!(parse_window(Some(&"0".to_string())).is_err(), "--window 0 은 오류여야 함");
+        assert!(
+            parse_window(Some(&"0".to_string())).is_err(),
+            "--window 0 은 오류여야 함"
+        );
         assert!(parse_window(Some(&"x".to_string())).is_err());
-        assert!(parse_window(Some(&format!("{}1", MAX_WINDOW))).is_err(), "거대한 --window 는 오류여야 함");
+        assert!(
+            parse_window(Some(&format!("{}1", MAX_WINDOW))).is_err(),
+            "거대한 --window 는 오류여야 함"
+        );
         assert_eq!(parse_window(Some(&"8".to_string())).unwrap(), 8);
     }
 
@@ -691,17 +790,35 @@ mod tests {
             let hard = dir.join("hard.jsonl");
             std::fs::hard_link(&a, &hard).unwrap();
             assert!(same_path(&a, &hard), "하드링크 입력·출력 충돌을 잡아야 함");
-            assert!(check_paths("table", &a, Some(&hard), None).is_err(), "--out 이 입력의 하드링크면 오류여야 함");
+            assert!(
+                check_paths("table", &a, Some(&hard), None).is_err(),
+                "--out 이 입력의 하드링크면 오류여야 함"
+            );
         }
         // 아직 없는 경로도 같은 디렉터리 안의 같은 이름이면 같다
         assert!(same_path(&a, &dir.join("./a.jsonl")));
 
-        assert!(check_paths("table", &a, Some(&a), None).is_err(), "--out=--texts 는 오류여야 함");
+        assert!(
+            check_paths("table", &a, Some(&a), None).is_err(),
+            "--out=--texts 는 오류여야 함"
+        );
         assert!(check_paths("table", &a, Some(&b), None).is_ok());
-        assert!(check_paths("tokens", &a, Some(&b), Some(&dir.join("t.jsonl"))).is_err(), "tokens 의 --templates 는 오류여야 함");
-        assert!(check_paths("bodies", &a, None, Some(&dir.join("t.jsonl"))).is_err(), "bodies 의 --templates 는 오류여야 함");
-        assert!(check_paths("table", &a, None, Some(&a)).is_err(), "--templates=--texts 는 오류여야 함");
-        assert!(check_paths("table", &a, Some(&b), Some(&b)).is_err(), "--templates=--out 은 오류여야 함");
+        assert!(
+            check_paths("tokens", &a, Some(&b), Some(&dir.join("t.jsonl"))).is_err(),
+            "tokens 의 --templates 는 오류여야 함"
+        );
+        assert!(
+            check_paths("bodies", &a, None, Some(&dir.join("t.jsonl"))).is_err(),
+            "bodies 의 --templates 는 오류여야 함"
+        );
+        assert!(
+            check_paths("table", &a, None, Some(&a)).is_err(),
+            "--templates=--texts 는 오류여야 함"
+        );
+        assert!(
+            check_paths("table", &a, Some(&b), Some(&b)).is_err(),
+            "--templates=--out 은 오류여야 함"
+        );
         assert!(check_paths("table", &a, Some(&b), Some(&dir.join("t.jsonl"))).is_ok());
         // - 는 stdout 이라 파일과 겹치지 않는다
         assert!(check_paths("table", &a, Some(Path::new("-")), None).is_ok());
@@ -720,31 +837,67 @@ mod tests {
         let ok3 = parse_body_line(r#"["본문", 2, "Qz"]"#).unwrap();
         assert_eq!(ok3, ("본문".to_string(), 2, "Qz".to_string()));
 
-        assert!(parse_body_line(r#"["본문", 0, 3]"#).is_err(), "pfx 가 문자열이 아니면 오류여야 함 (#755)");
-        assert!(parse_body_line(r#"["본문", 0, "Q", "extra"]"#).is_err(), "넷째 원소는 오류여야 함 (#755)");
-        assert!(parse_body_line(r#"{"body":"본문"}"#).is_err(), "배열이 아니면 오류여야 함");
-        assert!(parse_body_line(r#"["본문", -1]"#).is_err(), "n_refs 음수는 오류여야 함");
-        assert!(parse_body_line(r#"["본문"]"#).is_err(), "원소가 모자라면 오류여야 함");
+        assert!(
+            parse_body_line(r#"["본문", 0, 3]"#).is_err(),
+            "pfx 가 문자열이 아니면 오류여야 함 (#755)"
+        );
+        assert!(
+            parse_body_line(r#"["본문", 0, "Q", "extra"]"#).is_err(),
+            "넷째 원소는 오류여야 함 (#755)"
+        );
+        assert!(
+            parse_body_line(r#"{"body":"본문"}"#).is_err(),
+            "배열이 아니면 오류여야 함"
+        );
+        assert!(
+            parse_body_line(r#"["본문", -1]"#).is_err(),
+            "n_refs 음수는 오류여야 함"
+        );
+        assert!(
+            parse_body_line(r#"["본문"]"#).is_err(),
+            "원소가 모자라면 오류여야 함"
+        );
         assert!(parse_body_line("not json").is_err());
         // 거대한 n_refs 는 분석 전에 거부한다(#815).
-        assert!(parse_body_line(r#"["본문", 4000000000]"#).is_err(), "거대한 n_refs 는 오류여야 함");
+        assert!(
+            parse_body_line(r#"["본문", 4000000000]"#).is_err(),
+            "거대한 n_refs 는 오류여야 함"
+        );
         // 빈 pfx 는 자리표시자를 `a`·`b` 같은 한 글자로 만든다(#815).
-        assert!(parse_body_line(r#"["본문", 1, ""]"#).is_err(), "빈 pfx 는 오류여야 함");
-        assert!(parse_body_line(r#"["본문", 1, "Q ref"]"#).is_err(), "공백이 든 pfx 는 오류여야 함");
+        assert!(
+            parse_body_line(r#"["본문", 1, ""]"#).is_err(),
+            "빈 pfx 는 오류여야 함"
+        );
+        assert!(
+            parse_body_line(r#"["본문", 1, "Q ref"]"#).is_err(),
+            "공백이 든 pfx 는 오류여야 함"
+        );
     }
 
     #[test]
     fn explicit_empty_paths_are_errors() {
         let opt = parse(&["--texts", "a", "--kiwi-lib", ""]).unwrap();
-        assert!(check_explicit_path(&opt, "kiwi-lib").is_err(), "빈 --kiwi-lib 는 오류여야 함(#815)");
+        assert!(
+            check_explicit_path(&opt, "kiwi-lib").is_err(),
+            "빈 --kiwi-lib 는 오류여야 함(#815)"
+        );
         let opt2 = parse(&["--texts", "a", "--kiwi-model", "  "]).unwrap();
-        assert!(check_explicit_path(&opt2, "kiwi-model").is_err(), "공백뿐인 --kiwi-model 은 오류여야 함(#815)");
+        assert!(
+            check_explicit_path(&opt2, "kiwi-model").is_err(),
+            "공백뿐인 --kiwi-model 은 오류여야 함(#815)"
+        );
         let opt3 = parse(&["--texts", "a"]).unwrap();
         assert!(check_explicit_path(&opt3, "kiwi-model").is_ok());
         let opt4 = parse(&["--texts", "a", "--out", ""]).unwrap();
-        assert!(check_explicit_path(&opt4, "out").is_err(), "빈 --out 은 오류여야 함");
+        assert!(
+            check_explicit_path(&opt4, "out").is_err(),
+            "빈 --out 은 오류여야 함"
+        );
         let opt5 = parse(&["--texts", "a", "--templates", "  "]).unwrap();
-        assert!(check_explicit_path(&opt5, "templates").is_err(), "공백뿐인 --templates 는 오류여야 함");
+        assert!(
+            check_explicit_path(&opt5, "templates").is_err(),
+            "공백뿐인 --templates 는 오류여야 함"
+        );
     }
 
     #[test]
@@ -760,7 +913,11 @@ mod tests {
             s.write_line("새 줄").unwrap();
             // commit 없이 버린다(오류로 끝난 경우)
         }
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "이전 산출물\n", "실패한 실행이 기존 산출물을 절삭했습니다");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "이전 산출물\n",
+            "실패한 실행이 기존 산출물을 절삭했습니다"
+        );
 
         let mut s = Sink::open(Some(&p), "out").unwrap();
         s.write_line("새 줄").unwrap();
@@ -770,14 +927,24 @@ mod tests {
         // 디렉터리 대상은 열기 단계에서 거부하고, rename 이 실패해도 Drop 이 임시 파일을 지운다.
         let sub = dir.join("as_dir");
         std::fs::create_dir_all(&sub).unwrap();
-        assert!(Sink::open(Some(&sub), "out").is_err(), "디렉터리 대상은 거부해야 합니다");
+        assert!(
+            Sink::open(Some(&sub), "out").is_err(),
+            "디렉터리 대상은 거부해야 합니다"
+        );
 
         let p2 = dir.join("race_dir");
         let mut s2 = Sink::open(Some(&p2), "out").unwrap();
         s2.write_line("새 줄").unwrap();
         std::fs::create_dir_all(&p2).unwrap();
-        assert!(s2.commit().is_err(), "대상 자리에 디렉터리가 생기면 commit 은 실패해야 합니다");
-        assert_eq!(leftover(&dir), Vec::<String>::new(), "commit 실패 뒤 임시 파일이 남으면 안 됩니다");
+        assert!(
+            s2.commit().is_err(),
+            "대상 자리에 디렉터리가 생기면 commit 은 실패해야 합니다"
+        );
+        assert_eq!(
+            leftover(&dir),
+            Vec::<String>::new(),
+            "commit 실패 뒤 임시 파일이 남으면 안 됩니다"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -807,7 +974,11 @@ mod tests {
         s.write_line("새 줄").unwrap();
         s.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
-        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "심어 둔 파일\n", "예측 가능 이름의 파일을 덮었습니다");
+        assert_eq!(
+            std::fs::read_to_string(&planted).unwrap(),
+            "심어 둔 파일\n",
+            "예측 가능 이름의 파일을 덮었습니다"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -850,10 +1021,21 @@ mod tests {
         tpl.write_line("새 tpl").unwrap();
         std::fs::remove_file(&tpl_p).unwrap();
         std::fs::create_dir_all(&tpl_p).unwrap();
-        assert!(Sink::commit_all(vec![out, tpl]).is_err(), "디렉터리 대상이면 확정이 실패해야 합니다");
-        assert_eq!(std::fs::read_to_string(&out_p).unwrap(), "이전 out\n", "부분 교체가 남았습니다");
+        assert!(
+            Sink::commit_all(vec![out, tpl]).is_err(),
+            "디렉터리 대상이면 확정이 실패해야 합니다"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out_p).unwrap(),
+            "이전 out\n",
+            "부분 교체가 남았습니다"
+        );
         assert!(tpl_p.is_dir());
-        assert_eq!(leftover(&dir), Vec::<String>::new(), "실패 뒤 임시·백업 파일이 남으면 안 됩니다");
+        assert_eq!(
+            leftover(&dir),
+            Vec::<String>::new(),
+            "실패 뒤 임시·백업 파일이 남으면 안 됩니다"
+        );
 
         // 둘 다 정상이면 한꺼번에 바뀐다.
         std::fs::remove_dir_all(&tpl_p).unwrap();
@@ -865,12 +1047,14 @@ mod tests {
         Sink::commit_all(vec![out, tpl]).unwrap();
         assert_eq!(std::fs::read_to_string(&out_p).unwrap(), "새 out\n");
         assert_eq!(std::fs::read_to_string(&tpl_p).unwrap(), "새 tpl\n");
-        assert_eq!(leftover(&dir), Vec::<String>::new(), "확정 뒤 임시·백업 파일이 남으면 안 됩니다");
+        assert_eq!(
+            leftover(&dir),
+            Vec::<String>::new(),
+            "확정 뒤 임시·백업 파일이 남으면 안 됩니다"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-
     struct FailingWriter;
     impl Write for FailingWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -931,5 +1115,25 @@ mod tests {
         assert!(err.contains("상한"), "상한 초과 오류 메시지 누락: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_knp_cache_sig_json_schema_and_subhashes() {
+        let v: serde_json::Value =
+            serde_json::from_str(&cache_sig_json()).expect("valid knp cache-sig json");
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["binary"], "klaw-knp");
+        assert!(v["bin_hash"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("KLW_KNP_ALL_"));
+        assert!(v["sub_hashes"]["np_grammar"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("KLW_KNP_NP_"));
+        assert!(v["sub_hashes"]["store"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("KLW_KNP_STORE_"));
     }
 }

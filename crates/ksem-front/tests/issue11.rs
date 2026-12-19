@@ -298,3 +298,75 @@ fn round2_review_regressions() {
     assert_eq!(tbl.report.loaded_subs, 1);
     assert_eq!(tbl.report.dropped_subs, 2);
 }
+
+
+#[test]
+fn issue_19_compound_case_nouns_and_karith_sane_table_contracts() {
+    // 1) 양성 대조: 비관형 복합 *경우 명사(사고경우, 예외경우) 및 그때에는 격자 대안(N/DAT/TOP) 유지
+    assert_eq!(
+        compute_tags("사고경우"),
+        vec![("CONDW", "사고경우".to_string()), ("N", "사고경우".to_string())]
+    );
+    assert_eq!(
+        compute_tags("예외경우"),
+        vec![("CONDW", "예외경우".to_string()), ("N", "예외경우".to_string())]
+    );
+    assert_eq!(
+        compute_tags("사고경우는"),
+        vec![("CONDW", "사고경우".to_string()), ("TOP", "사고경우".to_string())]
+    );
+    assert_eq!(
+        compute_tags("사고경우에"),
+        vec![("CONDW", "사고경우".to_string()), ("DAT", "사고경우".to_string())]
+    );
+    assert_eq!(
+        compute_tags("사고경우에는"),
+        vec![
+            ("CONDW", "사고경우".to_string()),
+            ("DAT", "사고경우".to_string()),
+            ("TOP", "사고경우에".to_string()),
+        ]
+    );
+    assert_eq!(
+        compute_tags("그때에는"),
+        vec![
+            ("CONDW", "그때".to_string()),
+            ("DAT", "그때".to_string()),
+            ("TOP", "그때에".to_string()),
+        ]
+    );
+
+    // 2) 음성 대조: 관형형 용언 어미가 결합된 조건어(신청한경우에는, 필요할경우, 해당하는경우에, 인정된경우)는 CONDW 단독 유지
+    for (word, stem) in [
+        ("신청한경우에는", "신청한경우"),
+        ("필요할경우", "필요할경우"),
+        ("해당하는경우에", "해당하는경우"),
+        ("인정된경우", "인정된경우"),
+        ("신청한때에는", "신청한때"),
+    ] {
+        assert_eq!(compute_tags(word), vec![("CONDW", stem.to_string())], "{word}");
+    }
+
+    // 3) 산술 다어절 한국어 명사구 변수 계약(가 나+1 허용 vs 영문 단일 글자·숫자 혼합 A B+1·100 가+1 layout 거부)
+    let (ok_ko_var, why_ko_var) = karith::parse_expr("가 나+1", &[], false);
+    assert_eq!(why_ko_var, None);
+    assert_eq!(
+        ok_ko_var,
+        Some(V::List(vec![
+            V::s("add"),
+            V::List(vec![V::s("var"), V::s("가 나")]),
+            V::List(vec![V::s("num"), V::i(1), V::i(1), V::s("")]),
+        ]))
+    );
+    assert_eq!(karith::parse_expr("A B+1", &[], false).1.as_deref(), Some("layout"));
+    assert_eq!(karith::parse_expr("100 가+1", &[], false).1.as_deref(), Some("layout"));
+
+    // 4) 다열 표(│ A │ B │) vs 1열 계산식 상자(has_table / formulas) 구분 계약
+    let table_box = "┌───┬───┐\n│ 항목 │ 금액 = A + B │\n└───┴───┘";
+    assert!(karith::has_table(table_box));
+    assert!(karith::formulas(table_box).is_empty());
+
+    let formula_box = "┌───────────┐\n│ 금액 = A + B │\n└───────────┘";
+    assert!(!karith::has_table(formula_box));
+    assert_eq!(karith::formulas(formula_box).len(), 1);
+}

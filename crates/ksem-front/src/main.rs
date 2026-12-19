@@ -75,7 +75,12 @@ fn args_utf8() -> Result<Vec<String>, String> {
     for a in std::env::args_os().skip(1) {
         match a.into_string() {
             Ok(s) => out.push(s),
-            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+            Err(os) => {
+                return Err(format!(
+                    "인자가 UTF-8 이 아닙니다: {}",
+                    os.to_string_lossy()
+                ))
+            }
         }
     }
     Ok(out)
@@ -84,9 +89,7 @@ fn args_utf8() -> Result<Vec<String>, String> {
 fn parse_jobs_value(v: &str) -> usize {
     match v.parse::<usize>() {
         Ok(n) if n > 0 && n <= MAX_JOBS => n,
-        Ok(n) if n > MAX_JOBS => {
-            usage_error(&format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {n}"))
-        }
+        Ok(n) if n > MAX_JOBS => usage_error(&format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {n}")),
         _ => usage_error(&format!(
             "잘못된 --jobs 값: {v} (1..={MAX_JOBS} 정수 N 필요)"
         )),
@@ -222,7 +225,10 @@ impl AtomicFileSink {
         let tmp = self.tmp_path.take().expect("tmp_path active");
         if let Err(e) = std::fs::rename(&tmp, &self.dst_path) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("출력 원자 교체 실패 ({}): {e}", self.dst_path.display()));
+            return Err(format!(
+                "출력 원자 교체 실패 ({}): {e}",
+                self.dst_path.display()
+            ));
         }
         // rename 내구성: 부모 디렉터리의 디렉터리 항목 변경도 fsync 한다 (unix 한정, INV-07).
         #[cfg(unix)]
@@ -268,8 +274,9 @@ fn open_input_reader(input_opt: Option<&str>) -> Box<dyn BufRead> {
             if path.is_dir() {
                 data_error(format!("입력 경로 {}: 디렉터리입니다", path.display()));
             }
-            let f = File::open(path)
-                .unwrap_or_else(|e| data_error(format!("입력 열기 실패 ({}): {e}", path.display())));
+            let f = File::open(path).unwrap_or_else(|e| {
+                data_error(format!("입력 열기 실패 ({}): {e}", path.display()))
+            });
             Box::new(BufReader::new(f))
         }
     }
@@ -354,13 +361,9 @@ fn run_sentence_ir(args: &[String]) {
         Some(out_p) => {
             let mut sink =
                 AtomicFileSink::create(Path::new(out_p)).unwrap_or_else(|e| data_error(e));
-            if let Err(e) = emit_sentence_ir_stream(
-                reader,
-                sink.writer_mut(),
-                prod,
-                jobs_n,
-                require_all_parsed,
-            ) {
+            if let Err(e) =
+                emit_sentence_ir_stream(reader, sink.writer_mut(), prod, jobs_n, require_all_parsed)
+            {
                 drop(sink);
                 data_error(e);
             }
@@ -543,7 +546,10 @@ fn run_legacy_streaming(args: &[String]) {
                 .collect()
         });
         for r in res {
-            if let Err(e) = out.write_all(r.as_bytes()).and_then(|_| out.write_all(b"\n")) {
+            if let Err(e) = out
+                .write_all(r.as_bytes())
+                .and_then(|_| out.write_all(b"\n"))
+            {
                 eprintln!("ksem-front: 표준출력 쓰기 실패: {e}");
                 std::process::exit(1);
             }
@@ -560,11 +566,63 @@ fn run_legacy_streaming(args: &[String]) {
     }
 }
 
+fn cache_sig_json() -> String {
+    serde_json::json!({
+        "schema": 1,
+        "binary": "ksem-front",
+        "bin_hash": env!("KSEM_FRONT_CODE_SEM_HASH"),
+        "sub_hashes": {
+            "builtin_kb_terms": env!("KSEM_FRONT_SUB_BUILTIN_KB_TERMS_HASH"),
+            "earley_cfg": env!("KSEM_FRONT_SUB_EARLEY_CFG_HASH"),
+            "eval_ir": env!("KSEM_FRONT_SUB_EVAL_IR_HASH"),
+            "lex_pred": env!("KSEM_FRONT_SUB_LEX_PRED_HASH"),
+            "norm_rules": env!("KSEM_FRONT_SUB_NORM_RULES_HASH"),
+            "tagger": env!("KSEM_FRONT_SUB_TAGGER_HASH"),
+        }
+    })
+    .to_string()
+}
+
 fn main() {
     let args = args_utf8().unwrap_or_else(|msg| usage_error(&msg));
     match args.first().map(String::as_str) {
+        Some("--cache-sig") => {
+            if args.len() != 1 {
+                usage_error("--cache-sig 는 추가 인자를 받지 않습니다");
+            }
+            println!("{}", cache_sig_json());
+        }
         Some("sentence-ir") => run_sentence_ir(&args[1..]),
         Some("verify-ir") => run_verify_ir(&args[1..]),
         _ => run_legacy_streaming(&args),
+    }
+}
+
+#[cfg(test)]
+mod cache_sig_tests {
+    use super::*;
+
+    #[test]
+    fn inv10_ksem_front_cache_sig_json_schema_and_subhashes() {
+        let v: serde_json::Value =
+            serde_json::from_str(&cache_sig_json()).expect("valid cache-sig json");
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["binary"], "ksem-front");
+        assert!(v["bin_hash"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("KSEM_ALL_"));
+        let subs = v["sub_hashes"].as_object().expect("sub_hashes object");
+        for key in [
+            "lex_pred",
+            "tagger",
+            "earley_cfg",
+            "eval_ir",
+            "norm_rules",
+            "builtin_kb_terms",
+        ] {
+            let h = subs.get(key).and_then(|x| x.as_str()).unwrap_or("");
+            assert!(h.len() > 16, "missing or short sub_hash for {key}: {h}");
+        }
     }
 }

@@ -76,16 +76,456 @@ fn verify_sig(ns: &str, k: &str, raw: &str) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(m))
 }
 
-/// 형태소 층·문법 층 이름공간.
-/// 형태소 층(`rm`)은 `// ── CYK` 앞쪽(단위 변환)과 `kiwi.rs`를 해시해 문법만 바뀌면 재사용한다.
-/// 문법 층(`rg`)은 앞쪽의 `MAX_READINGS`·`Ir`·`K`·`np_key` 변경도 놓치지 않도록 `np.rs` 전체를 해시한다.
-fn namespaces_for_src(model_path: &str, kiwi_src: &str, np_src: &str) -> (String, String) {
+/// Rust 소스에서 주석·비의미 공백·`#[cfg(test)]`/`#[cfg(all(test, ...))]` 아이템을 토큰 단위로 제거하고,
+/// 모든 토큰 경계를 단일 공백으로 분리해 정규화한다 (`INV-06`, #20).
+/// 미종료 주석·리터럴·괄호 불일치 시 절단 없이 원문 바이트(`RAW\0...`)로 폴백한다.
+fn strip_rust_for_hash(src: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tok<'a> {
+        Ident(&'a str),
+        Punct(&'a str),
+        Literal(&'a str),
+    }
+    impl<'a> Tok<'a> {
+        fn as_str(self) -> &'a str {
+            match self {
+                Tok::Ident(s) | Tok::Punct(s) | Tok::Literal(s) => s,
+            }
+        }
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let prev_is_ident_byte = |bytes: &[u8], i: usize| -> bool {
+        if i == 0 {
+            return false;
+        }
+        let b = bytes[i - 1];
+        b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    };
+    fn match_raw_str(bytes: &[u8], i: usize) -> Result<Option<usize>, ()> {
+        let mut j = i;
+        if bytes[j] == b'b' || bytes[j] == b'c' {
+            j += 1;
+            if j >= bytes.len() {
+                return Ok(None);
+            }
+        }
+        if bytes[j] != b'r' {
+            return Ok(None);
+        }
+        j += 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            return Ok(None);
+        }
+        j += 1;
+        while j < bytes.len() {
+            if bytes[j] == b'"' {
+                let mut ok = true;
+                for k in 0..hashes {
+                    if j + 1 + k >= bytes.len() || bytes[j + 1 + k] != b'#' {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Ok(Some(j + 1 + hashes));
+                }
+            }
+            j += 1;
+        }
+        Err(())
+    }
+    fn match_char_lit(bytes: &[u8], i: usize) -> Option<usize> {
+        if i + 2 >= bytes.len() {
+            return None;
+        }
+        if bytes[i + 1] == b'\\' {
+            let mut j = i + 2;
+            while j < bytes.len() && j <= i + 16 {
+                if bytes[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                    return None;
+                }
+                j += 1;
+            }
+            None
+        } else {
+            let s = std::str::from_utf8(&bytes[i + 1..]).ok()?;
+            let ch = s.chars().next()?;
+            if ch == '\'' || ch == '\n' || ch == '\r' {
+                return None;
+            }
+            let after = i + 1 + ch.len_utf8();
+            (after < bytes.len() && bytes[after] == b'\'').then_some(after + 1)
+        }
+    }
+
+    let lex = || -> Result<Vec<Tok<'_>>, ()> {
+        let s = src.strip_prefix('\u{feff}').unwrap_or(src);
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1i32;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err(());
+                }
+                continue;
+            }
+            if !prev_is_ident_byte(bytes, i) {
+                if let Some(end) = match_raw_str(bytes, i)? {
+                    out.push(Tok::Literal(&s[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
+            if !prev_is_ident_byte(bytes, i)
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'\''
+            {
+                let end = match_char_lit(bytes, i + 1).ok_or(())?;
+                out.push(Tok::Literal(&s[i..end]));
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'"'
+                || (!prev_is_ident_byte(bytes, i)
+                    && (bytes[i] == b'b' || bytes[i] == b'c')
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'"')
+            {
+                let start = i;
+                if bytes[i] != b'"' {
+                    i += 1;
+                }
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i >= bytes.len() {
+                            return Err(());
+                        }
+                        let ch = s[i..].chars().next().ok_or(())?;
+                        i += ch.len_utf8();
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let ch = s[i..].chars().next().ok_or(())?;
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(());
+                }
+                out.push(Tok::Literal(&s[start..i]));
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if let Some(end) = match_char_lit(bytes, i) {
+                    out.push(Tok::Literal(&s[i..end]));
+                    i = end;
+                    continue;
+                }
+                if let Some(ch) = s[i + 1..].chars().next() {
+                    if ch.is_alphabetic() || ch == '_' {
+                        let mut j = i + 1 + ch.len_utf8();
+                        while j < bytes.len() {
+                            let c = s[j..].chars().next().unwrap();
+                            if is_ident_char(c) {
+                                j += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push(Tok::Literal(&s[i..j]));
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push(Tok::Punct("'"));
+                i += 1;
+                continue;
+            }
+            let ch = s[i..].chars().next().ok_or(())?;
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            if is_ident_char(ch) {
+                let start = i;
+                i += ch.len_utf8();
+                while i < bytes.len() {
+                    let c = s[i..].chars().next().unwrap();
+                    if is_ident_char(c) {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(Tok::Ident(&s[start..i]));
+                continue;
+            }
+            let rem = &s[i..];
+            let multi = [
+                "<<=", ">>=", "..=", "...", "&&", "||", "<<", ">>", "<=", ">=", "==", "!=", "->",
+                "=>", "::", "..", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+            ];
+            if let Some(op) = multi.into_iter().find(|op| rem.starts_with(op)) {
+                out.push(Tok::Punct(op));
+                i += op.len();
+            } else {
+                let len = ch.len_utf8();
+                out.push(Tok::Punct(&s[i..i + len]));
+                i += len;
+            }
+        }
+        Ok(out)
+    };
+
+    fn filter<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
+        let match_outer = |idx: usize| -> Result<Option<usize>, ()> {
+            if idx + 2 >= tokens.len()
+                || tokens[idx] != Tok::Punct("#")
+                || tokens[idx + 1] != Tok::Punct("[")
+            {
+                return Ok(None);
+            }
+            let mut d = 0i32;
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                match tokens[j] {
+                    Tok::Punct("[") => d += 1,
+                    Tok::Punct("]") => {
+                        d -= 1;
+                        if d == 0 {
+                            return Ok(Some(j + 1));
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            Err(())
+        };
+        let is_test_cfg = |inner: &[Tok<'_>]| -> bool {
+            if inner.len() < 4
+                || inner[0] != Tok::Ident("cfg")
+                || inner[1] != Tok::Punct("(")
+                || inner[inner.len() - 1] != Tok::Punct(")")
+            {
+                return false;
+            }
+            let args = &inner[2..inner.len() - 1];
+            if args == [Tok::Ident("test")] {
+                return true;
+            }
+            if args.len() >= 4
+                && args[0] == Tok::Ident("all")
+                && args[1] == Tok::Punct("(")
+                && args[args.len() - 1] == Tok::Punct(")")
+            {
+                let mut depth = 0i32;
+                for sl in args[2..args.len() - 1].split(|t| match t {
+                    Tok::Punct("(") => {
+                        depth += 1;
+                        false
+                    }
+                    Tok::Punct(")") => {
+                        depth -= 1;
+                        false
+                    }
+                    Tok::Punct(",") if depth == 0 => true,
+                    _ => false,
+                }) {
+                    if sl == [Tok::Ident("test")] {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if let Some(attr_end) = match_outer(i)? {
+                if is_test_cfg(&tokens[i + 2..attr_end - 1]) {
+                    let mut j = attr_end;
+                    while let Some(next_end) = match_outer(j)? {
+                        j = next_end;
+                    }
+                    if j < tokens.len() && tokens[j] == Tok::Ident("pub") {
+                        j += 1;
+                        if j < tokens.len() && tokens[j] == Tok::Punct("(") {
+                            let mut d = 0i32;
+                            while j < tokens.len() {
+                                match tokens[j] {
+                                    Tok::Punct("(") => d += 1,
+                                    Tok::Punct(")") => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            j += 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                        }
+                    }
+                    while j < tokens.len() {
+                        match tokens[j] {
+                            Tok::Ident("default") | Tok::Ident("async") | Tok::Ident("unsafe") => {
+                                j += 1
+                            }
+                            Tok::Ident("extern") => {
+                                j += 1;
+                                if j < tokens.len() && matches!(tokens[j], Tok::Literal(_)) {
+                                    j += 1;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if j >= tokens.len() {
+                        return Err(());
+                    }
+                    let must_semi = match tokens[j] {
+                        Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") => true,
+                        Tok::Ident("const") => !matches!(
+                            tokens.get(j + 1).copied(),
+                            Some(Tok::Ident("fn"))
+                                | Some(Tok::Ident("unsafe"))
+                                | Some(Tok::Ident("async"))
+                                | Some(Tok::Ident("extern"))
+                        ),
+                        _ => false,
+                    };
+                    let is_macro = tokens[j] == Tok::Ident("macro_rules");
+                    let (mut p, mut b, mut c) = (0i32, 0i32, 0i32);
+                    let mut k = j;
+                    let mut done = None;
+                    while k < tokens.len() {
+                        match tokens[k] {
+                            Tok::Punct("(") => p += 1,
+                            Tok::Punct(")") => {
+                                p -= 1;
+                                if p < 0 {
+                                    return Err(());
+                                }
+                            }
+                            Tok::Punct("[") => b += 1,
+                            Tok::Punct("]") => {
+                                b -= 1;
+                                if b < 0 {
+                                    return Err(());
+                                }
+                            }
+                            Tok::Punct("{") => c += 1,
+                            Tok::Punct("}") => {
+                                c -= 1;
+                                if c < 0 {
+                                    return Err(());
+                                }
+                                if !must_semi && c == 0 && p == 0 && b == 0 {
+                                    done = Some(
+                                        if is_macro && tokens.get(k + 1) == Some(&Tok::Punct(";")) {
+                                            k + 2
+                                        } else {
+                                            k + 1
+                                        },
+                                    );
+                                    break;
+                                }
+                            }
+                            Tok::Punct(";") if p == 0 && b == 0 && c == 0 => {
+                                done = Some(k + 1);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    i = done.ok_or(())?;
+                    continue;
+                }
+            }
+            out.push(tokens[i]);
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    let Ok(tokens) = lex() else {
+        return format!("RAW\0{src}");
+    };
+    let Ok(filtered) = filter(&tokens) else {
+        return format!("RAW\0{src}");
+    };
+    let mut out = String::with_capacity(src.len());
+    for (idx, tok) in filtered.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok.as_str());
+    }
+    out
+}
+
+/// 형태소 층·문법 층 이름공간 (#20).
+/// - 주석·공백·`#[cfg(test)]` 변경이 캐시를 깨지 않도록 정규화 해시 사용
+/// - `libkiwi_sha`가 주어지면 `rm`에 동적 라이브러리 내용 SHA-256을 포함
+#[cfg(test)]
+fn namespaces_for_src(model_fp: &str, kiwi_src: &str, np_src: &str) -> (String, String) {
+    namespaces_for_src_with_lib(model_fp, "", kiwi_src, np_src)
+}
+
+fn namespaces_for_src_with_lib(
+    model_fp: &str,
+    libkiwi_sha: &str,
+    kiwi_src: &str,
+    np_src: &str,
+) -> (String, String) {
     let morph_src = match np_src.split_once("// ── CYK") {
         Some((a, _)) => a,
         None => np_src,
     };
-    let morph = sha_full(&["rmorph", KIWI_LIB_VERSION, model_path, kiwi_src, morph_src]);
-    let gram = sha_full(&["rgram", np_src]);
+    let kiwi_norm = strip_rust_for_hash(kiwi_src);
+    let morph_norm = strip_rust_for_hash(morph_src);
+    let np_norm = strip_rust_for_hash(np_src);
+    let morph = sha_full(&["rmorph", KIWI_LIB_VERSION, libkiwi_sha, model_fp, &kiwi_norm, &morph_norm]);
+    let gram = sha_full(&["rgram", &np_norm]);
     (format!("rm{morph}"), format!("rg{gram}"))
 }
 
@@ -265,15 +705,16 @@ fn file_mtime(md: &std::fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
+/// 모델 지문은 절대 경로와 mtime 을 배제하고 상대 구조·바이트 길이·내용 SHA-256 만 반영한다 (#20).
+/// 폴더 이동이나 `touch` 만으로 SQLite 형태소 캐시 이름공간(`rm`)이 깨지지 않게 한다.
 fn model_fingerprint(model_path: &str) -> String {
     let p = Path::new(model_path);
     let Ok(md) = std::fs::metadata(p) else {
-        return model_path.to_string();
+        return format!("missing_model:{}", sha_full(&["missing_model", model_path]));
     };
     if md.is_file() {
-        let mtime = file_mtime(&md);
         let digest = digest_or_unique_err(p);
-        return format!("{model_path}:f:{}:{mtime}:{digest}", md.len());
+        return format!("f:{}:{digest}", md.len());
     }
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -282,19 +723,52 @@ fn model_fingerprint(model_path: &str) -> String {
     }
     collect_model_entries(p, p, 0, &mut entries, &mut seen);
     if entries.is_empty() {
-        return model_path.to_string();
+        return format!("empty_model:{}", sha_full(&["empty_model", model_path]));
     }
-    entries.sort();
-    let mut fp = format!("{model_path}:d");
-    for (n, len, mt, dg) in entries {
-        fp.push_str(&format!("|{n}:{len}:{mt}:{dg}"));
+    entries.sort_by(|a, b| (&a.0, a.1, &a.3).cmp(&(&b.0, b.1, &b.3)));
+    let mut fp = String::from("d");
+    for (n, len, _mt, dg) in entries {
+        fp.push_str(&format!("|{n}:{len}:{dg}"));
     }
     fp
 }
 
 pub fn namespaces(model_path: &str) -> (String, String) {
+    namespaces_with_lib(model_path, None)
+}
+
+fn resolve_and_hash_libkiwi(lib_path: &Path) -> String {
+    if let Ok(h) = hash_file_sha16(lib_path) {
+        return h;
+    }
+    // 시스템 동적 로더 검색 경로(LD_LIBRARY_PATH / PATH)에 있는 단독 파일명인 경우 탐색해 해싱한다.
+    if lib_path.components().count() == 1 {
+        for var in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH"] {
+            if let Some(paths) = std::env::var_os(var) {
+                for dir in std::env::split_paths(&paths) {
+                    let cand = dir.join(lib_path);
+                    if let Ok(h) = hash_file_sha16(&cand) {
+                        return h;
+                    }
+                }
+            }
+        }
+    }
+    // 지정된 라이브러리 해싱 실패 시 미지정(None -> "")과 절대 동일해지지 않도록 구분 센티널을 부여한다.
+    format!(
+        "unreadable_lib:{}",
+        sha_full(&["unreadable_lib", &lib_path.to_string_lossy()])
+    )
+}
+
+/// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산한다 (#20).
+pub fn namespaces_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> (String, String) {
     let fp = model_fingerprint(model_path);
-    namespaces_for_src(&fp, include_str!("kiwi.rs"), include_str!("np.rs"))
+    let lib_sha = match libkiwi_path {
+        Some(p) => resolve_and_hash_libkiwi(p),
+        None => String::new(),
+    };
+    namespaces_for_src_with_lib(&fp, &lib_sha, include_str!("kiwi.rs"), include_str!("np.rs"))
 }
 
 /// `KLAW_KNP_CACHE` 의 끄는 값인가. 대소문자를 가리지 않는다(#903: `false` 가 상대 경로 `false` 가 됐다).
@@ -369,6 +843,14 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path, model_path: &str) -> Result<Store, String> {
+        Self::open_with_lib(path, model_path, None)
+    }
+
+    pub fn open_with_lib(
+        path: &Path,
+        model_path: &str,
+        libkiwi_path: Option<&Path>,
+    ) -> Result<Store, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -388,7 +870,7 @@ impl Store {
              ) WITHOUT ROWID;",
         )
         .map_err(|e| e.to_string())?;
-        let (ns_morph, ns_gram) = namespaces(model_path);
+        let (ns_morph, ns_gram) = namespaces_with_lib(model_path, libkiwi_path);
         let mut st = Store {
             conn,
             ns_morph,
@@ -411,8 +893,15 @@ impl Store {
     }
 
     pub fn open_default(model_path: &str) -> Option<Store> {
+        Self::open_default_with_lib(model_path, None)
+    }
+
+    pub fn open_default_with_lib(
+        model_path: &str,
+        libkiwi_path: Option<&Path>,
+    ) -> Option<Store> {
         let path = default_store_path()?;
-        match Store::open(&path, model_path) {
+        match Store::open_with_lib(&path, model_path, libkiwi_path) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("[주의] 명사구 캐시를 열 수 없어 캐시 없이 계산합니다: {e}");
@@ -918,7 +1407,7 @@ mod tests {
         assert_ne!(g0, g1, "MAX_READINGS 변경은 문법 층 이름공간을 바꿔야 함");
         assert_ne!(m0, m1);
 
-        let np_cyk_changed = format!("{np_src}\n// cyk-only change\n");
+        let np_cyk_changed = np_src.replacen("// ── CYK", "// ── CYK\nconst _CYK_ONLY_CHANGE: usize = 1;", 1);
         let (m2, g2) = namespaces_for_src("m", kiwi_src, &np_cyk_changed);
         assert_eq!(m0, m2, "CYK 뒤쪽 변경은 형태소 층 이름공간을 유지해야 함");
         assert_ne!(g0, g2, "CYK 뒤쪽 변경은 문법 층 이름공간을 바꿔야 함");
@@ -1470,7 +1959,6 @@ mod fix815_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn off_tokens_and_partial_stale_trim_and_unreadable_fingerprint_non_collision() {
         // 1) KLAW_KNP_CACHE 끔 토큰 대소문자 무시 확인 vs 일반 경로 보존
@@ -1528,6 +2016,140 @@ mod fix815_tests {
         assert!(d1.starts_with("io_err:") && d2.starts_with("io_err:"));
         assert_ne!(d1, d2, "읽지 못한 파일 지문이 동일 값으로 고정되어 충돌합니다");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_positive_libkiwi_bytes_and_grammar_tokens_change_namespaces() {
+        let dir = tmpdir("inv10_pos");
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("dict.bin"), b"kiwi-model-v1").unwrap();
+        let lib = dir.join("libkiwi.so");
+        std::fs::write(&lib, b"libkiwi-bytes-v1").unwrap();
+
+        let (m1, np1) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
+        std::fs::write(&lib, b"libkiwi-bytes-v2").unwrap();
+        let (m2, np2) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
+        assert_ne!(m1, m2, "libkiwi 바이트 변경 시 morph 네임스페이스가 바뀌어야 합니다");
+        assert_eq!(np1, np2, "libkiwi 바이트 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
+
+        let (km1, knp1) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 1 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }");
+        let (km2, knp2) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 2 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 1 }");
+        let (km3, knp3) = namespaces_for_src_with_lib("fp", "lib", "fn kiwi() { 1 }", "fn pre() { 1 }\n// ── CYK\nfn np() { 2 }");
+        assert_ne!(km1, km2, "kiwi.rs 토큰 변경 시 morph 네임스페이스가 바뀌어야 합니다");
+        assert_eq!(knp1, knp2, "kiwi.rs 토큰 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
+        assert_eq!(km1, km3, "CYK 구간 np.rs 토큰 변경만으로 morph 네임스페이스가 바뀌면 안 됩니다");
+        assert_ne!(knp1, knp3, "np.rs 토큰 변경 시 np 네임스페이스가 바뀌어야 합니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_negative_comments_tests_and_model_move_touch_preserve_namespaces() {
+        let dir = tmpdir("inv10_neg");
+        let model_a = dir.join("model_a");
+        let model_b = dir.join("model_b");
+        std::fs::create_dir_all(&model_a).unwrap();
+        std::fs::create_dir_all(&model_b).unwrap();
+        std::fs::write(model_a.join("dict.bin"), b"same-model").unwrap();
+        std::fs::write(model_b.join("dict.bin"), b"same-model").unwrap();
+        let lib = dir.join("libkiwi.so");
+        std::fs::write(&lib, b"same-lib").unwrap();
+
+        let (m_a, np_a) = namespaces_with_lib(model_a.to_str().unwrap(), Some(&lib));
+        let (m_b, np_b) = namespaces_with_lib(model_b.to_str().unwrap(), Some(&lib));
+        assert_eq!(m_a, m_b, "모델 절대 경로가 달라도 내용이 같으면 morph 네임스페이스가 같아야 합니다");
+        assert_eq!(np_a, np_b, "모델 절대 경로가 달라도 내용이 같으면 np 네임스페이스가 같아야 합니다");
+
+        // 주석·테스트·비유의미 공백 변경은 정규화되어 동일 네임스페이스를 유지해야 합니다.
+        let src_a = "fn f(a: u32) -> u32 {\n  // comment\n  a + 1\n}\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }";
+        let src_b = "fn f(a:u32)->u32{ /* nested /* block */ */ a+1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }";
+        let (km1, knp1) = namespaces_for_src_with_lib("fp", "lib", src_a, src_a);
+        let (km2, knp2) = namespaces_for_src_with_lib("fp", "lib", src_b, src_b);
+        assert_eq!(km1, km2, "주석/테스트/공백 변경으로 morph 네임스페이스가 바뀌면 안 됩니다");
+        assert_eq!(knp1, knp2, "주석/테스트/공백 변경으로 np 네임스페이스가 바뀌면 안 됩니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage0_repro_knp_underinvalidation_counterexamples() {
+        // 반례 1: 구두점 토큰 경계 접힘 (`a && b` vs `a & &b`)
+        assert_ne!(
+            strip_rust_for_hash("fn f() { let _ = a && b; }"),
+            strip_rust_for_hash("fn f() { let _ = a & &b; }"),
+            "서로 다른 연산자 토큰(`&&` vs `& &`)이 같은 정규형으로 접히면 안 됩니다"
+        );
+
+        // 반례 2: 파일 중간 `#[cfg(test)]` 아이템 뒤 프로덕션 코드 절단 금지
+        let mid_v1 = "#[cfg(test)]\nfn helper() {}\npub fn prod() -> u32 { 1 }";
+        let mid_v2 = "#[cfg(test)]\nfn helper() {}\npub fn prod() -> u32 { 2 }";
+        assert_ne!(
+            strip_rust_for_hash(mid_v1),
+            strip_rust_for_hash(mid_v2),
+            "#[cfg(test)] 헬퍼 뒤 프로덕션 코드 변경이 해시에서 잘리면 안 됩니다"
+        );
+
+        // 반례 3: 원시 문자열(r#"..."#) 내부 따옴표·주석 마커 뒤 프로덕션 코드 증발 금지
+        let raw_v1 = "fn f() -> u32 { let _s = r#\"x \" // c\"#; 1 }";
+        let raw_v2 = "fn f() -> u32 { let _s = r#\"x \" // c\"#; 2 }";
+        assert_ne!(
+            strip_rust_for_hash(raw_v1),
+            strip_rust_for_hash(raw_v2),
+            "raw string 뒤 프로덕션 토큰 변경이 주석으로 삼켜지면 안 됩니다"
+        );
+
+        // 반례 4: 지정된 libkiwi 경로 읽기 실패가 미지정(None)과 동일한 빈 해시로 침묵 폴백되면 안 됨
+        let dir = tmpdir("stage0_missing_lib");
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("dict.bin"), b"kiwi-model").unwrap();
+        let missing_lib = dir.join("missing_libkiwi.so");
+        let (m_none, _) = namespaces_with_lib(model.to_str().unwrap(), None);
+        let (m_missing, _) = namespaces_with_lib(model.to_str().unwrap(), Some(&missing_lib));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(
+            m_none, m_missing,
+            "libkiwi 읽기 실패가 None 과 동일한 네임스페이스로 침묵 폴백되면 안 됩니다"
+        );
+    }
+
+    #[test]
+    fn inv10_store_open_with_lib_isolates_morph_cache_on_libkiwi_byte_change() {
+        let dir = tmpdir("store_open_lib");
+        let db = dir.join("knp.sqlite");
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("dict.bin"), b"kiwi-model-v1").unwrap();
+        let lib_a = dir.join("lib_a");
+        let lib_b = dir.join("lib_b");
+        std::fs::create_dir_all(&lib_a).unwrap();
+        std::fs::create_dir_all(&lib_b).unwrap();
+        let lib_file_a = lib_a.join("libkiwi.so");
+        let lib_file_b = lib_b.join("libkiwi.so");
+        std::fs::write(&lib_file_a, b"libkiwi-binary-v1").unwrap();
+        std::fs::write(&lib_file_b, b"libkiwi-binary-v1").unwrap();
+
+        let mut st1 = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
+        st1.put_morph("법령", 0, "Q1", &Some(vec![(K::N, "법령".to_string())]));
+        st1.flush().unwrap();
+        let ns1 = st1.ns_morph.clone();
+        drop(st1);
+
+        // 음성 대조: 다른 경로라도 동일 libkiwi 바이트면 같은 ns_morph 로 적중해야 함
+        let mut st_same = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_b)).unwrap();
+        assert_eq!(st_same.ns_morph, ns1);
+        assert!(st_same.get_morph("법령", 0, "Q1").is_some());
+        drop(st_same);
+
+        // 양성 대조: libkiwi 바이너리 바이트가 바뀌면 Store::open_with_lib 의 ns_morph 가 바뀌어 옛 캐시가 미스되어야 함
+        std::fs::write(&lib_file_a, b"libkiwi-binary-v2").unwrap();
+        let mut st2 = Store::open_with_lib(&db, model.to_str().unwrap(), Some(&lib_file_a)).unwrap();
+        assert_ne!(st2.ns_morph, ns1, "Store::open_with_lib must update ns_morph on libkiwi byte edit");
+        assert!(
+            st2.get_morph("법령", 0, "Q1").is_none(),
+            "old morph cache entry must miss after libkiwi binary replacement"
+        );
+        drop(st2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
