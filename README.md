@@ -6,10 +6,10 @@
 
 | 크레이트 | 역할 |
 |---|---|
-| `crates/ksem-earley` | `ksem` 문장 문법의 Earley 인식기 및 공유 포리스트 |
-| `crates/ksem-front` | 문장층 앞단(`clean`·`split`·렉서·격자 태거·문법·K-최선 의미·IR), `klaw.spec.v1.sentence_ir` 단위 보존 방출·검증(`sentence-ir`, `verify-ir`) 및 `ksem-front` CLI |
-| `crates/klaw-knp` | 명사구 층(`libkiwi` 0.25.0 동적 적재 + CYK + SQLite 캐시) 및 `klaw-knp` CLI |
-| `crates/klaw-kb` | 국가법령정보센터 법령정보 지식베이스 용어·연계 수집, 게이트, 규칙표 생성 도구 |
+| [`crates/ksem-earley`](crates/ksem-earley/README.md) | `ksem` 문장 문법의 Earley 인식기, 공유 포리스트(DAG) 및 Lean 인증서 직렬화 |
+| [`crates/ksem-front`](crates/ksem-front/README.md) | 문장층 앞단(`clean`·`split`·렉서·격자 태거·문법·K-최선 의미·IR), `klaw.spec.v1.sentence_ir` 단위 보존 방출·검증(`sentence-ir`, `verify-ir`) 및 `ksem-front` CLI |
+| [`crates/klaw-knp`](crates/klaw-knp/README.md) | 명사구 층(`libkiwi` 0.25.0 동적 적재 + CYK + SQLite 캐시) 및 `klaw-knp` CLI |
+| [`crates/klaw-kb`](crates/klaw-kb/README.md) | 국가법령정보센터 법령정보 지식베이스 용어·연계 수집, 게이트, 규칙표 생성 도구 |
 
 ## 요구 사항
 

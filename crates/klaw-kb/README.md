@@ -14,7 +14,8 @@
 
 ```sh
 export KLAW_OC="<발급받은_인증키>"
-rust/target/release/klaw-kb fetch \
+cargo build --locked --release -p klaw-kb
+target/release/klaw-kb fetch \
   --cache /경로/kb-terms-cache \
   --from-build /경로/build_out \
   --targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt \
@@ -39,7 +40,7 @@ rust/target/release/klaw-kb fetch \
 ### 2. `gate` — 결정적 검증 게이트 및 규칙 표 생성
 
 ```sh
-rust/target/release/klaw-kb gate \
+target/release/klaw-kb gate \
   --cache /경로/kb-terms-cache \
   --build /경로/build_out \
   --work /tmp/klaw-kb-work \
@@ -57,7 +58,7 @@ rust/target/release/klaw-kb gate \
 ### 3. `inspect` — 단건 변환·재파싱 추적
 
 ```sh
-rust/target/release/klaw-kb inspect \
+target/release/klaw-kb inspect \
   --rules crates/ksem-front/data/kb_term_rules.json \
   --text "주식의 분할 또는 병합" \
   --item
@@ -84,6 +85,6 @@ rust/target/release/klaw-kb inspect \
 
 `ksem-front`와 `klaw-sem`은 다음 값으로 규칙 표를 제어할 수 있습니다(`crates/ksem-front/src/kterm.rs`).
 
-- 미설정 또는 빈 값: 내장 `crates/ksem-front/data/kb_term_rules.json` 사용
-- `0` / `off` / `false`: 지식베이스 재시도 비활성화
-- JSON 파일 경로: 지정한 규칙 표 파일로 런타임 오버라이드
+- 미설정 또는 빈 값(공백만 있는 값 포함): 내장 `crates/ksem-front/data/kb_term_rules.json` 사용
+- `0` / `off` / `false` / `no` / `n` / `f` / `disabled` / `disable` (앞뒤 공백 제거·대소문자 무시): 지식베이스 재시도 비활성화
+- 그 외 JSON 파일 경로(앞뒤 공백 제거): 지정한 규칙 표 파일로 런타임 오버라이드
