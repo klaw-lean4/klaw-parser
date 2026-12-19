@@ -253,9 +253,18 @@ fn has_valid_gak_right_boundary(cs: &[char], e: usize) -> bool {
     const JOSAS: &[&str] = &[
         "에서부터",
         "으로부터",
+        "에게서는",
+        "에게서도",
+        "에게서만",
         "에서는",
         "에서도",
         "에서만",
+        "께서는",
+        "께서도",
+        "께서만",
+        "한테는",
+        "한테도",
+        "한테만",
         "에게는",
         "에게서",
         "으로만",
@@ -1313,36 +1322,27 @@ fn collect_conj_ops<'a>(x: &'a Ir, out: &mut Vec<&'a str>) {
 /// GEN 표지는 IR 에 남지 않고(수식 대상만 남는다). CJ 표지는 `flat` 이 겹친 접속을 펴면서
 /// 접속 마디마다 마지막 표지 하나만 남기므로, 표지마다 단위 열에 든 개수까지만 허용한다.
 /// `A 및 B 또는 C` 에서 `또는` 이 빠지고 `및` 만 두 번 든 읽기는 이 상한에 걸린다.
-/// IR 의 dict 열쇠와 접속(`conj`/`items`) 모양이 `to_ir`·`flat` 이 만들 수 있는 꼴인지 본다.
+/// IR 의 dict 열쇠·열쇠별 값 타입·중복 열쇠가 `to_ir`·`flat` 이 만들 수 있는 꼴인지 본다.
+/// `to_ir` 는 `head`·`conj`·`verb`·`case`·`adv` 에 문자열, `det`·`rel`·`gen`·`args`·`items` 에
+/// 목록, `np` 에 dict 만 넣고 같은 dict 에 같은 열쇠를 두 번 넣지 않는다.
 fn valid_ir_shape(x: &Ir) -> bool {
     match x {
         Ir::S(_) => true,
         Ir::L(v) => v.iter().all(valid_ir_shape),
         Ir::D(m) => {
+            let mut seen: Vec<&str> = Vec::with_capacity(m.len());
             for (k, v) in m {
-                if !matches!(
-                    k.as_str(),
-                    "head"
-                        | "det"
-                        | "rel"
-                        | "gen"
-                        | "conj"
-                        | "items"
-                        | "verb"
-                        | "args"
-                        | "np"
-                        | "case"
-                        | "adv"
-                ) {
+                if seen.contains(&k.as_str()) {
                     return false;
                 }
-                if k == "conj" && !matches!(v, Ir::S(_)) {
-                    return false;
-                }
-                if k == "items" && !matches!(v, Ir::L(_)) {
-                    return false;
-                }
-                if !valid_ir_shape(v) {
+                seen.push(k.as_str());
+                let shape_ok = match k.as_str() {
+                    "head" | "conj" | "verb" | "case" | "adv" => matches!(v, Ir::S(_)),
+                    "det" | "rel" | "gen" | "args" | "items" => matches!(v, Ir::L(_)),
+                    "np" => matches!(v, Ir::D(_)),
+                    _ => false,
+                };
+                if !shape_ok || !valid_ir_shape(v) {
                     return false;
                 }
             }
@@ -2403,13 +2403,30 @@ mod fix815_tests {
 
     #[test]
     fn gak_boundaries_cover_extra_josas_and_left_units() {
-        for s in ["각호께서", "각호한테", "각호에게서", "제1호각목", "제1조의2항각호"] {
+        for s in [
+            "각호께서",
+            "각호께서는",
+            "각호께서도",
+            "각호께서만",
+            "각호한테",
+            "각호한테는",
+            "각호한테도",
+            "각호한테만",
+            "각호에게서",
+            "각호에게서는",
+            "각호에게서도",
+            "각호에게서만",
+            "제1호각목",
+            "제1조의2항각호",
+        ] {
             let (_body, refs, _pfx) = template_of(s);
             assert_eq!(refs.len(), 1, "인용 경계가 누락됨: {s}");
         }
         // 단어 내부 오탐 방지 (음성 케이스)
-        let (_body, refs, _pfx) = template_of("삼각호수에 관한 사항");
-        assert!(refs.is_empty());
+        for s in ["삼각호수에 관한 사항", "각호께서도하는 일", "각호한테도는 않다"] {
+            let (_body, refs, _pfx) = template_of(s);
+            assert!(refs.is_empty(), "오탐: {s} -> {refs:?}");
+        }
     }
 
     #[test]
@@ -2460,6 +2477,41 @@ mod fix815_tests {
         assert!(
             !readings_match_units(&units, &[bad_key]),
             "허용되지 않은 dict 열쇠는 거부해야 함"
+        );
+        let head_not_string = Ir::D(vec![(
+            "head".into(),
+            Ir::L(vec![Ir::S("갑".into()), Ir::S("을".into())]),
+        )]);
+        assert!(
+            !readings_match_units(&units, &[head_not_string]),
+            "head 가 문자열이 아닌 읽기는 거부해야 함"
+        );
+        let gen_not_list = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("gen".into(), Ir::S("을".into())),
+        ]);
+        assert!(
+            !readings_match_units(&units, &[gen_not_list]),
+            "gen 이 목록이 아닌 읽기는 거부해야 함"
+        );
+        let dup_key = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("head".into(), Ir::S("을".into())),
+        ]);
+        assert!(
+            !readings_match_units(&units, &[dup_key]),
+            "중복 dict 열쇠가 든 읽기는 거부해야 함"
+        );
+        let good_nested = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("gen".into(), Ir::L(vec![Ir::D(vec![(
+                "head".into(),
+                Ir::S("을".into()),
+            )])])),
+        ]);
+        assert!(
+            readings_match_units(&units, &[good_nested]),
+            "to_ir 꼴의 양성 대조 읽기는 수용해야 함"
         );
     }
 

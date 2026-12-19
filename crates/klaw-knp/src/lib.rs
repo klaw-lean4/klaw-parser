@@ -216,6 +216,29 @@ pub struct Analysis {
     pub res: Res,
 }
 
+/// 텍스트에서 템플릿 열쇠를 만들고, 인용이 MAX_REFS 를 넘으면 그 줄의 절단 실패 결과를 함께 돌려준다.
+/// 실행 전체를 실패시키지 않고 줄 단위 실패로 처리하기 위한 순수 경계다.
+fn key_and_limit_truncation(text: &str) -> (TKey, Vec<String>, Option<Arc<Res>>) {
+    let (body, refs, pfx) = np::template_of(text);
+    let key = TKey {
+        body,
+        n_refs: refs.len(),
+        pfx,
+    };
+    if key.n_refs > np::MAX_REFS {
+        let template = Arc::new(Res {
+            ok: false,
+            why: Some("grammar"),
+            readings: vec![],
+            heads: vec![],
+            truncated: true,
+        });
+        (key, refs, Some(template))
+    } else {
+        (key, refs, None)
+    }
+}
+
 impl Analyzer {
     pub fn new(kiwi: kiwi::Kiwi) -> Analyzer {
         Analyzer {
@@ -404,21 +427,9 @@ impl Analyzer {
 
     /// `knp.analyze(text)`
     pub fn analyze(&self, text: &str) -> Result<Analysis, String> {
-        let (body, refs, pfx) = np::template_of(text);
-        let key = TKey {
-            body,
-            n_refs: refs.len(),
-            pfx,
-        };
         // 한 줄에 인용이 MAX_REFS 를 넘으면 실행 전체를 실패시키지 않고 그 줄만 절단 실패로 돌린다.
-        if key.n_refs > np::MAX_REFS {
-            let template = Arc::new(Res {
-                ok: false,
-                why: Some("grammar"),
-                readings: vec![],
-                heads: vec![],
-                truncated: true,
-            });
+        let (key, refs, limit_truncated) = key_and_limit_truncation(text);
+        if let Some(template) = limit_truncated {
             let res = (*template).clone();
             return Ok(Analysis { key, template, res });
         }
@@ -637,6 +648,25 @@ mod fix815_tests {
         assert_eq!(m.len(), 1);
         assert!(m.get(&k1).is_none());
         assert!(m.get(&k2).is_some());
+    }
+
+    #[test]
+    fn max_refs_overflow_becomes_line_truncation_not_error() {
+        // 인용 10,001개: MAX_REFS(10,000) 초과는 오류가 아니라 그 줄의 절단 실패여야 한다.
+        let over: String = (1..=np::MAX_REFS + 1).map(|i| format!("⟦R{i}⟧ ")).collect();
+        let (key, _refs, truncated) = key_and_limit_truncation(&over);
+        assert_eq!(key.n_refs, np::MAX_REFS + 1);
+        let t = truncated.expect("MAX_REFS 초과는 절단 실패 결과여야 함");
+        assert!(!t.ok);
+        assert_eq!(t.why, Some("grammar"));
+        assert!(t.truncated);
+        assert!(t.readings.is_empty() && t.heads.is_empty());
+
+        // 양성 대조: 상한과 같은 인용 수는 절단으로 보지 않는다.
+        let at_limit: String = (1..=np::MAX_REFS).map(|i| format!("⟦R{i}⟧ ")).collect();
+        let (key_ok, _refs_ok, truncated_ok) = key_and_limit_truncation(&at_limit);
+        assert_eq!(key_ok.n_refs, np::MAX_REFS);
+        assert!(truncated_ok.is_none(), "상한 이내는 절단이 아니어야 함");
     }
 
     #[test]

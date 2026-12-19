@@ -334,7 +334,12 @@ impl Sink {
                                     dst.display()
                                 );
                             }
-                            let _ = std::fs::set_permissions(tmp, bm.permissions());
+                            if let Err(e) = std::fs::set_permissions(tmp, bm.permissions()) {
+                                eprintln!(
+                                    "[주의] 기존 파일 권한을 보존하지 못했습니다({}): {e}",
+                                    dst.display()
+                                );
+                            }
                         }
                     }
                 }
@@ -739,6 +744,27 @@ mod tests {
         s.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
         assert_eq!(std::fs::read_to_string(&planted).unwrap(), "심어 둔 파일\n", "예측 가능 이름의 파일을 덮었습니다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sink_commit_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("klaw_knp_sink_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.jsonl");
+        std::fs::write(&p, "이전 산출물\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let mut s = Sink::open(Some(&p), "out").unwrap();
+        s.write_line("새 줄").unwrap();
+        s.commit().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "기존 산출물 권한이 바뀌었습니다: {mode:o}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
