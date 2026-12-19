@@ -707,7 +707,7 @@ fn is_formula_placeholder_only(cleaned: &str) -> bool {
         let before = s;
         s = s
             .trim()
-            .trim_end_matches([':', ';', '.', ',', '。', '、'])
+            .trim_end_matches([':', '：', ';', '.', ',', '。', '、'])
             .trim();
         if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
             s = inner;
@@ -1712,6 +1712,60 @@ mod tests {
     }
 
     #[test]
+    fn item_formula_only_variants_are_skipped_and_partial_text_is_not() {
+        // 양성 대조: 괄호·콜론 변형도 `[수식]` 전용 텍스트로 스킵한다.
+        for (idx, text) in ["[수식]:", "([수식])", "([수식]):", "[수식]：", "([수식] [수식])"]
+            .into_iter()
+            .enumerate()
+        {
+            let unit = mk_unit(
+                &format!("제{}조", idx + 1),
+                Some(1),
+                Some("1"),
+                None,
+                text,
+                live_envelope(),
+            );
+            let (rows, report) = parse_ast_units(&[unit]).unwrap();
+            assert_eq!(report.units.skipped, 1, "{text}");
+            assert!(
+                matches!(
+                    &rows[0],
+                    ClauseParseResult::SkippedByEnvelope { envelope_reason, .. }
+                        if envelope_reason == "non_normative_formula_or_table"
+                ),
+                "{text}: {rows:?}"
+            );
+        }
+
+        // 음성 대조: 부분 포함 규범 텍스트와 단위 주석이 붙은 텍스트는 스킵하지 않는다.
+        for (idx, text) in [
+            "[수식]에 따라 산정한다.",
+            "다음 각 호의 [수식]",
+            "[수식] (단위: 원)",
+            "([수식]에 따라 산정한다)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let unit = mk_unit(
+                &format!("제{}조", idx + 11),
+                Some(1),
+                Some("1"),
+                None,
+                text,
+                live_envelope(),
+            );
+            let (rows, report) = parse_ast_units(&[unit]).unwrap();
+            assert_eq!(report.units.skipped, 0, "{text}");
+            assert!(
+                !matches!(rows[0], ClauseParseResult::SkippedByEnvelope { .. }),
+                "{text}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
     fn require_all_parsed_rejects_skipped_units_and_clauses() {
         let mut del_env = live_envelope();
         del_env.lifecycle = Lifecycle::Deleted;
@@ -1900,5 +1954,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn ensure_all_parsed_rejects_empty_and_formula_partial_text_is_not_skipped() {
+        // 0건 리포트는 단독 호출 시에도 거부되어야 한다.
+        let empty = SentenceIrReport {
+            units: Conservation { input: 0, ok: 0, failed: 0, skipped: 0 },
+            clauses: Conservation { input: 0, ok: 0, failed: 0, skipped: 0 },
+        };
+        assert!(matches!(ensure_all_parsed(&empty), Err(SentenceIrError::EmptyStream)));
+
+        // 부분 포함 규범 텍스트는 스킵되지 않아야 한다.
+        let u_norm = mk_unit("제1조", Some(1), Some("1"), None, "[수식]에 따라 산정한다.", live_envelope());
+        let (rows, rep) = parse_ast_units(&[u_norm]).unwrap();
+        assert_eq!(rep.units.skipped, 0);
+        assert!(!matches!(rows[0], ClauseParseResult::SkippedByEnvelope { .. }));
     }
 }
