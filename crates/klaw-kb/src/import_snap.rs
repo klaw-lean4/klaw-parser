@@ -199,8 +199,15 @@ pub fn import_snapshot_to_cache(
     write_sorted_jsonl_atomic(&store.path("article_rlt.jsonl"), &article_relations)?;
     for stale in ["queries_done.jsonl", "failed.jsonl"] {
         let p = store.path(stale);
-        if p.exists() {
-            let _ = fs::remove_file(&p);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "잔류 수집 기록을 지우지 못했습니다 ({}): {e}",
+                    p.display()
+                ));
+            }
         }
     }
     store.write_manifest()?;

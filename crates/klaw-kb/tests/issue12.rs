@@ -177,6 +177,17 @@ fn store_lock_token_load_done_strict_and_manifest_gate_reconciliation() {
     assert_eq!(terms.len(), 1);
     assert!(rels.is_empty());
 
+    // 손상된 failed.jsonl 줄은 manifest 를 다시 써 건수가 맞아도 게이트 검증이 거부해야 한다.
+    fs::write(store.path("failed.jsonl"), "{broken\n").unwrap();
+    store.write_manifest().unwrap();
+    assert!(
+        store.verify_and_read_for_gate().is_err(),
+        "손상된 failed.jsonl 줄을 침묵 통과시키면 안 됨"
+    );
+    fs::remove_file(store.path("failed.jsonl")).unwrap();
+    store.write_manifest().unwrap();
+    assert!(store.verify_and_read_for_gate().is_ok());
+
     // manifest 작성 뒤 데이터 파일이 삭제·절단되거나 손상 줄이 끼면 게이트 검증이 거부해야 한다.
     fs::write(store.path("dlytrm_rlt.jsonl"), "{broken_json\n").unwrap();
     assert!(store.verify_and_read_for_gate().is_err());
@@ -535,6 +546,39 @@ fn gate_modality_bidirectional_multiword_verdict_empty_id_and_consumer_contract(
     );
     assert_eq!(dropped_v.gain, 0);
     assert!(dropped_v.examples.is_empty());
+
+    // 규칙이 1건뿐인 표도 재검증 대상이다. 출처 문장이 읽히지 않는 단일 명사는 탈락해야 한다.
+    let mut single_table = RuleTable {
+        version: 1,
+        nouns: vec![NounRule {
+            noun: "엉터리".to_string(),
+            term_id: "2".to_string(),
+            source: "lstrmAI".to_string(),
+            src: RuleSource {
+                law: "000002".to_string(),
+                art: 2,
+                text: broken_fail.text.clone(),
+            },
+        }],
+        substitutions: Vec::new(),
+    };
+    let mut single_verdicts = vec![klaw_kb::model::GateVerdict {
+        rule: "N:엉터리".to_string(),
+        to: None,
+        ok: true,
+        why: None,
+        gain: 2,
+        examples: vec![broken_fail.text.clone()],
+    }];
+    klaw_kb::gate::reverify_combined_table(
+        &mut single_table,
+        &mut single_verdicts,
+        &[&broken_fail],
+        &[],
+        2,
+    );
+    assert!(single_table.nouns.is_empty(), "{single_table:?}");
+    assert!(!single_verdicts[0].ok);
 }
 
 #[test]
