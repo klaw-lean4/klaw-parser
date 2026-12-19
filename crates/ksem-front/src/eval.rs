@@ -56,6 +56,10 @@ impl Store {
     pub fn len(&self) -> usize {
         self.ents.len()
     }
+    /// 비어 있는지 여부.
+    pub fn is_empty(&self) -> bool {
+        self.ents.is_empty()
+    }
     pub fn new() -> Self {
         let mut s = Store::blank();
         s.cmp_cache = (0..CMP_CACHE).map(|_| std::cell::Cell::new((0, 0, 0, 0))).collect();
@@ -100,11 +104,13 @@ impl Store {
         if let Some(&i) = self.ix.find(h, |&i| matches!(ents[i as usize], Ent::Str(k) if eq(k))) {
             return i;
         }
-        let i = self.ents.len() as Vid;
-        self.ents.push(Ent::Str(self.strs.len() as u32));
+        let i = Vid::try_from(self.ents.len()).expect("Store::ents Vid(u32) 상한 초과");
+        let str_idx = u32::try_from(self.strs.len()).expect("Store::strs u32 상한 초과");
+        self.ents.push(Ent::Str(str_idx));
         let o = self.text.len();
         self.text.push_str(x);
         repr_str(&mut self.text, x);
+        let _ = u32::try_from(self.text.len()).expect("Store::text u32 바이트 상한 초과");
         let rl = self.text.len() - o - x.len();
         self.strs.push((o as u32, x.len() as u32, rl as u32));
         self.insert(h, i);
@@ -121,8 +127,11 @@ impl Store {
         if let Some(&i) = self.ix.find(h, |&i| matches!(ents[i as usize], Ent::Tup(o, l) if &arena[o as usize..(o + l) as usize] == es)) {
             return i;
         }
-        let i = self.ents.len() as Vid;
-        self.ents.push(Ent::Tup(self.arena.len() as u32, es.len() as u32));
+        let i = Vid::try_from(self.ents.len()).expect("Store::ents Vid(u32) 상한 초과");
+        let ao = u32::try_from(self.arena.len()).expect("Store::arena u32 상한 초과");
+        let al = u32::try_from(es.len()).expect("Store::tup 원소 수 u32 상한 초과");
+        let _ = ao.checked_add(al).expect("Store::arena 끝 u32 상한 초과");
+        self.ents.push(Ent::Tup(ao, al));
         self.arena.extend_from_slice(es);
         self.insert(h, i);
         i
@@ -254,6 +263,12 @@ impl Store {
     }
 }
 
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 const CMP_CACHE: usize = 4096;
 
 #[derive(Default)]
@@ -284,14 +299,20 @@ impl Kw {
 }
 
 fn batchim_last(s: &str) -> i32 {
-    match s.chars().last() {
-        None => 0,
-        Some(c) => batchim(c),
+    for c in s.chars().rev() {
+        if matches!(c, ')' | ']' | '}' | '）' | '”' | '"' | '\'' | '’' | '」' | '』' | '⟧') {
+            continue;
+        }
+        return batchim_phonetic(c);
     }
+    -1
 }
 
-/// `ksem.josa(t, k)` 의 꼬리 (`k` 는 꼬리표 vid).
+/// `ksem.josa(t, k)` 의 꼬리 (`k` 는 꼬리표 vid). 빈 문자열에는 조사를 붙이지 않는다 (#11).
 pub fn josa_for(k: &Kw, kind: Vid, t: &str) -> &'static str {
+    if t.trim().is_empty() {
+        return "";
+    }
     let b = batchim_last(t);
     let has = b > 0;
     if kind == k.obj {
@@ -323,13 +344,13 @@ pub fn np_str(st: &Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> boo
         }
         let t0 = es[0];
         if t0 == k.leaf {
-            if es.len() < 2 {
+            if es.len() != 2 {
                 return false;
             }
             return st.put_str(sb, es[1], top_req);
         }
         if t0 == k.of {
-            if es.len() < 3 {
+            if es.len() != 3 {
                 return false;
             }
             let mut bracket = false;
@@ -349,6 +370,9 @@ pub fn np_str(st: &Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> boo
             return np_str(st, k, sb, es[2], false);
         }
         if t0 == k.and || t0 == k.or {
+            if es.len() < 3 {
+                return false;
+            }
             let sep = if t0 == k.and { " 및 " } else { " 또는 " };
             sb.push('(');
             for (j, &x) in es.iter().enumerate().skip(1) {
@@ -363,7 +387,7 @@ pub fn np_str(st: &Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> boo
             return true;
         }
         if t0 == k.md {
-            if es.len() < 3 {
+            if es.len() != 3 {
                 return false;
             }
             if !st.put_str(sb, es[1], false) {
@@ -430,7 +454,7 @@ impl Memo {
 
 /// 노드에서 버린 후보의 비용 최솟값을 기록한다 (`_note_drop`, #245).
 fn note_drop(dn: &mut Option<i32>, c: i32) {
-    if dn.map_or(true, |cur| c < cur) {
+    if dn.is_none_or(|cur| c < cur) {
         *dn = Some(c);
     }
 }
@@ -523,11 +547,37 @@ struct Eval<'a> {
     mitem: Vec<Memo>,
     sym_drop: Vec<Option<i32>>,
     item_drop: Vec<Option<i32>>,
+    /// 순환 유도(방문 중 state == 1 재진입) 감지 시 절단으로 기록한다 (#11).
+    cycle_drop: bool,
     /// args_tail 이 다시 쓰는 글 버퍼
     sbuf: String,
 }
 
 impl Eval<'_> {
+    #[inline]
+    fn unwrap_tagged(&self, v: Vid, expected_tag: Vid) -> Option<Vid> {
+        match self.st.elems(v) {
+            Some(e) => {
+                if e.len() == 2 && e[0] == expected_tag {
+                    Some(e[1])
+                } else {
+                    None
+                }
+            }
+            None => Some(v),
+        }
+    }
+
+    #[inline]
+    fn unwrap_tagged_only(&self, v: Vid, expected_tag: Vid) -> Option<Vid> {
+        let e = self.st.elems(v)?;
+        if e.len() == 2 && e[0] == expected_tag {
+            Some(e[1])
+        } else {
+            None
+        }
+    }
+
     fn args_tail(&mut self, args: Vid, tail: Vid) -> Option<Vid> {
         let mut sb = std::mem::take(&mut self.sbuf);
         sb.clear();
@@ -572,18 +622,18 @@ impl Eval<'_> {
         };
         let k = self.k;
         match self.t.op[ri] {
-            OP_EMPTY => Some(self.st.empty),
-            OP_ID1 => Some(if n == 1 { ks[0] } else { kids }),
-            OP_ID2 => Some(ks[1]),
+            OP_EMPTY => if n == 0 { Some(self.st.empty) } else { None },
+            OP_ID1 => if n == 1 { Some(ks[0]) } else { None },
+            OP_ID2 => if n == 2 { Some(ks[1]) } else { None },
             OP_TAG1 => {
-                if n < 1 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0]])) }
+                if n != 1 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0]])) }
             }
             OP_TAG2 => {
-                if n < 2 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0], ks[1]])) }
+                if n != 2 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0], ks[1]])) }
             }
-            OP_CONS => if n < 2 { None } else { self.st.append1(ks[0], ks[1]) },
+            OP_CONS => if n != 2 { None } else { self.st.append1(ks[0], ks[1]) },
             OP_PRE_TAG => {
-                if n < 2 {
+                if n != 2 {
                     None
                 } else {
                     let t = k.rule_tag[ri].unwrap();
@@ -683,11 +733,11 @@ impl Eval<'_> {
                 }
             }
             OP_ADV_CONJ => {
-                if n < 3 {
+                if n != 3 {
                     None
                 } else {
-                    let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied()).unwrap_or(ks[0]);
-                    let b = self.st.elems(ks[2]).and_then(|e| e.get(1).copied()).unwrap_or(ks[2]);
+                    let a = self.unwrap_tagged(ks[0], k.adv)?;
+                    let b = self.unwrap_tagged(ks[2], k.adv)?;
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
                     let ok = self.st.put_str(&mut sb, a, true) && {
@@ -703,10 +753,10 @@ impl Eval<'_> {
                 }
             }
             OP_ADV_INS_L | OP_ADV_NP_L | OP_ADV_DAT_L => {
-                if n < 3 {
+                if n != 3 {
                     None
                 } else {
-                    let b = self.st.elems(ks[2]).and_then(|e| e.get(1).copied()).unwrap_or(ks[2]);
+                    let b = self.unwrap_tagged(ks[2], k.adv)?;
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
                     let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
@@ -757,11 +807,11 @@ impl Eval<'_> {
                 }
             }
             OP_ADV_INS_R | OP_ADV_DAT_R => {
-                if n < 3 {
+                if n != 3 {
                     None
                 } else {
                     let op_code = self.t.op[ri];
-                    let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied())?;
+                    let a = self.unwrap_tagged_only(ks[0], k.adv)?;
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
                     let ok = self.st.put_str(&mut sb, a, true) && {
@@ -802,10 +852,10 @@ impl Eval<'_> {
                 }
             }
             OP_ADV_CONJ2O => {
-                if n < 2 {
+                if n != 2 {
                     None
                 } else {
-                    let b = self.st.elems(ks[1]).and_then(|e| e.get(1).copied()).unwrap_or(ks[1]);
+                    let b = self.unwrap_tagged(ks[1], k.adv)?;
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
                     let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
@@ -819,11 +869,22 @@ impl Eval<'_> {
                 }
             }
             OP_COND_CONJ => {
-                if n < 3 {
+                if n != 3 {
                     None
                 } else {
-                    let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied())?;
-                    let b = self.st.elems(ks[2]).and_then(|e| e.get(1).copied())?;
+                    let a = if let Some(inner) = self.unwrap_tagged_only(ks[0], k.cond) {
+                        inner
+                    } else if let Some(adv_s) = self.unwrap_tagged_only(ks[0], k.adv) {
+                        self.st.tup(&[k.leaf, adv_s])
+                    } else {
+                        let es = self.st.elems(ks[0])?;
+                        if !es.is_empty() && (es[0] == k.leaf || es[0] == k.of || es[0] == k.md || es[0] == k.and || es[0] == k.or) {
+                            ks[0]
+                        } else {
+                            return None;
+                        }
+                    };
+                    let b = self.unwrap_tagged_only(ks[2], k.cond)?;
                     let op = if k.or_words.contains(&ks[1]) { k.or } else { k.and };
                     let inner = self.st.tup(&[op, a, b]);
                     Some(self.st.tup(&[k.cond, inner]))
@@ -863,7 +924,7 @@ impl Eval<'_> {
         let mut seen = Seen::default();
         let mut kth: Option<i32> = None;
         for (i, &c) in costs.iter().enumerate() {
-            if kth.map_or(false, |k| c > k) {
+            if kth.is_some_and(|k| c > k) {
                 note_drop(dn, c);
                 break;
             }
@@ -880,6 +941,9 @@ impl Eval<'_> {
 
     fn eval_item(&mut self, iid: usize) -> Memo {
         if self.mitem[iid].state != 0 {
+            if self.mitem[iid].state == 1 {
+                self.cycle_drop = true;
+            }
             return self.mitem[iid];
         }
         self.mitem[iid].state = 1;
@@ -996,7 +1060,7 @@ impl Eval<'_> {
         let mut kth: Option<i32> = None;
         let mut dn: Option<i32> = None;
         for &(c, _, p, v) in &cands {
-            if kth.map_or(false, |k| c > k) {
+            if kth.is_some_and(|k| c > k) {
                 note_drop(&mut dn, c);
                 break;
             }
@@ -1059,6 +1123,9 @@ impl Eval<'_> {
 
     fn eval_sym(&mut self, sid: usize) -> Memo {
         if self.msym[sid].state != 0 {
+            if self.msym[sid].state == 1 {
+                self.cycle_drop = true;
+            }
             return self.msym[sid];
         }
         self.msym[sid].state = 1;
@@ -1122,14 +1189,37 @@ impl Eval<'_> {
 
     /// `_best_truncated` (#245): 어느 노드에서 버린 값이 루트 최소 비용 읽기를 바꿀 수 있는가.
     fn best_truncated(&self, root: &[CV]) -> bool {
+        if self.cycle_drop {
+            return true;
+        }
         if root.is_empty() || (self.sym_drop.iter().all(|d| d.is_none()) && self.item_drop.iter().all(|d| d.is_none())) {
             return false;
         }
         let m = root[0].cost;
         let ns = self.dag.sym_nodes.len();
         let ni = self.dag.item_nodes.len();
-        let in_sym: Vec<Option<i32>> = self.msym.iter().map(|me| me.sl().iter().map(|x| x.cost).min()).collect();
-        let in_item: Vec<Option<i32>> = self.mitem.iter().map(|me| me.sl().iter().map(|x| x.cost).min()).collect();
+        let in_sym: Vec<Option<i32>> = (0..ns)
+            .map(|s| {
+                let kept_min = self.msym[s].sl().iter().map(|x| x.cost).min();
+                match (kept_min, self.sym_drop[s]) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            })
+            .collect();
+        let in_item: Vec<Option<i32>> = (0..ni)
+            .map(|i| {
+                let kept_min = self.mitem[i].sl().iter().map(|x| x.cost).min();
+                match (kept_min, self.item_drop[i]) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            })
+            .collect();
         let mut out_sym: Vec<Option<i32>> = vec![None; ns];
         let mut out_item: Vec<Option<i32>> = vec![None; ni];
         out_sym[0] = Some(0);
@@ -1141,7 +1231,7 @@ impl Eval<'_> {
                 for &(ri, iid) in edges {
                     if let Some(i) = iid {
                         let v = os + self.t.cost[ri];
-                        if out_item[i].map_or(true, |cur| v < cur) {
+                        if out_item[i].is_none_or(|cur| v < cur) {
                             out_item[i] = Some(v);
                             changed = true;
                         }
@@ -1162,14 +1252,14 @@ impl Eval<'_> {
                     let (Some(ci), Some(pi)) = (ci, pi) else { continue };
                     if let Some(p) = prev {
                         let v = base + ci;
-                        if out_item[p].map_or(true, |cur| v < cur) {
+                        if out_item[p].is_none_or(|cur| v < cur) {
                             out_item[p] = Some(v);
                             changed = true;
                         }
                     }
                     if let Child::Sym(s) = ch {
                         let v = base + pi;
-                        if out_sym[s].map_or(true, |cur| v < cur) {
+                        if out_sym[s].is_none_or(|cur| v < cur) {
                             out_sym[s] = Some(v);
                             changed = true;
                         }
@@ -1193,6 +1283,8 @@ pub struct Pooled {
 }
 
 const STORE_KEEP: usize = 1 << 16;
+const STORE_ARENA_KEEP: usize = 1 << 18;
+const STORE_TEXT_KEEP: usize = 1 << 21;
 
 thread_local! {
     static POOL: std::cell::RefCell<Option<(Store, Kw)>> = const { std::cell::RefCell::new(None) };
@@ -1200,7 +1292,12 @@ thread_local! {
 
 impl Pooled {
     pub fn take() -> Pooled {
-        let got = POOL.with(|c| c.borrow_mut().take()).filter(|(s, _)| s.ents.capacity() <= STORE_KEEP);
+        let got = POOL.with(|c| c.borrow_mut().take()).filter(|(s, _)| {
+            s.ents.capacity() <= STORE_KEEP
+                && s.arena.capacity() <= STORE_ARENA_KEEP
+                && s.strs.capacity() <= STORE_KEEP
+                && s.text.capacity() <= STORE_TEXT_KEEP
+        });
         let mut st = match got {
             Some((mut st, _)) => {
                 st.reset();
@@ -1261,6 +1358,7 @@ pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>
         mitem: vec![Memo::default(); dag.item_nodes.len()],
         sym_drop: vec![None; dag.sym_nodes.len()],
         item_drop: vec![None; dag.item_nodes.len()],
+        cycle_drop: false,
         sbuf: String::new(),
     };
     let root = ev.eval_sym(0).sl().to_vec();

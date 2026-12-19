@@ -29,6 +29,47 @@ pub fn batchim(ch: char) -> i32 {
     if (0..11172).contains(&o) { (o % 28) as i32 } else { -1 }
 }
 
+/// 비한글 끝 글자(아라비아 숫자·전각 숫자·괄호/닫음 표지 제외한 한국어 수사 발음 기준)의 받침 값.
+/// - `0`: 영(`ㅇ`=21), `1`: 일(`ㄹ`=8), `2`: 이(0), `3`: 삼(`ㅁ`=16), `4`: 사(0),
+///   `5`: 오(0), `6`: 육(`ㄱ`=1), `7`: 칠(`ㄹ`=8), `8`: 팔(`ㄹ`=8), `9`: 구(0)
+/// - 알파벳 대문자 약어: `L`(엘, 8), `M`(엠, 16), `N`(엔, 4), `R`(알, 8) 등. 판정 불능이면 `-1`.
+#[inline]
+pub fn batchim_phonetic(ch: char) -> i32 {
+    let b = batchim(ch);
+    if b >= 0 {
+        return b;
+    }
+    if let Some(d) = py::decimal_value(ch) {
+        return match d {
+            0 => 21,
+            1 | 7 | 8 => 8,
+            3 => 16,
+            6 => 1,
+            _ => 0,
+        };
+    }
+    match ch {
+        'L' | 'l' | 'R' | 'r' => 8,
+        'M' | 'm' => 16,
+        'N' | 'n' => 4,
+        _ => -1,
+    }
+}
+
+#[inline]
+fn is_lexical_time_case_noun(stem: &str) -> bool {
+    matches!(
+        stem,
+        "그때" | "이때" | "한때" | "저때" | "어느때" | "아무때" | "제때"
+    )
+}
+
+#[inline]
+fn compound_top_alt(suf: &str) -> bool {
+    // `까지는`·`부터는`·`으로부터는`·`로부터는`은 `TOP` 주어로 오분류되지 않도록 `FROM`/`UNTIL`을 유지한다 (#439).
+    matches!(suf, "에서는" | "에게는" | "으로는" | "로는" | "에는")
+}
+
 #[inline]
 fn one(tag: &'static str, w: &str) -> Vec<(&'static str, String)> {
     vec![(tag, w.to_string())]
@@ -351,6 +392,18 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
         return vec![("CONDW", w.to_string()), ("CONDW_N", w.to_string())];
     }
     if let Some(stem) = match_condw_strip(w) {
+        if is_lexical_time_case_noun(stem) {
+            if stem == w {
+                return vec![("CONDW", stem.to_string()), ("N", w.to_string())];
+            }
+            if w.ends_with('는') {
+                let base_stem = &w[..w.len() - '는'.len_utf8()];
+                return vec![("CONDW", stem.to_string()), ("TOP", base_stem.to_string())];
+            }
+            if w.ends_with('에') {
+                return vec![("CONDW", stem.to_string()), ("DAT", stem.to_string())];
+            }
+        }
         return vec![("CONDW", stem.to_string())];
     }
     if matches_tag_condv(w) {
@@ -367,8 +420,9 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
             let stem = &w[..w.len() - suf.len()];
             let stem_last = stem.chars().next_back().unwrap();
             let stem_b = batchim(stem_last);
-            // 받침 없는 한글 어간 뒤에는 조사 '과'가, 받침 있는 한글 어간 뒤에는 조사 '와'가 결합할 수 없다 (#441).
-            if (suf == "과" && stem_b == 0) || (suf == "와" && stem_b > 0) {
+            let stem_pb = batchim_phonetic(stem_last);
+            // 받침 없는 어간(한글·숫자) 뒤에는 조사 '과'가, 받침 있는 어간 뒤에는 조사 '와'가 결합할 수 없다 (#441, #11).
+            if (suf == "과" && stem_pb == 0) || (suf == "와" && stem_pb > 0) {
                 continue;
             }
             if (suf == "은" || suf == "는") && is_verb_end(stem_last) && !stem.ends_with('⟧') {
@@ -379,6 +433,12 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
             }
             if suf == "이든지" || suf == "든지" {
                 return vec![("CONJNO", stem.to_string()), ("TOP", stem.to_string())];
+            }
+            if compound_top_alt(suf) {
+                let top_stem = &w[..w.len() - '는'.len_utf8()];
+                let mut alts = vec![(tag, stem.to_string()), ("TOP", top_stem.to_string())];
+                alts.sort();
+                return alts;
             }
             return if is_ambig_suf(suf) {
                 if tag <= "N" {
@@ -707,7 +767,7 @@ mod tests {
     static CONDW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\S*?)(?:경우|때)(?:에는|에도|에만|에|는|에서도)?$"));
     static CONDW_STRIP_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|에만|에|는|에서도)$"));
     static TAG_CONDV_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
-    static TAG_CONVW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(concat!(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<=\S)(?<![선증근퇴제철전검논관구탈과동])거나|[가-힣]+으나|(?:아니|가능|불가피|필요|적합|상당|충분|유효|명백|타당|달리|그러|정당|동일|유사|불가능|곤란|미흡)하나|(?:어긋|나타|드러|만|떠|태어|일어|벗어|살아|되살아|생겨|지|끝)나|(?:하|되|있|없)든지|^이든지)$")));
+    static TAG_CONVW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<=\S)(?<![선증근퇴제철전검논관구탈과동])거나|[가-힣]+으나|(?:아니|가능|불가피|필요|적합|상당|충분|유효|명백|타당|달리|그러|정당|동일|유사|불가능|곤란|미흡)하나|(?:어긋|나타|드러|만|떠|태어|일어|벗어|살아|되살아|생겨|지|끝)나|(?:하|되|있|없)든지|^이든지)$"));
     static TAG_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|하였던|아니한|않은)$"));
     static TAG_NA_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(
         r"^(?:끝|지|어긋|만|나타|드러|일어|벗어|태어|늘어|불어|살아|깨어|피어|솟아|생겨|물러|밀려|끌려|쫓겨|빠져|흘러|새어|배어|묻어|튀어|번져|퍼져|거듭|생각|기억|고장|사고|바닥|조각|빛|소리|냄새)(?:나는|나던)$"
@@ -743,7 +803,20 @@ mod tests {
         if py::is_match(&EXCW_RX_REF, w) { return one("EXCW", w); }
         if w == "경우" || w == "때" { return vec![("CONDW", w.to_string()), ("CONDW_N", w.to_string())]; }
         if py::is_match(&CONDW_RX_REF, w) {
-            return vec![("CONDW", py::sub(&CONDW_STRIP_RX_REF, w, "", 0))];
+            let stripped = py::sub(&CONDW_STRIP_RX_REF, w, "", 0);
+            if is_lexical_time_case_noun(&stripped) {
+                if stripped == w {
+                    return vec![("CONDW", stripped), ("N", w.to_string())];
+                }
+                if w.ends_with('는') {
+                    let base_stem = &w[..w.len() - '는'.len_utf8()];
+                    return vec![("CONDW", stripped), ("TOP", base_stem.to_string())];
+                }
+                if w.ends_with('에') {
+                    return vec![("CONDW", stripped.clone()), ("DAT", stripped)];
+                }
+            }
+            return vec![("CONDW", stripped)];
         }
         if py::is_match(&TAG_CONDV_RX_REF, w) { return one("CONDV", w); }
         if py::is_match(&TAG_CONVW_RX_REF, w) { return one("CONVW", w); }
@@ -760,8 +833,8 @@ mod tests {
             if wl > py::clen(suf) && w.ends_with(suf) {
                 let stem = &w[..w.len() - suf.len()];
                 let stem_last = stem.chars().last().unwrap();
-                let stem_b = batchim(stem_last);
-                if (suf == "과" && stem_b == 0) || (suf == "와" && stem_b > 0) {
+                let stem_pb = batchim_phonetic(stem_last);
+                if (suf == "과" && stem_pb == 0) || (suf == "와" && stem_pb > 0) {
                     continue;
                 }
                 if (suf == "은" || suf == "는") && VERB_END_REF.contains(stem_last) && !stem.ends_with('⟧') {
@@ -773,6 +846,9 @@ mod tests {
                 out.insert((tag, stem.to_string()));
                 if suf == "이든지" || suf == "든지" {
                     out.insert(("CONJNO", stem.to_string()));
+                }
+                if compound_top_alt(suf) {
+                    out.insert(("TOP", w[..w.len() - '는'.len_utf8()].to_string()));
                 }
                 if AMBIG_SUF_REF.contains(&suf) {
                     out.insert(("N", w.to_string()));
@@ -786,10 +862,7 @@ mod tests {
                 out.insert(("N", w.to_string()));
                 return out.into_iter().collect();
             };
-            if wl >= 2 && py::is_match(&TAG_HAN_RX_REF, w) {
-                out.insert(("ADNW", w.to_string()));
-                out.insert(("N", w.to_string()));
-            } else if wl >= 2 && batchim(last) == 8 {
+            if wl >= 2 && (py::is_match(&TAG_HAN_RX_REF, w) || batchim(last) == 8) {
                 out.insert(("ADNW", w.to_string()));
                 out.insert(("N", w.to_string()));
             } else if wl >= 2 && py::is_match(&TAG_CONV_SHORT_RX_REF, w) {

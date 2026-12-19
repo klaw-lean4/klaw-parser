@@ -1,12 +1,11 @@
 # ksem-front
 
-`ksem/ksem.py` 의 문장층 앞단 전체(원문 → 절 → 읽기·IR)를 Rust 로 옮긴 것입니다 (#180).
-`ksemcheck.sem_law` 가 단위마다 부르는 `ksem.clean`, `ksem.analyze_text`, `ksem.analyze_item` 과 같은 입력에서
-같은 결과(dict 의 키, 키 순서, 값, 형, 원소 순서)를 냅니다. 결정적 코드만 쓰고 파이프라인에 LLM 은 없습니다.
+구 `ksem/ksem.py` 의 문장층 앞단 전체(원문 → 절 → 읽기·IR)를 순수 Rust 로 구현한 크레이트입니다 (`klaw-lean4#180`, `klaw-parser#3`).
+단위마다 `clean`, `analyze_text`, `analyze_item` 을 결정적으로 수행하며, `klaw-spec@v0.1.0` 정규 `klaw.spec.v1.sentence_ir` 스트림 방출(`sentence-ir`)과 보존 등식 검증(`verify-ir`)을 담당합니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
-## 옮긴 것
+## 옮긴 것 (구 파이썬 대비 매핑 기록)
 
-| 파이썬 | Rust |
+| 구 파이썬 모듈 (퇴역) | Rust 구현 |
 |---|---|
 | `ksem.py`: `clean`, `sentences`, `PROVISO`, `clauses`(`CLAUSE_SPLIT`, `CLAUSE_END_FIX`) | `src/lexer.rs` |
 | `ksem.py`: `lex_refs`(`CITE_RX`, `ALIAS_RX`, 괄호 3겹, 산술 괄호 ⟦Ek⟧), `lex_pred`(`PRED_RULES` 31개, 조사 되돌리기) | `src/lexer.rs` |
@@ -16,49 +15,63 @@
 | `karith.py`: `number`, `tokens`, `parse_expr`, `sane`, `unwrap`, `is_arith`, `box_lines`, `formulas`, `has_table`, `variables`, `phrases` | `src/karith.rs` |
 | `ktax.py`: `krw`, `_small`, `NUMK` | `src/karith.rs` |
 
-`ksem/knp.py`(kiwipiepy 명사구 층)는 `ksem.py` 가 부르지 않으므로 이 범위 밖입니다. Earley 인식과 공유 포리스트(DAG)는
-`rust/ksem-earley` 를 경로 의존으로 씁니다.
+명사구 층은 별도 크레이트인 [`crates/klaw-knp`](../klaw-knp/README.md) 가 담당하며, Earley 인식과 공유 포리스트(DAG)는 [`crates/ksem-earley`](../ksem-earley/README.md) 를 워크스페이스 경로 의존으로 씁니다.
 
 ## 빌드와 쓰기
 
 ```bash
-source ~/.cargo/env
-cd rust/ksem-front
-cargo build --release -j 2        # 공용 서버에서는 systemd-run --user --scope -p MemoryMax=3G … 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-parser/)에서 빌드 및 단위·통합 시험
+cargo build --locked --release -p ksem-front
+cargo test --locked -p ksem-front
+
+# 1) 단건/배치 JSONL 요청 처리
 target/release/ksem-front run [--jobs N] < 요청.jsonl > 결과.jsonl
+
+# 2) klaw.spec.v1.ast → klaw.spec.v1.sentence_ir 단위 보존 스트림 방출
+target/release/ksem-front sentence-ir [--input FILE|-] [--out FILE|-] [--jobs N] [--producer NAME] [--require-all-parsed]
+
+# 3) klaw.spec.v1.sentence_ir 헤더·행 수·보존 등식 검증
+target/release/ksem-front verify-ir [--input FILE|-] [--expected-units N] [--require-all-parsed]
 ```
 
-요청은 한 줄에 하나(JSONL)입니다. 결과는 입력과 같은 순서로 한 줄씩 나옵니다(2048줄 창 단위로 rayon 병렬 처리,
-전체를 들고 있지 않음). 결과 줄은 파이썬 `json.dumps(…, ensure_ascii=False)` 와 바이트까지 같은 꼴입니다.
+`run` 모드의 요청은 한 줄에 하나(JSONL)입니다. 결과는 입력과 같은 순서로 한 줄씩 나옵니다(2048줄 창 단위로 rayon 병렬 처리,
+전체를 들고 있지 않음). 결과 줄은 구 파이썬 `json.dumps(…, ensure_ascii=False)` 와 바이트까지 같은 꼴입니다.
 
-| 요청 | 파이썬 | 결과 |
+| `run` 요청 | 동작 | 결과 |
 |---|---|---|
-| `{"op": "text", "text": 본문, "article": bool}` | `ksem.analyze_text(본문, article=…)` | `{"out": [절 결과, …]}` |
-| `{"op": "item", "text": 본문}` | `ok, r = ksem.analyze_item(본문)` | `{"ok": ok, "res": r}` |
-| `{"op": "clean", "text": 본문, "article": bool}` | `ksem.clean(본문, article)` | `{"out": 글}` |
-| `{"op": "karith", "text": 글}` | `karith.is_arith/parse_expr/phrases/formulas/has_table` (시험용) | `{"is_arith", "parse_expr", "phrases", "formulas", "has_table"}` |
+| `{"op": "text", "text": 본문, "article": bool}` | 조·항 문장 및 절 분석 (`analyze_text`) | `{"out": [절 결과, …]}` |
+| `{"op": "item", "text": 본문}` | 호·목 항목 분석 (`analyze_item`) | `{"ok": ok, "res": r}` |
+| `{"op": "clean", "text": 본문, "article": bool}` | 머리말·개정표지 정리 (`clean`) | `{"out": 글}` |
+| `{"op": "karith", "text": 글}` | 산술식·표·변수 추출 (`is_arith`/`parse_expr`/`phrases`/`formulas`/`has_table`) | `{"is_arith", "parse_expr", "phrases", "formulas", "has_table"}` |
 
 라이브러리로는 `ksem_front::{analyze_text, analyze_item, analyze_clause, clean}` 가 `py::V`(삽입 순서 dict 를 가진 JSON 값)를
-돌려주고, `ksem_front::handle(줄)` 이 위 JSONL 한 줄을 처리합니다.
+돌려주고, `ksem_front::handle(줄)` 이 위 JSONL 한 줄을 처리합니다. `klaw-verify` 의 `klaw-sem` 은 이 라이브러리를 직접 호출합니다.
 
-파이썬 쪽(`ksemcheck.sem_law`)이 이 판을 쓰려면: 법령 하나의 단위들을 위 요청으로 바꿔 한 번에 보내고, 결과를 같은 순서로
-받아 `put(r, …)` 에 넘기면 됩니다. `item` 은 `r["ok"] = ok; r["text"] = clean(본문)` 을 지금처럼 파이썬 쪽에서 붙입니다
-(`clean` 결과가 필요하면 `clean` 요청을 함께 보냄).
+## 환경변수
 
-## 파이썬과 견주기
+| 환경변수 | 기본값 | 설명 |
+|---|---|---|
+| `KLAW_KB_TERMS` | 미설정·빈 값(공백뿐 포함): 내장 `crates/ksem-front/data/kb_term_rules.json` | 지식베이스 용어 2차 재시도 규칙 표 제어 (앞뒤 공백 제거·대소문자 무시 후 `0`·`off`·`false`·`no`·`n`·`f`·`disabled`·`disable` 8종이면 비활성화, 그 외 비어 있지 않은 값이면 외부 JSON 파일 경로 로드; `src/kterm.rs`) |
+| `KLAW_GPU_FORCE_CPU` | 미설정 | 정확히 `"1"`로 설정 시 GPU 보조 프로세스를 끄고 CPU Earley 경로만 사용 (`src/gpu_client.rs`) |
+| `KLAW_GPU_BACKEND` | 미설정 (`KLAW_GPU` 폴백) | GPU 백엔드 지정 (앞뒤 공백 제거·소문자화 후 비어 있지 않으면 `KLAW_GPU`보다 우선하며, `off`·`0`·`false`·`cpu`면 비활성화) |
+| `KLAW_GPU` | 미설정 | `KLAW_GPU_BACKEND`가 미설정이거나 빈 값(공백뿐인 값 포함)일 때 참조하는 GPU 백엔드 제어 변수 (앞뒤 공백 제거·소문자화 후 비어 있거나 `off`·`0`·`false`·`cpu`면 비활성화) |
+| `KLAW_GPU_BIN` | 자동 탐색 | `klaw-gpu` 보조 실행 파일 경로 직접 지정 |
+
+## 현행 회귀 검증
+
+구 파이썬 동치 대조 스크립트(`compare.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 파싱 동치·경계·단위 보존 회귀는 아래 명령으로 검증합니다.
 
 ```bash
-python3 rust/ksem-front/compare.py [--sentences] [--every N] [--limit N] [--jobs N] [--keep DIR] 경로...
+# ksem-front 단위·통합 시험 (karith, lexer, sentence_ir 경계 포함)
+cargo test --locked -p ksem-front
+
+# tests/sentences.txt 100% 파싱 회귀 및 klaw.spec.v1.sentence_ir 보존·절단 음성 대조
+bash scripts/check.sh
 ```
 
-`--sentences` 는 `tests/sentences.txt` 의 줄마다(text·item·clean)와 karith 시험 글(karith.py 자체 시험의 식, 상자 계산식,
-HTML 태그 섞인 글 등)을 넣습니다. 경로는 XML 파일이나 디렉터리이고, 디렉터리면 그 아래 `*.xml` 을 이름순으로 모아
-N개마다 하나를 고릅니다. XML 은 `klawc.parse_law_xml` 로 읽고 `ksemcheck.sem_law` 와 같은 순서·조건으로 조·항·호·목 본문을
-꺼내며, 조·항 본문마다 `karith` 요청도 하나씩 넣습니다. 요청마다 디코드한 값과 `json.dumps(ensure_ascii=False)` 바이트를
-모두 견주고, 첫 불일치 몇 개를 JSON 경로와 함께 보입니다. 불일치가 있으면 종료 코드 1.
+## 역사적 포팅 동치 대조 기록 (2026-12-09 스냅샷)
 
-## 견준 결과 (2026-12-09 스냅샷)
+> 아래 표와 수치는 구 파이썬 `ksem` 파이프라인을 Rust 로 이관할 당시(`klaw-lean4#180`, 2026-12-09 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 표본 | 파일 | 요청(clean/item/text/karith) | 불일치 |
 |---|---|---|---|
@@ -71,8 +84,7 @@ N개마다 하나를 고릅니다. XML 은 `klawc.parse_law_xml` 로 읽고 `kse
 
 ## 맞춘 파이썬 의미 (함정)
 
-- **공백·숫자**: 정규식 `\s`·`\S`·`\d`, `str.strip()`, `str.split()` 은 파이썬 표(`src/pytables.rs`, `gen_tables.py` 가
-  만듦)로 판정합니다. `\s` 는 U+001C~U+001F 를 포함하고 `\d` 는 Nd 전체(값까지)입니다. 정규식은 `py::translate` 가
+- **공백·숫자**: 정규식 `\s`·`\S`·`\d`, `str.strip()`, `str.split()` 은 유니코드 판정 표(`src/pytables.rs`, 포팅 당시 파이썬 유니코드 15.0 기준으로 생성)로 판정합니다. `\s` 는 U+001C~U+001F 를 포함하고 `\d` 는 Nd 전체(값까지)입니다. 정규식은 `py::translate` 가
   `\s`/`\S`/`\d` 를 그 표의 문자 클래스로 바꾸고, 클래스 안의 `[` 는 글자로 이스케이프합니다(Rust 는 중첩 클래스로 읽음).
 - **정규식 엔진**: 앞보기·뒤보기·역참조가 있어 `fancy-regex`(역추적)를 씁니다. 왼쪽 우선·탐욕/게으른 반복은 파이썬과 같습니다.
   `re.fullmatch` 는 `\A(?:…)\z`, `rx.match(s, pos)` 는 손으로(`_PRED_JOSA_RESTORE_RX`). `STYLE_TAG` 의 역참조 `\1`(re.I 라
@@ -100,11 +112,11 @@ N개마다 하나를 고릅니다. XML 은 `klawc.parse_law_xml` 로 읽고 `kse
 - **글자 단위**: `len(w)`, `w[:-len(suf)]`, `box[:80]` 은 코드포인트 단위입니다. `phrases` 의 `at` 정렬은 바이트 자리로 해도
   순서가 같습니다.
 
-## 잰 값
+## 잰 값 (2026-12-09 포팅 당시 측정 기록)
 
 law/body 7개마다(806개 법령, 요청 324,242개) 같은 요청 파일로, 같은 때 번갈아 두 번 잼(공용 서버라 부하에 따라
-흔들림). 파이썬은 요청 목록을 메모리에 다 올린 채 `compare.py` 의 `py_handle` 을 줄마다 부른 값이라 RSS 에 그 목록이
-들어 있습니다. 결과 파일은 네 번 모두 파이썬 결과와 바이트까지 같았습니다.
+흔들림). 구 파이썬 비교 시에는 요청 목록을 메모리에 다 올린 채 대조 하네스의 `py_handle` 을 줄마다 부른 값이라 RSS 에 그 목록이
+들어 있습니다. 결과 파일은 네 번 모두 구 파이썬 결과와 바이트까지 같았습니다.
 
 | 실행 | 1회 시간 | 2회 시간 | 최대 RSS |
 |---|---|---|---|
@@ -135,20 +147,16 @@ law/body 7개마다(806개 법령, 요청 324,242개) 같은 요청 파일로, �
   해시 집합을 씁니다.
 - **인식기**(`ksem-earley`): 칸 표를 스레드마다 하나 두고 세대 번호로 비웁니다(문장마다 표 전체를 채우지 않음). 칸은 `u32` 하나에
   (세대, 항목 번호)를 담고, (규칙, 점) 칸은 우변 길이만큼만 둡니다. 역포인터는 항목마다 `Vec` 대신 차트 한 판의 이은 목록입니다.
-  포리스트 추출의 SipHash `HashMap` 두 개는 같은 세대 표로 바꿨습니다. 항목·노드 번호와 순서는 그대로입니다
-  (`ksem-earley/compare.py`, `ksem-fast-py/compare_eval.py --ir` 로 확인).
+  포리스트 추출의 SipHash `HashMap` 두 개는 같은 세대 표로 바꿨습니다. 항목·노드 번호와 순서는 C 확장 기준과 동일하게 유지됩니다.
 - **정규식**: `karith.phrases` 는 식마다 꼭 들어가는 글자(수와 `곱한`·`나눈`·`중` 등)가 없으면 정규식을 돌리지 않습니다.
   `is_arith` 의 빼기 정규식(뒤보기)은 빼기 글자가 있을 때만 돌립니다. `karith.tokens` 의 `SPLIT`(뒤보기가 있어 역추적
   기계로 돎)은 손으로 옮겼습니다(`split_next`; 갈래마다 탐욕 `\s*` 뒤에 공백 아닌 글자를 요구해 되짚기가 결과를 바꾸지
   않음). 시험 `split_matches_regex` 가 무작위 글 20만 개로 정규식과 일치 자리를 견줍니다. `py::sub` 는 묶음이 필요 없으므로
   `captures_iter` 대신 `find_iter` 를 씁니다.
 
-## 남은 것
+## 설계 한계 및 참고 (v2 순수 Rust)
 
-- `ksemcheck.py` 가 이 판을 부르도록 잇는 일(다른 에이전트 몫). 위 "쓰기"의 요청·결과 꼴이 접점입니다.
-- `_parse_words` 의 파이썬 Earley 경로(64어절 이상)는 옮기지 않았습니다. `analyze_clause`/`analyze_item` 이 60어절을 넘으면
-  `tooLong` 으로 끝내므로 실제로는 늘 C 확장 경로이고, 이 판도 그 경로만 갖습니다.
-- 정규식 `\b`(`<img\b`, `HTML_TAG`)는 Rust 의 유니코드 단어 경계입니다. 파이썬 `\w`(isalnum 또는 `_`)와는 결합 문자(Mn 등)
-  바로 앞에서 다를 수 있으나 표본에서는 차이가 없었습니다. `re.I` 의 대소문자 접기도 Rust(유니코드 단순 접기)를 씁니다.
-- 숫자 4300자리를 넘는 `int()`/`Fraction()` 의 파이썬 한도 오류와 아주 깊은 괄호의 `RecursionError` 는 흉내 내지 않습니다.
-- 남은 시간의 대부분은 K-최선 평가의 값 인턴(해시 콘싱)과 같은 비용 묶음의 repr 순서 비교, 인식기 차트입니다.
+- 현행 파이프라인에서는 `klaw-verify` 의 `klaw-sem` 이 `ksem-front` 라이브러리를 직접 호출하며 구 `ksemcheck.py` 는 퇴역했습니다.
+- 구 파이썬의 64어절 이상 별도 폴백 Earley 경로는 두지 않습니다. 현행 `src/analyze.rs`는 `analyze_clause_with`·`analyze_item_inner` 모두 90어절 초과(`words.len() > 90`)에서 `tooLong`으로 판정하고, `src/grammar.rs`가 `ksem-earley` 문법을 `Limits { max_len: 128, ..Limits::default() }`로 생성하므로 `1..=90`어절 전 구간이 `ksem-earley`로 처리됩니다(선택적 GPU 배치 예열인 `src/gpu_client.rs`만 `6..=63`어절 격자를 예열하고 `1..=5`·`64..=90`어절은 동일 `ksem-earley` CPU 경로로 처리합니다).
+- 정규식 `\b`(`<img\b`, `HTML_TAG`)는 Rust 의 유니코드 단어 경계이며, 대소문자 접기도 Rust 유니코드 단순 접기를 따릅니다.
+- 숫자 4300자리를 넘는 구 파이썬 `int()`/`Fraction()` 한도 오류와 깊은 괄호의 `RecursionError` 는 재현하지 않습니다.

@@ -169,6 +169,7 @@ fn has_valid_commas(compact: &str) -> bool {
 }
 
 /// `ktax.krw(s)`: 한국어 금액 → 원(정수). ValueError 는 Err.
+#[allow(clippy::result_unit_err)]
 pub fn krw(s: &str) -> Result<BigInt, ()> {
     let compact: String = s.chars().filter(|&c| !is_space(c)).collect();
     if compact.is_empty() || !has_valid_commas(&compact) {
@@ -273,6 +274,9 @@ fn tokens(s: &str) -> Option<Vec<Tok>> {
         }
         if let Some(r) = py::search(&EREF_FULL, t) {
             out.push(Tok::Ref(int_of(r.get(1).unwrap().as_str())));
+        } else if py::is_match(&EREF, t) {
+            // `금액⟦E0⟧`·`⟦E0⟧금액`처럼 표지가 비연산자 글에 붙은 조각은 침묵 제거하지 않고 거부한다 (#11).
+            return false;
         } else if py::is_match(&NUM_TOK_FULL, t) {
             match number(t) {
                 Some(n) => out.push(Tok::Val(n)),
@@ -346,7 +350,7 @@ fn split_next(s: &str, pos: usize) -> Option<(usize, usize)> {
                 return Some((q, q + c.len_utf8()));
             }
         }
-        let after_ns = prev.map_or(false, |p| !is_space(p));
+        let after_ns = prev.is_some_and(|p| !is_space(p));
         let j = skip_sp(q);
         let cj = ch(j);
         // 2. (?<=\S)\s*[－−]\s*(?=\S)
@@ -366,10 +370,10 @@ fn split_next(s: &str, pos: usize) -> Option<(usize, usize)> {
                 return Some((q, k));
             }
             // 4. (?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])
-            let lb_en = prev.map_or(false, |p| p.is_ascii_alphabetic() || ")]}）⟧".contains(p));
-            let la_en = ck.map_or(false, |c| c.is_ascii_alphabetic() || "([{（⟦".contains(c));
-            let lb_ko = prev.map_or(false, |p| ('가'..='힣').contains(&p) || ")]}）⟧".contains(p));
-            let la_ko = ck.map_or(false, |c| ('가'..='힣').contains(&c) || c.is_ascii_digit() || "([{（⟦".contains(c));
+            let lb_en = prev.is_some_and(|p| p.is_ascii_alphabetic() || ")]}）⟧".contains(p));
+            let la_en = ck.is_some_and(|c| c.is_ascii_alphabetic() || "([{（⟦".contains(c));
+            let lb_ko = prev.is_some_and(|p| ('가'..='힣').contains(&p) || ")]}）⟧".contains(p));
+            let la_ko = ck.is_some_and(|c| ('가'..='힣').contains(&c) || c.is_ascii_digit() || "([{（⟦".contains(c));
             if (lb_en && la_en) || (lb_ko && la_ko) {
                 return Some((q, k));
             }
@@ -458,6 +462,26 @@ struct P<'a> {
     sizes: Vec<Option<(usize, usize)>>,
 }
 
+fn is_zero_expr(v: &V) -> bool {
+    match v {
+        V::List(xs) if xs.len() >= 2 && xs[0] == V::s("num") => {
+            matches!(&xs[1], V::Int(z) if z.is_zero())
+        }
+        V::List(xs) if xs.len() == 2 && xs[0] == V::s("var") => {
+            if let V::Str(s) = &xs[1] {
+                if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+                    return number(rest).is_some_and(|nv| is_zero_expr(&nv));
+                }
+            }
+            false
+        }
+        V::List(xs) if xs.len() == 3 && xs[0] == V::s("sub") => {
+            is_zero_expr(&xs[1]) && is_zero_expr(&xs[2])
+        }
+        _ => false,
+    }
+}
+
 impl P<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.ts.get(self.pos)
@@ -530,6 +554,9 @@ impl P<'_> {
             let nn = n + nb + 1;
             if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
+            }
+            if op == '/' && is_zero_expr(&b) {
+                return Err("divByZero");
             }
             e = V::List(vec![V::s(if op == '*' { "mul" } else { "div" }), e, b]);
             d = nd;
@@ -695,6 +722,7 @@ pub fn formulas(text: &str) -> Vec<V> {
         let mut last: Option<String> = None;
         let mut eqs: Vec<(String, String, bool)> = Vec::new();
         let mut cur: Option<usize> = None;
+        let mut pending_frac = false;
         for ln in &lines {
             // 파이썬은 표지를 글 "├", "─" 로 넣으므로 내용이 꼭 그 글인 줄도 표지로 읽힌다
             let ln = match ln {
@@ -706,11 +734,14 @@ pub fn formulas(text: &str) -> Vec<V> {
                 Line::Sep => {
                     cur = None;
                     last = None;
+                    pending_frac = false;
                     continue;
                 }
                 Line::Frac => {
                     if let Some(c) = cur {
                         eqs[c].2 = true;
+                    } else {
+                        pending_frac = true;
                     }
                     continue;
                 }
@@ -722,6 +753,7 @@ pub fn formulas(text: &str) -> Vec<V> {
             if ln.starts_with("비고") {
                 cur = None;
                 last = None;
+                pending_frac = false;
                 continue;
             }
             let m = py::search(&LEGEND, ln);
@@ -730,13 +762,24 @@ pub fn formulas(text: &str) -> Vec<V> {
                 let k = m.get(1).unwrap().as_str().to_string();
                 let v = m.get(2).unwrap().as_str().to_string();
                 match legend.iter_mut().find(|e| e.0 == k) {
-                    Some(e) => e.1 = v,
+                    Some(e) => {
+                        if !e.1.split("; ").any(|part| part == v) {
+                            e.1.push_str("; ");
+                            e.1.push_str(&v);
+                        }
+                    }
                     None => legend.push((k.clone(), v)),
                 }
+                pending_frac = false;
                 last = Some(k);
                 cur = None;
             } else if let Some(q) = &q {
-                eqs.push((strip(q.get(1).unwrap().as_str()).to_string(), strip(q.get(2).unwrap().as_str()).to_string(), false));
+                eqs.push((
+                    strip(q.get(1).unwrap().as_str()).to_string(),
+                    strip(q.get(2).unwrap().as_str()).to_string(),
+                    pending_frac,
+                ));
+                pending_frac = false;
                 cur = Some(eqs.len() - 1);
                 last = None;
             } else if let Some(c) = cur {
@@ -887,7 +930,7 @@ mod tests {
         assert_eq!(number("천분의 5"), Some(V::List(vec![V::s("num"), V::i(1), V::i(200), V::s("rate")])));
 
         let inner = parse_expr("총수입금액-필요경비", &[], false);
-        let ps = phrases("금액⟦E0⟧의 백분의 20", &[inner.clone()]);
+        let ps = phrases("금액⟦E0⟧의 백분의 20", std::slice::from_ref(&inner));
         assert_eq!(ps.len(), 1);
         let expected = V::List(vec![
             V::s("mul"),

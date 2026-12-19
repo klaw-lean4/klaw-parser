@@ -2,7 +2,7 @@
 //! IR(`to_ir`, `flat`, `heads`), 표준 열쇠(`np_key`), 결과(`_analyze_body`, `analyze`).
 
 use crate::kiwi::Kiwi;
-use klaw_py::{decimal_value, is_decimal, is_space};
+use klaw_py::{is_decimal, is_space};
 use std::collections::HashMap;
 
 pub const MAX_READINGS: usize = 8;
@@ -209,9 +209,9 @@ fn has_valid_gak_left_boundary(cs: &[char], i: usize) -> bool {
     if i == 0 || !is_ref_word_char(cs[i - 1]) {
         return true;
     }
-    // `제1항각호`, `제2조의3각호` 처럼 조·항 단위 인용 바로 뒤에 공백 없이 붙은 경우만 허용한다.
+    // `제1항각호`, `제1호각목`, `제2조의3각호`, `제1조의2항각호`, `제1조의2호각목` 처럼 조·항·호 단위 인용 바로 뒤에 공백 없이 붙은 경우만 허용한다.
     let prev = cs[i - 1];
-    if !matches!(prev, '조' | '항') && !is_decimal(prev) {
+    if !matches!(prev, '조' | '항' | '호') && !is_decimal(prev) {
         return false;
     }
     let mut p = i - 1;
@@ -224,13 +224,19 @@ fn has_valid_gak_left_boundary(cs: &[char], i: usize) -> bool {
         } else {
             return false;
         }
-    } else if matches!(cs[p], '조' | '항') {
+    } else if matches!(cs[p], '조' | '항' | '호') {
         if p == 0 {
             return false;
         }
         p -= 1;
         if !is_decimal(cs[p]) {
             return false;
+        }
+        while p > 0 && is_decimal(cs[p - 1]) {
+            p -= 1;
+        }
+        if matches!(prev, '항' | '호') && p >= 2 && cs[p - 1] == '의' && cs[p - 2] == '조' {
+            p -= 2;
         }
     }
     while p > 0 && is_decimal(cs[p - 1]) {
@@ -247,17 +253,36 @@ fn has_valid_gak_right_boundary(cs: &[char], e: usize) -> bool {
     const JOSAS: &[&str] = &[
         "에서부터",
         "으로부터",
+        "에게서부터",
+        "한테서부터",
+        "에게서는",
+        "에게서도",
+        "에게서만",
+        "한테서는",
+        "한테서도",
+        "한테서만",
         "에서는",
         "에서도",
         "에서만",
+        "께서부터",
+        "한테부터",
+        "께서는",
+        "께서도",
+        "께서만",
+        "한테는",
+        "한테도",
+        "한테만",
         "에게는",
-        "에게는",
+        "에게서",
+        "한테서",
         "으로만",
         "에서의",
         "으로의",
         "로부터",
         "에서",
         "에게",
+        "께서",
+        "한테",
         "에도",
         "에는",
         "에만",
@@ -459,6 +484,10 @@ impl K {
     }
 }
 
+fn is_valid_pfx(pfx: &str) -> bool {
+    !pfx.is_empty() && !pfx.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// `_units_from_body(body, refs, pfx)`. 읽을 수 없는 형태소가 있으면 None.
 pub fn units_from_body(
     kiwi: &Kiwi,
@@ -466,6 +495,9 @@ pub fn units_from_body(
     refs: &[String],
     pfx: &str,
 ) -> Result<Option<Vec<(K, String)>>, String> {
+    if !is_valid_pfx(pfx) {
+        return Err(format!("잘못된 pfx 값입니다: {pfx:?}"));
+    }
     let blen = body.chars().count();
     let toks: Vec<(String, String, usize, usize)> = kiwi
         .tokenize(&format!("{body}{CONTEXT}"))?
@@ -818,6 +850,10 @@ struct Arena {
 }
 
 impl Arena {
+    fn get(&self, n: &Node) -> Option<usize> {
+        self.ids.get(n).copied()
+    }
+
     fn mk(&mut self, n: Node) -> usize {
         if let Some(&i) = self.ids.get(&n) {
             return i;
@@ -855,14 +891,20 @@ fn close(cell: &mut Cell, ar: &mut Arena, truncated: &mut bool) {
             for &(res, tag) in unary(sym) {
                 let ts = cell_get(cell, sym).cloned().unwrap_or_default();
                 for t in ts {
-                    let nt = ar.mk(Node::Un(tag, t));
+                    let node = Node::Un(tag, t);
                     let lst = cell_entry(cell, res);
-                    if lst.contains(&nt) {
+                    if lst.len() >= MAX_READINGS {
+                        if let Some(nt) = ar.get(&node) {
+                            if lst.contains(&nt) {
+                                continue;
+                            }
+                        }
+                        // 칸이 찼다고 나무를 그냥 버리면 결과가 조용히 줄어든다. arena 에 넣기 전에 버렸다고 알린다.
+                        *truncated = true;
                         continue;
                     }
-                    if lst.len() >= MAX_READINGS {
-                        // 칸이 찼다고 나무를 그냥 버리면 결과가 조용히 줄어든다. 버렸다고 알린다(#815).
-                        *truncated = true;
+                    let nt = ar.mk(node);
+                    if lst.contains(&nt) {
                         continue;
                     }
                     lst.push(nt);
@@ -901,16 +943,22 @@ fn parse(us: &[(K, String)], ar: &mut Arena) -> (Vec<usize>, bool) {
                     };
                     for &x in &la {
                         for &y in &rb {
-                            let t = ar.mk(Node::Bin(tag, x, y));
+                            let node = Node::Bin(tag, x, y);
                             let lst = cell_entry(&mut cell, res);
-                            // 이미 있는 나무는 버리지 않으므로 절단이 아니다. 상한 검사를 먼저 하던 때는
-                            // 중복만 나와도 버린 읽기가 있는 것처럼 `truncated` 가 켜졌다.
-                            if lst.contains(&t) {
-                                continue;
-                            }
                             if lst.len() >= MAX_READINGS {
+                                // 이미 있는 나무는 버리지 않으므로 절단이 아니다.
+                                // 새 나무는 arena 에 할당하지 않고 버리며 절단으로 표시한다.
+                                if let Some(t) = ar.get(&node) {
+                                    if lst.contains(&t) {
+                                        continue;
+                                    }
+                                }
                                 truncated = true;
                                 break;
+                            }
+                            let t = ar.mk(node);
+                            if lst.contains(&t) {
+                                continue;
                             }
                             lst.push(t);
                         }
@@ -1282,6 +1330,35 @@ fn collect_conj_ops<'a>(x: &'a Ir, out: &mut Vec<&'a str>) {
 /// GEN 표지는 IR 에 남지 않고(수식 대상만 남는다). CJ 표지는 `flat` 이 겹친 접속을 펴면서
 /// 접속 마디마다 마지막 표지 하나만 남기므로, 표지마다 단위 열에 든 개수까지만 허용한다.
 /// `A 및 B 또는 C` 에서 `또는` 이 빠지고 `및` 만 두 번 든 읽기는 이 상한에 걸린다.
+/// IR 의 dict 열쇠·열쇠별 값 타입·중복 열쇠가 `to_ir`·`flat` 이 만들 수 있는 꼴인지 본다.
+/// `to_ir` 는 `head`·`conj`·`verb`·`case`·`adv` 에 문자열, `det`·`rel`·`gen`·`args`·`items` 에
+/// 목록, `np` 에 dict 만 넣고 같은 dict 에 같은 열쇠를 두 번 넣지 않는다.
+fn valid_ir_shape(x: &Ir) -> bool {
+    match x {
+        Ir::S(_) => true,
+        Ir::L(v) => v.iter().all(valid_ir_shape),
+        Ir::D(m) => {
+            let mut seen: Vec<&str> = Vec::with_capacity(m.len());
+            for (k, v) in m {
+                if seen.contains(&k.as_str()) {
+                    return false;
+                }
+                seen.push(k.as_str());
+                let shape_ok = match k.as_str() {
+                    "head" | "conj" | "verb" | "case" | "adv" => matches!(v, Ir::S(_)),
+                    "det" | "rel" | "gen" | "args" | "items" => matches!(v, Ir::L(_)),
+                    "np" => matches!(v, Ir::D(_)),
+                    _ => false,
+                };
+                if !shape_ok || !valid_ir_shape(v) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
     let unit_texts: Vec<&str> = units.iter().map(|(_, s)| s.as_str()).collect();
     let required: Vec<&str> = units
@@ -1296,6 +1373,9 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
         .collect();
     let non_comma_cj: Vec<&str> = cj.iter().copied().filter(|s| *s != ",").collect();
     for r in readings {
+        if !valid_ir_shape(r) {
+            return false;
+        }
         let mut ss: Vec<&str> = Vec::new();
         collect_strings(r, &mut ss);
         if !ss.iter().all(|s| unit_texts.iter().any(|u| u == s)) {
@@ -1309,6 +1389,15 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
                     pool.remove(i);
                 }
                 None => return false,
+            }
+        }
+        // 남은 문자열은 접속 표지(K::Cj)뿐이어야 하고, 단위 열의 접속 개수 상한을 넘을 수 없다.
+        for rem in &pool {
+            if !cj.contains(rem) {
+                return false;
+            }
+            if pool.iter().filter(|x| x == &rem).count() > cj.iter().filter(|c| c == &rem).count() {
+                return false;
             }
         }
         // 접속 표지는 `conj` 칸에서 직접 센다. 표지마다 단위 열에 든 개수까지만 허용하고,
@@ -1346,6 +1435,9 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
 /// - 자리표시자 번호는 인용 개수 안에 있어야 하고, 본문에 있는 번호와 단위에 있는 번호의 개수가
 ///   같아야 한다. 범위 밖 번호는 `finish` 가 되돌리지 못해 제어 문자가 든 표기가 결과에 남는다.
 pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &str) -> bool {
+    if !is_valid_pfx(pfx) {
+        return false;
+    }
     if units.iter().any(|(k, s)| s.is_empty() || *k == K::V) {
         return false;
     }
@@ -1386,6 +1478,11 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
                 j += 1;
             }
             if j > i + pfx_cs.len() && !(j < cs.len() && cs[j].is_ascii_alphanumeric()) {
+                let dlen = j - (i + pfx_cs.len());
+                // 선행 'a'(선행 0: `Qrefaa` 등)는 `tag_of` 가 만들지 않는 비정규 표기다.
+                if dlen > 1 && cs[i + pfx_cs.len()] == 'a' {
+                    return false;
+                }
                 // `Qrefa`→0, `Qrefb`→1, `Qrefab`→10 처럼 tag_of 가 숫자를 a..j 로 적는다
                 let mut idx = 0usize;
                 for c in &cs[i + pfx_cs.len()..j] {
@@ -1440,14 +1537,17 @@ fn strip_placeholder_text(marker: char, s: &str, n_refs: usize) -> Option<(Strin
     while i < cs.len() {
         if cs[i] == marker {
             let mut j = i + 1;
-            while j < cs.len() && is_decimal(cs[j]) {
+            while j < cs.len() && cs[j].is_ascii_digit() {
                 j += 1;
             }
             if j > i + 1 && j < cs.len() && cs[j] == marker {
+                if j - (i + 1) > 1 && cs[i + 1] == '0' {
+                    return None;
+                }
                 let mut idx = 0usize;
                 let mut overflow = false;
                 for c in &cs[i + 1..j] {
-                    let d = decimal_value(*c)? as usize;
+                    let d = (*c as u8 - b'0') as usize;
                     match idx.checked_mul(10).and_then(|x| x.checked_add(d)) {
                         Some(v) => idx = v,
                         None => {
@@ -1501,14 +1601,15 @@ fn sub_str(s: &str, refs: &[String], marker: char) -> String {
     while i < cs.len() {
         if cs[i] == marker {
             let mut j = i + 1;
-            while j < cs.len() && is_decimal(cs[j]) {
+            while j < cs.len() && cs[j].is_ascii_digit() {
                 j += 1;
             }
-            if j > i + 1 && j < cs.len() && cs[j] == marker {
-                let digits: String = cs[i + 1..j]
-                    .iter()
-                    .map(|&c| char::from_digit(decimal_value(c).unwrap(), 10).unwrap())
-                    .collect();
+            if j > i + 1
+                && j < cs.len()
+                && cs[j] == marker
+                && !(j - (i + 1) > 1 && cs[i + 1] == '0')
+            {
+                let digits: String = cs[i + 1..j].iter().collect();
                 if let Ok(k) = digits.parse::<usize>() {
                     if k < refs.len() {
                         out.push_str(&refs[k]);
@@ -2305,6 +2406,156 @@ mod fix815_tests {
         assert!(
             Res::from_json(&bad_morph).is_none(),
             "형태소 실패는 truncated 일 수 없습니다"
+        );
+    }
+
+    #[test]
+    fn gak_boundaries_cover_extra_josas_and_left_units() {
+        for s in [
+            "각호께서",
+            "각호께서는",
+            "각호께서도",
+            "각호께서만",
+            "각호한테",
+            "각호한테는",
+            "각호한테도",
+            "각호한테만",
+            "각호에게서",
+            "각호에게서는",
+            "각호에게서도",
+            "각호에게서만",
+            "각호한테서",
+            "각호한테서는",
+            "각호한테서도",
+            "각호한테서만",
+            "각호에게서부터",
+            "각호한테서부터",
+            "각호께서부터",
+            "각호한테부터",
+            "제1호각목",
+            "제1조의2항각호",
+            "제1조의2호각목",
+        ] {
+            let (_body, refs, _pfx) = template_of(s);
+            assert_eq!(refs.len(), 1, "인용 경계가 누락됨: {s}");
+        }
+        // 단어 내부 오탐 방지 (음성 케이스)
+        for s in [
+            "삼각호수에 관한 사항",
+            "각호께서도하는 일",
+            "각호한테도는 않다",
+            "각호한테서도하는 일",
+            "제1조의2호각목수",
+        ] {
+            let (_body, refs, _pfx) = template_of(s);
+            assert!(refs.is_empty(), "오탐: {s} -> {refs:?}");
+        }
+    }
+
+    #[test]
+    fn placeholder_rejects_empty_pfx_leading_zero_and_fullwidth() {
+        assert!(!units_match_body(&[(K::N, "abc".into())], "abc", 1, ""));
+        assert!(!units_match_body(
+            &[(K::N, "\u{1}0\u{1}".into())],
+            "Qrefaa",
+            1,
+            "Qref"
+        ));
+        // 전각 숫자·선행 0 자리표시자는 치환하지 않는다.
+        assert_eq!(
+            sub_str("\u{1}１\u{1}", &["각호".into()], '\u{1}'),
+            "\u{1}１\u{1}"
+        );
+        assert_eq!(
+            sub_str("\u{1}01\u{1}", &["각호".into(), "각목".into()], '\u{1}'),
+            "\u{1}01\u{1}"
+        );
+        assert_eq!(
+            sub_str("\u{1}1\u{1}", &["각호".into(), "각목".into()], '\u{1}'),
+            "각목"
+        );
+        assert!(strip_placeholder_text('\u{1}', "\u{1}01\u{1}", 2).is_none());
+        assert!(strip_placeholder_text('\u{1}', "\u{1}１\u{1}", 2).is_some());
+        let (out, counts) = strip_placeholder_text('\u{1}', "\u{1}１\u{1}", 2).unwrap();
+        assert_eq!(out, "\u{1}１\u{1}");
+        assert_eq!(counts, vec![0, 0]);
+    }
+
+    #[test]
+    fn readings_match_units_rejects_leftover_and_bad_ir_shape() {
+        let units = vec![(K::N, "갑".into()), (K::N, "을".into())];
+        let dup_extra = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("gen".into(), Ir::L(vec![Ir::S("을".into()), Ir::S("을".into())])),
+        ]);
+        assert!(
+            !readings_match_units(&units, &[dup_extra]),
+            "여분 중복 문자열이 든 읽기는 거부해야 함"
+        );
+        let bad_key = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("gen".into(), Ir::L(vec![Ir::S("을".into())])),
+            ("bogus".into(), Ir::S("갑".into())),
+        ]);
+        assert!(
+            !readings_match_units(&units, &[bad_key]),
+            "허용되지 않은 dict 열쇠는 거부해야 함"
+        );
+        let head_not_string = Ir::D(vec![(
+            "head".into(),
+            Ir::L(vec![Ir::S("갑".into()), Ir::S("을".into())]),
+        )]);
+        assert!(
+            !readings_match_units(&units, &[head_not_string]),
+            "head 가 문자열이 아닌 읽기는 거부해야 함"
+        );
+        let gen_not_list = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("gen".into(), Ir::S("을".into())),
+        ]);
+        assert!(
+            !readings_match_units(&units, &[gen_not_list]),
+            "gen 이 목록이 아닌 읽기는 거부해야 함"
+        );
+        let dup_key = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("head".into(), Ir::S("을".into())),
+        ]);
+        assert!(
+            !readings_match_units(&units, &[dup_key]),
+            "중복 dict 열쇠가 든 읽기는 거부해야 함"
+        );
+        let good_nested = Ir::D(vec![
+            ("head".into(), Ir::S("갑".into())),
+            ("gen".into(), Ir::L(vec![Ir::D(vec![(
+                "head".into(),
+                Ir::S("을".into()),
+            )])])),
+        ]);
+        assert!(
+            readings_match_units(&units, &[good_nested]),
+            "to_ir 꼴의 양성 대조 읽기는 수용해야 함"
+        );
+    }
+
+    #[test]
+    fn cyk_skips_arena_allocation_when_cell_is_full() {
+        let mut us = Vec::new();
+        for i in 0..16 {
+            if i > 0 {
+                us.push((K::Gen, "의".into()));
+            }
+            us.push((K::N, format!("명{i}")));
+        }
+        let mut ar = Arena::default();
+        let (trees, trunc) = parse(&us, &mut ar);
+        assert!(trunc);
+        assert_eq!(trees.len(), MAX_READINGS);
+        // 기존처럼 버리는 나무를 전부 arena 에 쌓지 않으므로 상한이 작게 유지된다.
+        assert!(
+            ar.nodes.len() < 4000,
+            "arena 노드 수가 너무 큽니다: {}",
+            ar.nodes.len()
         );
     }
 }
