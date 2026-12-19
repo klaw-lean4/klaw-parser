@@ -1,12 +1,14 @@
 use ksem_earley::*;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
-// 기호: 0 = S(비단말), 1 = a(단말). S → a S | a | (빈 규칙 없음)
+// 기호: 0 = S(비단말), 1 = a(단말), 2 = b(단말, S 에서 도달 불가). S → a S | a
 fn g() -> Grammar {
     let rules = vec![
         Rule { lhs: 0, rhs: vec![1, 0], req: 1 << 1 },
         Rule { lhs: 0, rhs: vec![1], req: 1 << 1 },
     ];
-    Grammar::new(2, 1, 0, rules, Some(0), None, Limits::default()).unwrap()
+    Grammar::new(3, 0b001, 0, rules, Some(0), None, Limits::default()).unwrap()
 }
 
 #[test]
@@ -22,19 +24,47 @@ fn parses_and_shares() {
 #[test]
 fn not_parsed_reports_prefix() {
     let g = g();
-    // 두 번째 어절이 S 로 시작할 수 없는 품사(0번 = 비단말)라 첫 어절까지만 덮인다.
-    let c = recognize(&g, &[vec![1], vec![0]], 0).unwrap();
-    assert!(!c.parsed(0));
-    assert_eq!(c.best_prefix(), 1);
+    // 두 번째 어절이 S 로 이어질 수 없는 단말 품사(2번 = b) 및 빈 후보 어절에서 첫 어절까지만 덮인다.
+    for second in [vec![2], vec![]] {
+        let c = recognize(&g, &[vec![1], second], 0).unwrap();
+        assert!(!c.parsed(0));
+        assert_eq!(c.best_prefix(), 1);
+    }
 }
 
 #[test]
-fn limits_are_errors_not_truncation() {
+fn limits_are_errors_not_truncation_or_panic() {
     let g = g();
     assert_eq!(recognize(&g, &vec![vec![1]; 64], 0).err(), Some(Error::LatticeLen(64)));
     let many = vec![Rule { lhs: 0, rhs: vec![1], req: 0 }; 257];
-    assert!(Grammar::new(2, 1, 0, many, None, None, Limits::default()).is_err());
+    assert_eq!(Grammar::new(2, 1, 0, many, None, None, Limits::default()).err(), Some(Error::Rules));
     assert_eq!(Grammar::new(65, 1, 0, vec![], None, None, Limits::default()).err(), Some(Error::NumSyms));
+
+    // 거대 Limits(규칙 256개·우변 5·max_len = 1000, 2000)가 거대 할당이나 assert 패닉 없이 Error::Limits 로 거부됨
+    let rules_256: Vec<Rule> = (0..256)
+        .map(|i| Rule {
+            lhs: 0,
+            rhs: vec![
+                1 + (i % 5),
+                1 + ((i / 5) % 5),
+                1 + ((i / 25) % 5),
+                1 + ((i / 125) % 5),
+                1,
+            ],
+            req: 0,
+        })
+        .collect();
+    for big_len in [1000usize, 2000usize, usize::MAX] {
+        let big_lim = Limits { max_rules: 256, max_rhs: 5, max_len: big_len };
+        assert_eq!(
+            Grammar::new(6, 0b000001, 0, rules_256.clone(), None, None, big_lim).err(),
+            Some(Error::Limits)
+        );
+    }
+    // 빈 항목에 거대한 n을 넘겨도 OOM 없이 즉시 반환
+    let (ts, _bs, ws) = lean_closed_tables(&g, &[], 1_000_000_000);
+    assert_eq!(ts, "[]");
+    assert_eq!(ws, "[]");
 }
 
 #[test]
@@ -52,17 +82,21 @@ fn certificate_checks() {
         e.0.k += 1;
     }
     assert!(check_certificate(&g, &lat, &bad).is_err());
+    // 격자 길이를 벗어난 Pred 항목(k = org = 999) 거부
+    let mut bad_pred = cert[..1].to_vec();
+    bad_pred[0].0.k = 999;
+    bad_pred[0].0.org = 999;
+    assert_eq!(check_certificate(&g, &lat, &bad_pred), Err(0));
 }
 
 #[test]
 fn unpruned_chart_is_closed() {
     let g = g();
-    for lat in [vec![vec![1]; 3], vec![vec![1], vec![0]]] {
+    for lat in [vec![vec![1]; 3], vec![vec![1], vec![2]], vec![vec![1], vec![]]] {
         let c = recognize_with(&g, &lat, 0, false).unwrap();
         assert_eq!(check_closed(&g, &lat, 0, &c.items), Ok(()));
         let mut less = c.items.clone();
         less.pop();
-        // 마지막 항목을 빼면 닫힘이 깨질 수 있다(완성 항목이면 반드시 깨짐).
         let _ = check_closed(&g, &lat, 0, &less);
     }
 }
@@ -106,7 +140,7 @@ fn grammar_validates_masks_lhs_req_and_count_trees_saturates_on_cycle() {
         Grammar::new(2, 0b01, 0, vec![Rule { lhs: 1, rhs: vec![1], req: 0 }], None, None, lim).err(),
         Some(Error::LhsTerm(0))
     );
-    // 3) 요구 마스크(req)에 비단말 비트나 기호 수 밖 비트가 켜진 경우 거부
+    // 3) 요구 마스크(req)에 비단말 비트, 기호 수 밖 비트, 또는 우변에서 유도되지 않는 단말 비트가 켜진 경우 거부
     assert_eq!(
         Grammar::new(2, 0b01, 0, vec![Rule { lhs: 0, rhs: vec![1], req: 0b01 }], None, None, lim).err(),
         Some(Error::RuleReq(0))
@@ -114,6 +148,45 @@ fn grammar_validates_masks_lhs_req_and_count_trees_saturates_on_cycle() {
     assert_eq!(
         Grammar::new(2, 0b01, 0, vec![Rule { lhs: 0, rhs: vec![1], req: 0b100 }], None, None, lim).err(),
         Some(Error::RuleReq(0))
+    );
+    // S -> [a] 에 req = {b} 지정 거부
+    assert_eq!(
+        Grammar::new(3, 0b001, 0, vec![Rule { lhs: 0, rhs: vec![1], req: 1 << 2 }], None, None, lim).err(),
+        Some(Error::RuleReq(0))
+    );
+    // nullable 우회 모순 재현 차단: S -> [A] (req=0), A -> [] (req={b}) 거부
+    assert_eq!(
+        Grammar::new(
+            3,
+            0b011,
+            0b011,
+            vec![
+                Rule { lhs: 0, rhs: vec![1], req: 0 },
+                Rule { lhs: 1, rhs: vec![], req: 1 << 2 },
+            ],
+            None,
+            None,
+            lim,
+        )
+        .err(),
+        Some(Error::RuleReq(1))
+    );
+    // 중복 규칙 (lhs, rhs) 거부
+    assert_eq!(
+        Grammar::new(
+            2,
+            0b01,
+            0,
+            vec![
+                Rule { lhs: 0, rhs: vec![1], req: 1 << 1 },
+                Rule { lhs: 0, rhs: vec![1], req: 1 << 1 },
+            ],
+            None,
+            None,
+            lim,
+        )
+        .err(),
+        Some(Error::Rules)
     );
     // 4) 단말 특수 기호 또는 동일한 Elems/Args 거부
     assert_eq!(
@@ -142,4 +215,199 @@ fn grammar_validates_masks_lhs_req_and_count_trees_saturates_on_cycle() {
     assert!(c.parsed(0));
     let dag = extract_dag(&c, 0);
     assert_eq!(count_trees(&dag), u128::MAX);
+}
+
+#[test]
+fn start_symbol_lattice_tags_slot_aliasing_and_verifier_bounds_do_not_panic() {
+    let g = g();
+    // 단말 시작 기호 및 범위 밖 시작 기호 거부
+    assert_eq!(recognize(&g, &[vec![1]], 1).err(), Some(Error::StartSym));
+    assert_eq!(recognize(&g, &[vec![1]], 99).err(), Some(Error::StartSym));
+    assert!(check_closed(&g, &[vec![1]], 1, &[]).is_err());
+
+    // 격자 내 비단말 태그(0 = S) 및 중복 단말 태그([1, 1]) 거부
+    assert_eq!(recognize(&g, &[vec![1], vec![0]], 0).err(), Some(Error::TagId(1)));
+    assert_eq!(recognize(&g, &[vec![1, 1]], 0).err(), Some(Error::TagId(0)));
+    assert!(check_closed(&g, &[vec![0]], 0, &[]).is_err());
+    assert!(check_closed(&g, &[vec![1, 1]], 0, &[]).is_err());
+
+    // Chart::slot 앨리어싱 차단 (org > k, k > n, ri >= rules.len()) 및 범위 밖 질의 무패닉
+    let c = recognize(&g, &[vec![1]], 0).unwrap();
+    assert!(c.slot(1, 1, 1, 0).is_some());
+    assert_eq!(c.slot(0, 1, 1, 2), None); // 이전에는 slot(1, 1, 1, 0)과 앨리어싱됨
+    assert_eq!(c.slot(2, 1, 0, 0), None);
+    assert_eq!(c.slot(0, 99, 0, 0), None);
+    assert_eq!(c.bps(999).count(), 0);
+    assert!(!c.parsed(99));
+    assert!(!c.parsed(1));
+    assert_eq!(extract_dag(&c, 99), Dag::default());
+    assert_eq!(extract_dag(&c, 1), Dag::default());
+
+    // check_closed_with: 완성 항목 뒤에 ri=99 항목이 있어도 패닉 없이 Err 반환
+    let (mut cert, missing) = certificate(&c);
+    assert_eq!(missing, 0);
+    assert_eq!(root_index(&c, &cert, 99), None);
+    let mut bad_items = c.items.clone();
+    let mut bogus = bad_items[0].clone();
+    bogus.ri = 99;
+    bad_items.push(bogus.clone());
+    assert!(check_closed(&g, &[vec![1]], 0, &bad_items).is_err());
+
+    // root_index / lean_closed_tables / prune_certificate: 범위 밖 항목·역전 근거 무패닉 및 usize::MAX 미방출
+    cert.push((bogus, Just::Pred));
+    assert!(root_index(&c, &cert, 0).is_some());
+    let _ = lean_closed_tables(&g, &bad_items, 1);
+    assert!(prune_certificate(&cert, 999).is_empty());
+    let forward_ref_cert = vec![
+        (c.items[0].clone(), Just::Scan(1)),
+        (c.items[0].clone(), Just::Pred),
+    ];
+    assert!(prune_certificate(&forward_ref_cert, 0).is_empty());
+}
+
+#[test]
+fn count_trees_avoids_dead_cycle_memo_pollution_and_deep_chain_stack_overflow() {
+    // 1) 죽은 가지(0 곱)를 통과하는 순환이 다른 대안의 메모를 u128::MAX 로 오염시키지 않음 (정확한 값 2)
+    // Sym(0) -> Item(0) [Item(1) * Sym(2_dead)] | Item(2) [Sym(1)]
+    // Item(1) -> Sym(1)
+    // Sym(1) -> Item(3) [Item(0) * Term] | ε | Item(4) [Term]
+    // Sym(2_dead) -> []
+    let polluted_dag = Dag {
+        sym_nodes: vec![
+            vec![(0, Some(0)), (1, Some(2))],
+            vec![(2, Some(3)), (3, None), (4, Some(4))],
+            vec![],
+        ],
+        item_nodes: vec![
+            vec![(Some(1), Child::Sym(2))],
+            vec![(None, Child::Sym(1))],
+            vec![(None, Child::Sym(1))],
+            vec![(Some(0), Child::Term { m: 0, stem: 0 })],
+            vec![(None, Child::Term { m: 0, stem: 0 })],
+        ],
+    };
+    assert_eq!(count_trees(&polluted_dag), 2);
+
+    // 범위 밖 노드 번호가 들어 있어도 패닉 없이 0 처리
+    let oob_dag = Dag {
+        sym_nodes: vec![vec![(0, Some(99)), (1, None)]],
+        item_nodes: vec![],
+    };
+    assert_eq!(count_trees(&oob_dag), 1);
+
+    // 2) 기호 노드 20,000개 사슬 DAG를 작은 스택(256 KiB) 스레드에서 계수해도 스택 오버플로 없음
+    let depth = 20_000usize;
+    let mut sym_nodes = Vec::with_capacity(depth);
+    let mut item_nodes = Vec::with_capacity(depth);
+    for idx in 0..depth {
+        sym_nodes.push(vec![(0, Some(idx))]);
+        let child = if idx + 1 < depth {
+            Child::Sym(idx + 1)
+        } else {
+            Child::Term { m: 0, stem: 0 }
+        };
+        item_nodes.push(vec![(None, child)]);
+    }
+    let chain_dag = Dag { sym_nodes, item_nodes };
+    let cnt = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || count_trees(&chain_dag))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(cnt, 1);
+}
+
+#[test]
+fn text_streaming_cert_validation_dump_exclusivity_and_cli_exit_codes() {
+    // 1) --cert: req_same 불일치 시 조용히 OK 를 내지 않고 Err 반환 (비인증 모드에서는 req=0 허용)
+    let under_req_input = "G 2 1 0 -1 -1\nR 0 0 1\nS 0\nL 1\nE\n";
+    assert!(text::run_with(under_req_input, Limits::default(), false).is_ok());
+    assert!(text::run_with(under_req_input, Limits::default(), true).is_err());
+
+    // 2) 스트리밍: 두 번째 문장에서 오류가 나도 첫 번째 문장의 출력은 이미 기록됨
+    let two_sents = "G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nE\nS 99\nL 1\nE\n";
+    let mut streamed = Vec::new();
+    let res = text::run_streaming(std::io::Cursor::new(two_sents.as_bytes()), &mut streamed, Limits::default(), false);
+    assert!(res.is_err());
+    let partial = String::from_utf8(streamed).unwrap();
+    assert!(partial.starts_with("OK 1 1 1\n"), "앞 문장 출력이 보존되어야 함: {partial:?}");
+
+    // 3) 입력 상한: Limits.max_rules 및 max_len 초과를 메모리 누적 전에 즉시 거부, 거대 오류 토큰 절단
+    let tiny_lim = Limits { max_rules: 1, max_rhs: 1, max_len: 1 };
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nR 0 0\nS 0\nL 1\nE\n", tiny_lim).is_err());
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1 1\nS 0\nL 1\nE\n", tiny_lim).is_err());
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nL 1\nE\n", tiny_lim).is_err());
+    let huge_tok = "X".repeat(500);
+    let err_msg = text::run(&format!("G 2 1 0 -1 -1\nR 0 2 {huge_tok}\nS 0\nL 1\nE\n"), Limits::default()).unwrap_err();
+    assert!(err_msg.len() < 120, "오류 메시지에 거대 토큰이 그대로 복사되면 안 됨: len={}", err_msg.len());
+
+    // 4) Lean 인증 덤프: Closed00000.lean, Closed00002.lean 이 있을 때 Closed00002.lean 을 덮어쓰지 않고 Closed00003.lean 생성
+    let bin = env!("CARGO_BIN_EXE_ksem-earley");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ksem-earley-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let keep_0 = tmp_dir.join("Closed00000.lean");
+    let keep_2 = tmp_dir.join("Closed00002.lean");
+    std::fs::write(&keep_0, "-- keep0").unwrap();
+    std::fs::write(&keep_2, "-- keep2").unwrap();
+
+    let valid_input = b"G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nE\n";
+    let mut child = Command::new(bin)
+        .arg("--cert")
+        .env("KSEM_CLOSED_LEAN_DIR", &tmp_dir)
+        .env("KSEM_CERT_LEAN_DIR", &tmp_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(valid_input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&keep_2).unwrap(), "-- keep2");
+    assert!(tmp_dir.join("Closed00003.lean").is_file());
+    assert!(tmp_dir.join("Cert00000.lean").is_file());
+
+    // 빈 환경변수 값은 루트 디렉터리 쓰기 시도 대신 종료 코드 2로 거부
+    let mut empty_env_child = Command::new(bin)
+        .arg("--cert")
+        .env("KSEM_CLOSED_LEAN_DIR", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    empty_env_child.stdin.take().unwrap().write_all(valid_input).unwrap();
+    let empty_env_out = empty_env_child.wait_with_output().unwrap();
+    assert_eq!(empty_env_out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5) CLI: 알 수 없는 플래그, 비UTF-8 표준 입력, 끊긴 출력 파이프에서 패닉(101) 대신 종료 코드 2 반환
+    let bad_flag = Command::new(bin).arg("--certs").output().unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let mut non_utf8 = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    non_utf8.stdin.take().unwrap().write_all(&[0xff, 0xfe, b'\n']).unwrap();
+    let non_utf8_out = non_utf8.wait_with_output().unwrap();
+    assert_eq!(non_utf8_out.status.code(), Some(2));
+
+    let mut broken_pipe = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(broken_pipe.stdout.take());
+    broken_pipe.stdin.take().unwrap().write_all(valid_input).unwrap();
+    let broken_status = broken_pipe.wait().unwrap();
+    assert_eq!(broken_status.code(), Some(2));
 }
