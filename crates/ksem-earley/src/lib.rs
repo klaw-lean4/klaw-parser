@@ -89,6 +89,9 @@ fn compute_sym_req(
     by_lhs: &[Vec<usize>],
     bound_by_rule_req: bool,
 ) -> Vec<u64> {
+    // 사후 변조된 `Grammar.num_syms` 가 u64 비트 폭을 넘으면 `nonterm >> s`·`1u64 << s` 가
+    // 시프트 오버플로로 패닉한다. 공개 필드 계약(비패닉 경계 방어)에 따라 비트 폭으로 자른다.
+    let num_syms = num_syms.min(MAX_SYMS);
     let is_nt = |s: usize| s < num_syms && ((nonterm >> s) & 1 == 1);
     let all_term: u64 = (0..num_syms).filter(|&s| !is_nt(s)).fold(0, |a, s| a | (1u64 << s));
     let mut req: Vec<u64> = (0..num_syms)
@@ -739,12 +742,17 @@ pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
         for e in c.bps(id) {
             let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
             let Some(ep) = c.items.get(p) else { continue };
-            if ep.k != e.m || ep.ri != it.ri || ep.dot + 1 != it.dot || ep.org != it.org {
+            // 변조된 앞 항목의 `dot`(`usize::MAX` 등)·역포인터 `m` 에서도 `+1` 오버플로 패닉이 없어야 한다.
+            if ep.k != e.m
+                || ep.ri != it.ri
+                || ep.dot.checked_add(1) != Some(it.dot)
+                || ep.org != it.org
+            {
                 continue;
             }
             match e.stem {
                 Some(_) => {
-                    if e.m + 1 == it.k && !g.is_nonterm(expect_sym) {
+                    if e.m.checked_add(1) == Some(it.k) && !g.is_nonterm(expect_sym) {
                         scan_waiters[p].push(id);
                     }
                 }
@@ -831,8 +839,8 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
                     let ep = &cert[p].0;
                     ep.ri == it.ri
                         && ep.org == it.org
-                        && ep.dot + 1 == it.dot
-                        && ep.k + 1 == it.k
+                        && ep.dot.checked_add(1) == Some(it.dot)
+                        && ep.k.checked_add(1) == Some(it.k)
                         && r.rhs.get(ep.dot).is_some_and(|&s| {
                             !g.is_nonterm(s) && lattice.get(ep.k).is_some_and(|cell| cell.contains(&s))
                         })
@@ -843,7 +851,7 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
                     let (ep, ec) = (&cert[p].0, &cert[cc].0);
                     ep.ri == it.ri
                         && ep.org == it.org
-                        && ep.dot + 1 == it.dot
+                        && ep.dot.checked_add(1) == Some(it.dot)
                         && ec.org == ep.k
                         && ec.k == it.k
                         && g.rules.get(ec.ri).is_some_and(|rc| {
@@ -969,6 +977,10 @@ pub fn check_closed_with(
     if start >= g.num_syms || !g.is_nonterm(start) {
         return Err("범위 밖이거나 단말인 시작 기호".into());
     }
+    // 변조된 `Grammar.num_syms` 가 64 를 넘으면 흉내 비트 `1u64 << t` 가 시프트 오버플로로 패닉한다.
+    if g.num_syms == 0 || g.num_syms > MAX_SYMS {
+        return Err(format!("유효하지 않은 기호 수: {}", g.num_syms));
+    }
     let n = lattice.len();
     let mut suffix = vec![0u64; n + 1];
     for k in (0..n).rev() {
@@ -1016,14 +1028,18 @@ pub fn check_closed_with(
         }
     }
     let mut seen_comp: HashSet<(usize, usize, usize)> = HashSet::new();
+    // 예측 의무는 `(위치, 대기 비단말)` 이 같으면 중복 검사하므로 한 번만 본다.
+    let mut seen_pred: HashSet<(usize, usize)> = HashSet::new();
     for (x, it) in items.iter().enumerate() {
         let r = &g.rules[it.ri];
         match r.rhs.get(it.dot) {
             Some(&s) if g.is_nonterm(s) => {
-                if let Some(rlist) = g.by_lhs.get(s) {
-                    for &rj in rlist {
-                        if rj < g.rules.len() && need(it.k, rj) && !has(it.k, rj, 0, it.k) {
-                            return Err(format!("예측 빠짐: 항목 {x}"));
+                if seen_pred.insert((it.k, s)) {
+                    if let Some(rlist) = g.by_lhs.get(s) {
+                        for &rj in rlist {
+                            if rj < g.rules.len() && need(it.k, rj) && !has(it.k, rj, 0, it.k) {
+                                return Err(format!("예측 빠짐: 항목 {x}"));
+                            }
                         }
                     }
                 }
