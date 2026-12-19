@@ -14,7 +14,8 @@
 
 ```sh
 export KLAW_OC="<발급받은_인증키>"
-rust/target/release/klaw-kb fetch \
+cargo build --locked --release -p klaw-kb
+target/release/klaw-kb fetch \
   --cache /경로/kb-terms-cache \
   --from-build /경로/build_out \
   --targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt \
@@ -39,7 +40,7 @@ rust/target/release/klaw-kb fetch \
 ### 2. `gate` — 결정적 검증 게이트 및 규칙 표 생성
 
 ```sh
-rust/target/release/klaw-kb gate \
+target/release/klaw-kb gate \
   --cache /경로/kb-terms-cache \
   --build /경로/build_out \
   --work /tmp/klaw-kb-work \
@@ -57,7 +58,7 @@ rust/target/release/klaw-kb gate \
 ### 3. `inspect` — 단건 변환·재파싱 추적
 
 ```sh
-rust/target/release/klaw-kb inspect \
+target/release/klaw-kb inspect \
   --rules crates/ksem-front/data/kb_term_rules.json \
   --text "주식의 분할 또는 병합" \
   --item
