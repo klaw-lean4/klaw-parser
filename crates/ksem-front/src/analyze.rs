@@ -1306,8 +1306,10 @@ pub(crate) fn any_long_retry_surface(
     if pred(cl) {
         return true;
     }
-    // 런타임 장문 복구는 `can_enter_long_retry(cl)`(`tooLong` 또는 >90어절) 및 `depth < 2` 에서만 분할한다.
-    if depth >= 2 || !can_enter_long_retry(cl) {
+    // 런타임 `retry_long_clause_inner`는 depth 0/1/2에서 분할하고 그 조각이
+    // `retry_with_table` 표면이 된다(`analyze_long_piece`의 재진입만 depth<2).
+    // 따라서 depth 2 노드까지 분할해야 3세대 조각 표면을 놓치지 않는다(0-FN).
+    if depth > 2 || !can_enter_long_retry(cl) {
         return false;
     }
     let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX

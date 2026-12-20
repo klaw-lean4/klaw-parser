@@ -448,6 +448,30 @@ mod tests {
     }
 
     #[test]
+    fn inv10_long_retry_surface_splits_at_depth_two() {
+        // 런타임 `retry_long_clause_inner(depth=2)`도 분할해 그 조각을
+        // `retry_with_table`에 넘기므로, 파생 표면 주사는 depth 2 노드까지
+        // 분할해야 한다. depth 3 노드는 런타임에 없으므로 분할하지 않는다.
+        let piece = format!("대상표면 {}", "가나다 ".repeat(50));
+        let piece = piece.trim_end().to_string();
+        let cl = format!("1. {piece} 2. {}", "라마바 ".repeat(50));
+        assert!(cl.split_whitespace().count() > 90);
+        assert!(
+            crate::analyze::any_long_retry_surface(&cl, 2, &mut |surf| surf == piece),
+            "depth 2 노드의 분할 조각 표면을 주사해야 한다(양성)"
+        );
+        assert!(
+            !crate::analyze::any_long_retry_surface(&cl, 3, &mut |surf| surf == piece),
+            "depth 3 노드는 분할하지 않아야 한다(음성)"
+        );
+        let short = format!("1. {piece} 2. 짧다");
+        assert!(
+            !crate::analyze::any_long_retry_surface(&short, 0, &mut |surf| surf == piece),
+            "90어절 이하 노드는 분할하지 않아야 한다(음성)"
+        );
+    }
+
+    #[test]
     fn inv10_delta_rule_filter_zero_fn_and_primary_invariance() {
         let base_kb = r#"{"version":1,"nouns":[{"noun":"안전관리자"}],"substitutions":[{"find":"차임액","to":"차임"}]}"#;
         let next_kb = r#"{"version":1,"nouns":[{"noun":"안전관리자"},{"noun":"총괄책임관"}],"substitutions":[{"find":"차임액","to":"차임"},{"find":"임차자","to":"임차인"}]}"#;
