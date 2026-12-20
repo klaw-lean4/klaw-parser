@@ -68,7 +68,20 @@ cargo test --locked -p klaw-knp
 target/release/klaw-knp table  --texts T.jsonl [--out K.jsonl|-] [--templates TPL.jsonl|-] [--jobs N] [--window N] [--kiwi-lib F] [--kiwi-model D]
 target/release/klaw-knp tokens --texts T.jsonl [--out F|-] [--jobs N] [--window N] [--kiwi-lib F] [--kiwi-model D]
 target/release/klaw-knp bodies --texts B.jsonl [--out F|-] [--jobs N] [--window N] [--kiwi-lib F] [--kiwi-model D]
+target/release/klaw-knp --cache-sig
 ```
+
+### `--cache-sig` 서브해시 전이 의존 폐쇄 및 조합 계약 (`#20`, `#26`)
+
+`klaw-knp --cache-sig`는 고정된 키 순서의 JSON(`schema`, `binary`, `bin_hash`, `sub_hashes`)을 방출하며, 각 서브해시는 공통 토큰 정규화기(`crates/buildsig.rs`)와 공통 빌드 메타(`Cargo.toml`, 워크스페이스 `Cargo.lock`·`rust-toolchain.toml`, `build.rs`, `subhash_specs.rs`)를 포함합니다. TOML/잠금 정규화는 주석·빈 줄·줄 앞뒤 공백·`CRLF -> LF`만 정리하고 줄 내부 토큰 간 공백(`a = 1` vs `a=1`)은 보수적으로 유지합니다(과소 무효화 방지).
+
+| 키 | 도메인 접두사 | 포함 범위 (전이 의존 폐쇄) | 다운스트림 조합 계약 |
+|---|---|---|---|
+| `bin_hash` | `KLW_KNP_ALL_` | `src/{kiwi,lib,main,np,store}.rs` + 공통 빌드 메타 | CLI(`main.rs`) 포함 전체 바이너리 무효화 키 |
+| `sub_hashes.np_grammar` | `KLW_KNP_NP_` | `src/{np,kiwi}.rs` + 공통 빌드 메타 | 형태소 토큰화·단위 매핑·명사구 CYK 문법·IR 변환 계층 (`store.rs`·`lib.rs`·`main.rs` 전용 수정에 불변) |
+| `sub_hashes.store` | `KLW_KNP_STORE_` | `src/{store,kiwi,np,lib}.rs` + 공통 빌드 메타 | 라이브러리 소비자(`Analyzer` + SQLite `Store` 캐시 검증 `units_match_body`/`readings_match_units`) 전이 폐쇄 서명 (`main.rs` CLI 전용 수정에만 불변) |
+
+- 런타임 SQLite 캐시(`knp.sqlite`)의 형태소 이름공간(`rm<sha256>`)은 `Analyzer::load`가 적재된 심볼 주소(`dladdr` / `GetModuleFileNameW`)에서 확정한 실제 `libkiwi` 바이너리 SHA-256과 모델 내용 지문(절대 경로·`mtime`·심볼릭 링크 대상 경로 문자열 배제, 파일명 원시 바이트 정렬 순회 및 비UTF-8 무손실 경로 인코딩, 읽기 오류는 경로·오류 종류 기반 결정론적 격리 표식) 및 `crates/buildsig.rs` 정규화 토큰을 결합합니다. `Store::open_with_lib` / `try_namespaces_with_lib`에 단독 파일명(`libkiwi.so` 등)을 직접 넘긴 경우에도 사용자 공간 경로 추측을 하지 않고 OS 동적 로더(`dlopen`/`LoadLibraryW` + 심볼 매핑 경로 확정)로 실제 적재 대상을 해싱하며, 적재 경로를 확정할 수 없으면 상수 센티널 대신 즉시 `Err`를 반환해 과소 무효화를 차단합니다 (`namespaces_with_lib` 비실패 래퍼는 오류 시 호출마다 고유한 격리 태그를 생성하여 충돌을 막되 행/용량 정리 상한까지 누적될 수 있으므로, 실패 즉시 거부가 필요한 경로는 `try_namespaces_with_lib` 또는 `Store::open_with_lib`을 사용합니다). `build.rs`는 워크스페이스 `Cargo.lock`·`rust-toolchain.toml`·`crates/buildsig.rs`·`subhash_specs.rs` 부재 시 fail-loud 로 중단됩니다.
 
 - `T.jsonl`: 줄마다 JSON 문자열(주어 글). `K.jsonl`: `_knp_rows` 와 같은 줄을 같은 차례로(klaw-rec·klaw-sem `--knp` 가 받는 표).
 - `--templates`: 줄마다 `{"text","key","res"}` — `knp._analyze_body` 의 열쇠(`[body, n_refs]` 또는 `[body, n_refs, pfx]`)와 결과.
@@ -99,9 +112,8 @@ XDG 규격대로 무시합니다(#755).
 - 캐시 파일이 행 수 상한(400,000행) 또는 저장 바이트 상한(256 MiB)을 넘으면 열 때와 실행 중 `flush` 마다 다른 이름공간 행부터 필요한 초과분만큼만 지우고, 그래도 넘으면 현재 이름공간에서 열쇠가 작은 행부터 지웁니다. SQLite 잠금 대기는 5초로 제한해 잠금 경합 시 무캐시 계산으로 즉시 전환합니다(#11).
   - 여기서 저장 바이트는 이름공간·열쇠·값의 **페이로드 바이트 합** 기준입니다. 실행 중 `flush` 마다 `VACUUM`을 수행하면 다중 프로세스·병렬 워커 전체에 배타 잠금(`SQLITE_BUSY`)과 `O(DB)` 재기록 증폭이 발생하므로, 행 수 상한(400,000행)·페이로드 상한(256 MiB) 이중 제한으로 논리 데이터 총량을 묶고 회수된 B-tree 자유 페이지는 후속 쓰기에서 제자리 재사용하도록 설계했습니다. 정리는 처음 한 번 통계를 재고 지운 행만큼 빼며 진행해 반복마다 전체 합산을 다시 돌지 않습니다.
   - 쓰기 쪽 열쇠(160 KiB)·값(256 KiB) 상한을 넘는 정상 결과는 캐시하지 않으며(결과에는 영향 없음), 읽기 쪽도 기존·오염 행의 원시 값이 값 상한(256 KiB)을 넘으면 SQLite 조회 단계(`length`/`CAST(v AS BLOB)`)에서 먼저 걸러 거대 문자열·JSON 파싱을 건너뛰고, 256 KiB 이내 JSON 파싱 뒤에도 단위 배열 길이가 512(`MAX_UNITS`)를 넘으면 `Vec<(K, String)>` 단위 벡터를 만들기 전에 캐시 없음으로 봅니다.
-- 모델 지문은 깊이 256 상한(초과 시 `__depth_cap` 표식 기록)까지, 링크 디렉터리 대상 안까지, 빈 폴더와 읽지 못한 폴더·파일(실행마다 고유 오류 표식을 섞어 다른 모델과의 지문 충돌 차단)까지 포함하고, 파일 내용은 SHA-256 전체로, 이름은 바이트 단위로 적습니다
-  (손실 변환이 서로 다른 이름을 같은 글자열로 만들던 경로). 깊은 파일이나 링크 대상이 바뀌면 옛 캐시를 쓰지 않습니다.
-  고유 오류 표식은 시각·PID·번호를 섞어 입출력 오류 시에만 결정론 대신 캐시 무오염 격리(`0` 오적중)를 택하는 명시적 결정론 예외 계약이며, 모델 파일을 읽지 못하는 동안 실행마다 생기는 격리 이름공간은 위 400,000행 / 256 MiB 페이로드 상한 정리에 의해 유계로 회수됩니다.
+- 모델 지문은 깊이 256 상한(초과 시 `__depth_cap` 표식 기록)까지, 절대 경로·`mtime`·심볼릭 링크 대상 경로 문자열을 배제하고 풀어낸 실제 파일·디렉터리 내용(SHA-256 전체)·바이트 길이·빈 폴더·순환 여부만 파일명 원시 바이트 정렬 순회와 무손실 바이트 인코딩(`%XX`)으로 반영합니다(손실 변환이 서로 다른 이름을 같은 글자열로 만들거나 모델 폴더 이동 시 캐시가 깨지던 경로 차단, #20·#26).
+  모델 내부 폴더·항목·파일 읽기 오류는 `(표식 종류, 상대 경로, 오류 종류)` SHA-256 기반 결정론적 격리 표식(`fp_err_tag`)으로 기록해 동일 상태 결정론(`INV-06`)과 배치 경로 이동 불변성·무오염 격리(`0` 오적중)를 동시에 보장합니다. 반면 비실패 래퍼 `namespaces_with_lib`에서 `libkiwi` 바이너리 적재·해싱이 실패한 경우에만 시각·PID·번호를 섞은 고유 격리 표식(`unique_fp_err_tag`)으로 미지정(`None`) 및 타 실행 캐시와의 충돌을 막고, 그렇게 생긴 격리 이름공간은 위 400,000행 / 256 MiB 페이로드 상한 정리에 의해 유계로 회수됩니다(실패 즉시 거부가 필요한 운영 경로는 `Store::open_with_lib` / `try_namespaces_with_lib` 사용).
 - `KLAW_KNP_CACHE` 값은 앞뒤 공백을 자르지 않고, 끄는 값(`0`·`off`·`false`·`none` 등, 대소문자 무시)이면 캐시를 끄며, 상대 경로 `HOME` 은 받지 않습니다(작업 디렉터리에 따라 캐시 위치가 달라지지 않게).
 
 klaw-rec·klaw-sem 은 이 크레이트를 라이브러리로 씁니다: `--kiwi-model DIR [--kiwi-lib F]` 를 주면 표 없이 그 자리에서 분석하고,

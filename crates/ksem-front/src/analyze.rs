@@ -1249,6 +1249,105 @@ fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) 
     retry_long_clause_inner(cl, si, role, table, 0)
 }
 
+/// 런타임이 `retry_long_clause_inner` 장문 분할로 진입할 수 있는 절인지 판정한다 (`0-FN`, #26).
+/// - 장문 `unknownPredicate` 복구 경로(`retry_with_table`): 원문 공백 기준 어절 수 `> 90`
+/// - `tooLong` 복구 경로(`analyze_clause_inner` / `retry_with_table`): `lex_refs`가 인용·산술 치환 시
+///   앞 공백(`" ⟦Rk⟧"`, `" ⟦Ek⟧"`)을 삽입해 원문 90어절 이하 절도 렉싱 후 `pred_coord(split_ws(&p.pre))`
+///   어절 수가 90을 넘을 수 있으므로, 인용·괄호 표지(`제`·`「`·`목`·`(`)가 있으면 실제
+///   `lex_refs` + `lex_pred` + `pred_coord` 셈법(`> 90`)까지 대조한다.
+pub(crate) fn can_enter_long_retry(cl: &str) -> bool {
+    if cl
+        .split(crate::py::is_space)
+        .filter(|x| !x.is_empty())
+        .nth(90)
+        .is_some()
+    {
+        return true;
+    }
+    if !cl.contains('제') && !cl.contains('「') && !cl.contains('목') && !cl.contains('(') {
+        return false;
+    }
+    let mut arith = Vec::new();
+    let lx = crate::lexer::lex_refs(cl, Some(&mut arith));
+    if lx
+        .s
+        .split(crate::py::is_space)
+        .filter(|x| !x.is_empty())
+        .nth(90)
+        .is_none()
+    {
+        return false;
+    }
+    match crate::lexer::lex_pred(&lx.s) {
+        Some(p) => {
+            let (words, _) = pred_coord(split_ws(&p.pre), &p.verb);
+            words.len() > 90
+        }
+        None => false,
+    }
+}
+
+/// `retry_long_clause_inner` 가 `retry_with_table`(`knorm`/`kterm`)로 넘길 수 있는 모든 파생 절 표면을
+/// 동일 분할 규칙(`INLINE_ITEM_MARK_RX`, `clauses_long`, `split_comma_chunks(..., 55)`, `depth <= 2`)으로
+/// 순회하며 `pred` 가 참인 표면이 하나라도 있으면 즉시 `true` 를 돌려준다 (`DeltaRuleFilter` 0-FN, #26).
+///
+/// 런타임 장문 복구 진입 조건(`can_enter_long_retry`: 원문 > 90어절이거나 `lex_refs` 인용·산술 공백 확장 후
+/// `pred_coord` 어절 수 > 90)을 충족하지 않는 노드는 `pred` 확인 후 더 분할하지 않는다.
+pub(crate) fn any_long_retry_surface(
+    cl: &str,
+    depth: u8,
+    pred: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    let cl = strip(cl);
+    if cl.is_empty() {
+        return false;
+    }
+    if pred(cl) {
+        return true;
+    }
+    // 런타임 `retry_long_clause_inner`는 depth 0/1/2에서 분할하고 그 조각이
+    // `retry_with_table` 표면이 된다(`analyze_long_piece`의 재진입만 depth<2).
+    // 따라서 depth 2 노드까지 분할해야 3세대 조각 표면을 놓치지 않는다(0-FN).
+    if depth > 2 || !can_enter_long_retry(cl) {
+        return false;
+    }
+    let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX
+        .find_iter(cl)
+        .filter_map(|m| m.ok().map(|m| (m.start(), m.end())))
+        .collect();
+    if marks.len() >= 2 {
+        if marks[0].0 > 0 && any_long_retry_surface(&cl[0..marks[0].0], depth + 1, pred) {
+            return true;
+        }
+        for idx in 0..marks.len() {
+            let start = marks[idx].1;
+            let end = if idx + 1 < marks.len() { marks[idx + 1].0 } else { cl.len() };
+            if any_long_retry_surface(&cl[start..end], depth + 1, pred) {
+                return true;
+            }
+        }
+    }
+    let parts = lexer::clauses_long(cl);
+    if parts.len() >= 2 {
+        for p in &parts {
+            if any_long_retry_surface(p, depth + 1, pred) {
+                return true;
+            }
+        }
+    }
+    if cl.contains(',') || cl.contains(';') {
+        let chunks = split_comma_chunks(cl, 55);
+        if chunks.len() >= 2 {
+            for ch in &chunks {
+                if any_long_retry_surface(ch, depth + 1, pred) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn retry_long_clause_inner(cl: &str, si: usize, role: &str, table: &kterm::TermTable, depth: u8) -> Option<Vec<V>> {
     // 1. 인라인 번호 목록(1) ... 2) ..., 가. ... 나. ..., (1) ... (2) ...)으로 분할 시도
     let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX

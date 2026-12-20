@@ -79,6 +79,14 @@ pub struct Token {
 
 pub struct Kiwi {
     _lib: Library,
+    /// 적재한 `libkiwi` 파일 경로 (#26).
+    ///
+    /// `dladdr`/`GetModuleHandleExW`로 심볼 매핑 경로를 확정하면 그 정규화 경로다.
+    /// 확정할 수 없으면(또는 비지원 플랫폼이면) 요청 경로(`Kiwi::load(lib, ..)`의 `lib`)를
+    /// 그대로 담는다. 이 폴백은 "적재 확정 경로"가 아니므로 호출자는 해시 대상으로
+    /// 신뢰하지 말고 `Store::open_*_with_lib`에 그대로 넘겨 `Store` 층의 fail-closed
+    /// 검증(단독 파일명은 OS 로더로 재확정, 확정 불가 시 캐시 비활성/오류)을 거치게 해야 한다.
+    loaded_path: PathBuf,
     handle: *mut c_void,
     analyze_w: FnAnalyzeW,
     res_word_num: FnResWordNum,
@@ -132,6 +140,87 @@ unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
         .map_err(|e| format!("libkiwi: {} 없음: {e}", String::from_utf8_lossy(name)))
 }
 
+/// 동적 적재된 심볼 주소로부터 OS 커널·동적 로더가 실제 매핑한 공유 라이브러리 파일 경로를 조회한다 (#26).
+/// 단독 파일명(`libkiwi.so` / `libkiwi.dylib` / `kiwi.dll`)으로 적재한 경우에도
+/// 실제 로드된 바이너리 파일의 경로를 확정해 `Store` 형태소 캐시 이름공간(`rm`) 해시 대상과 일치시킨다.
+#[cfg(unix)]
+pub(crate) fn loaded_library_path_from_sym(sym_addr: *const c_void) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+
+    extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+
+    if sym_addr.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut info = std::mem::zeroed::<DlInfo>();
+        if dladdr(sym_addr, &mut info) != 0 && !info.dli_fname.is_null() {
+            let bytes = CStr::from_ptr(info.dli_fname).to_bytes();
+            if !bytes.is_empty() {
+                let p = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+                if p.is_file() {
+                    return Some(std::fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn loaded_library_path_from_sym(sym_addr: *const c_void) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, module_name: *const u16, module: *mut *mut c_void)
+            -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, filename: *mut u16, size: u32) -> u32;
+    }
+
+    if sym_addr.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut hmod: *mut c_void = std::ptr::null_mut();
+        let ok = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            sym_addr as *const u16,
+            &mut hmod,
+        );
+        if ok == 0 || hmod.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let len = GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        let p = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        if p.is_file() {
+            return Some(std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn loaded_library_path_from_sym(_sym_addr: *const c_void) -> Option<PathBuf> {
+    None
+}
+
 impl Kiwi {
     /// libkiwi 를 불러오고 모델을 적재한다. 판이 0.25.0 이 아니면 실패한다(분석 결과가 판에 따라 다르다).
     pub fn load(lib: &Path, model: &Path) -> Result<Kiwi, String> {
@@ -139,6 +228,20 @@ impl Kiwi {
             let l = Library::new(lib)
                 .map_err(|e| format!("libkiwi 를 불러오지 못함 ({}): {e}", lib.display()))?;
             let version: FnVersion = sym(&l, b"kiwi_version\0")?;
+            let loaded_path = loaded_library_path_from_sym(version as *const c_void)
+                .or_else(|| {
+                    // 단독 파일명(`libkiwi.so`)에서 `dladdr`가 실패했을 때 현재 작업 디렉터리의 동명 미끼 파일을
+                    // 오인하지 않도록 명시적 경로가 주어진 경우에만 파일 존재 폴백을 허용한다 (#26).
+                    if !crate::store::is_bare_library_name(lib) && lib.is_file() {
+                        Some(std::fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf()))
+                    } else {
+                        None
+                    }
+                })
+                // 미확정 폴백: 요청 경로를 그대로 둔다. 단독 파일명이면 `Store` 층이 OS 로더로
+                // 재확정하거나 캐시를 열지 않고 fail-closed 로 거절하고, 비지원 플랫폼에서는
+                // 심볼 경로 해석이 불가하므로 같은 경로로 캐시가 꺼진다(#26).
+                .unwrap_or_else(|| lib.to_path_buf());
             // 반환 포인터를 널 검사 없이 `CStr::from_ptr` 에 넘기면 라이브러리 오류 하나로 프로세스가 죽는다(#815).
             let vp = version();
             if vp.is_null() {
@@ -202,6 +305,7 @@ impl Kiwi {
                 },
             );
             Ok(Kiwi {
+                loaded_path,
                 handle: h,
                 analyze_w,
                 res_word_num,
@@ -215,6 +319,17 @@ impl Kiwi {
                 _lib: l,
             })
         }
+    }
+
+    /// 적재한 `libkiwi` 파일 경로를 반환한다 (#26).
+    ///
+    /// `dladdr`/`GetModuleHandleExW`로 실제 매핑 파일을 확정했을 때만 정규화된 적재 경로다.
+    /// 확정 불가·비지원 플랫폼(`not(unix/windows)`)에서는 요청 경로를 그대로 돌려주는
+    /// 미확정 폴백이며, `Store::open_with_lib`/`try_namespaces_with_lib`에 넘기면
+    /// 단독 파일명은 OS 로더 재확정 또는 오류(`Err`)로 처리되고 절대 상수 센티널 해시로
+    /// 바뀌지 않는다.
+    pub fn loaded_lib_path(&self) -> &Path {
+        &self.loaded_path
     }
 
     /// `kiwi.tokenize(text)` (top 1). 위치는 코드 포인트 단위.
@@ -361,6 +476,35 @@ impl Drop for Kiwi {
     fn drop(&mut self) {
         unsafe {
             (self.close)(self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv10_loaded_library_path_from_sym_resolves_real_mapped_binary_and_rejects_null() {
+        assert!(
+            loaded_library_path_from_sym(std::ptr::null()).is_none(),
+            "널 심볼 포인터는 None 이어야 함"
+        );
+        let sym_ptr = loaded_library_path_from_sym as *const () as *const c_void;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let p = loaded_library_path_from_sym(sym_ptr).expect(
+                "지원 플랫폼(Linux/macOS/Windows)에서는 매핑된 현재 바이너리 심볼 경로가 반드시 Some 이어야 함",
+            );
+            assert!(
+                p.is_file(),
+                "해석된 적재 바이너리 경로는 실제 파일이어야 함: {}",
+                p.display()
+            );
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        if let Some(p) = loaded_library_path_from_sym(sym_ptr) {
+            assert!(p.is_file());
         }
     }
 }

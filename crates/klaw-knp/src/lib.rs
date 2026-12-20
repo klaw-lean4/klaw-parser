@@ -306,7 +306,7 @@ impl Analyzer {
         // Kiwi 적재가 실패하는 실행에서 캐시 폴더·파일·테이블 생성이나 옛 이름공간 삭제가
         // 먼저 일어나지 않도록 모델 적재 뒤에 캐시를 연다.
         let kw = kiwi::Kiwi::load(Path::new(&l), &m)?;
-        let st = store::Store::open_default_with_lib(&m.to_string_lossy(), Some(Path::new(&l)));
+        let st = store::Store::open_default_with_lib(&m, Some(kw.loaded_lib_path()));
         Ok(Analyzer::with_store(kw, st))
     }
 

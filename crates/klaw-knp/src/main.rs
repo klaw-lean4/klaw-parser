@@ -586,16 +586,13 @@ fn read_batch_with_limit<B: BufRead>(
 }
 
 fn cache_sig_json() -> String {
-    serde_json::json!({
-        "schema": 1,
-        "binary": "klaw-knp",
-        "bin_hash": env!("KLAW_KNP_CODE_SEM_HASH"),
-        "sub_hashes": {
-            "np_grammar": env!("KLAW_KNP_SUB_NP_GRAMMAR_HASH"),
-            "store": env!("KLAW_KNP_SUB_STORE_HASH"),
-        }
-    })
-    .to_string()
+    // `serde_json/preserve_order` 피처 활성 여부와 무관하게 고정된 키 순서로 직렬화한다 (`INV-06`, #26).
+    format!(
+        r#"{{"schema":1,"binary":"klaw-knp","bin_hash":"{}","sub_hashes":{{"np_grammar":"{}","store":"{}"}}}}"#,
+        env!("KLAW_KNP_CODE_SEM_HASH"),
+        env!("KLAW_KNP_SUB_NP_GRAMMAR_HASH"),
+        env!("KLAW_KNP_SUB_STORE_HASH"),
+    )
 }
 
 fn run() -> Result<(), String> {
@@ -765,6 +762,14 @@ fn main() {
         std::process::exit(2);
     }
 }
+
+#[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_for_test;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../subhash_specs.rs"]
+mod subhash_specs_for_test;
 
 #[cfg(test)]
 mod tests {
@@ -1167,8 +1172,19 @@ mod tests {
 
     #[test]
     fn inv10_knp_cache_sig_json_schema_and_subhashes() {
-        let v: serde_json::Value =
-            serde_json::from_str(&cache_sig_json()).expect("valid knp cache-sig json");
+        let raw = cache_sig_json();
+        assert!(
+            raw.starts_with(r#"{"schema":1,"binary":"klaw-knp","bin_hash":"KLW_KNP_ALL_"#),
+            "cache-sig top-level key order must be deterministic: {raw}"
+        );
+        let p_np = raw.find(r#""np_grammar":"#).expect("np_grammar");
+        let p_st = raw.find(r#""store":"#).expect("store");
+        assert!(
+            p_np < p_st,
+            "sub_hashes keys must be strictly ordered: {raw}"
+        );
+
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid knp cache-sig json");
         assert_eq!(v["schema"], 1);
         assert_eq!(v["binary"], "klaw-knp");
         assert!(v["bin_hash"]
@@ -1183,6 +1199,87 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .starts_with("KLW_KNP_STORE_"));
+    }
+
+    #[test]
+    fn inv10_knp_subhash_dependency_closure_issue26() {
+        let calc = |base: &Path| {
+            let np = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::NP_GRAMMAR_FILES,
+                subhash_specs_for_test::NP_GRAMMAR_PREFIX,
+            );
+            let st = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::STORE_FILES,
+                subhash_specs_for_test::STORE_PREFIX,
+            );
+            (np, st)
+        };
+
+        // 실제 컴파일 시 `build.rs`가 구운 `cache_sig_json()`의 서브해시가 `subhash_specs.rs` 계산값과 정확히 일치해야 함
+        let real_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let real_sigs = calc(real_manifest);
+        let live_json: serde_json::Value =
+            serde_json::from_str(&cache_sig_json()).expect("valid knp cache_sig_json");
+        assert_eq!(
+            live_json["sub_hashes"]["np_grammar"].as_str().unwrap(),
+            real_sigs.0
+        );
+        assert_eq!(
+            live_json["sub_hashes"]["store"].as_str().unwrap(),
+            real_sigs.1
+        );
+
+        let dir = std::env::temp_dir().join(format!("klaw_knp_subhash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let knp = dir.join("crates").join("klaw-knp");
+        std::fs::create_dir_all(knp.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(
+            dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates").join("buildsig.rs"),
+            include_bytes!("../../buildsig.rs"),
+        )
+        .unwrap();
+        std::fs::write(knp.join("Cargo.toml"), "[package]\nname = \"klaw-knp\"\n").unwrap();
+        std::fs::write(knp.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            knp.join("subhash_specs.rs"),
+            include_bytes!("../subhash_specs.rs"),
+        )
+        .unwrap();
+        for f in ["kiwi.rs", "lib.rs", "main.rs", "np.rs", "store.rs"] {
+            std::fs::write(
+                knp.join("src").join(f),
+                format!("pub fn f() -> usize {{ {} }}\n", f.len()),
+            )
+            .unwrap();
+        }
+        let s0 = calc(&knp);
+        // 양성: np.rs 토큰 변경 시 np_grammar 와 store 둘 다 무효화되어야 함 (`store.rs`가 `np.rs` 검증 함수 및 소스를 사용)
+        std::fs::write(knp.join("src/np.rs"), "pub fn f() -> usize { 999 }\n").unwrap();
+        let s_np = calc(&knp);
+        assert_ne!(s0.0, s_np.0, "np.rs edit must invalidate np_grammar");
+        assert_ne!(s0.1, s_np.1, "np.rs edit must invalidate store");
+
+        // 양성 2: kiwi.rs 토큰 변경 시 np_grammar 와 store 둘 다 무효화되어야 함
+        std::fs::write(knp.join("src/kiwi.rs"), "pub fn f() -> usize { 888 }\n").unwrap();
+        let s_kw = calc(&knp);
+        assert_ne!(s_np.0, s_kw.0, "kiwi.rs edit must invalidate np_grammar");
+        assert_ne!(s_np.1, s_kw.1, "kiwi.rs edit must invalidate store");
+
+        // 음성: store.rs 전용 변경 시 np_grammar 는 불변이고 store 만 무효화되어야 함
+        std::fs::write(knp.join("src/store.rs"), "pub fn f() -> usize { 777 }\n").unwrap();
+        let s_st = calc(&knp);
+        assert_eq!(s_kw.0, s_st.0, "store.rs edit must preserve np_grammar");
+        assert_ne!(s_kw.1, s_st.1, "store.rs edit must invalidate store");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
