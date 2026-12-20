@@ -149,6 +149,8 @@ impl BoundedMemo {
         Some(self.node(i).val.clone())
     }
 
+    /// 같은 TKey 를 두 작업 스레드가 동시에 계산해 뒤늦게 넣더라도 analyze_body 는 순수 결정적 함수이므로
+    /// 먼저 들어간 Arc<Res> 를 공유 반환해 중복 노드 할당과 바이트 이중 집계를 막는다(#11).
     fn insert(&mut self, k: TKey, v: Arc<Res>) -> Arc<Res> {
         if self.cap == 0 || self.max_bytes == 0 {
             return v;
@@ -218,22 +220,47 @@ pub struct Analysis {
 
 /// 텍스트에서 템플릿 열쇠를 만들고, 인용이 MAX_REFS 를 넘으면 그 줄의 절단 실패 결과를 함께 돌려준다.
 /// 실행 전체를 실패시키지 않고 줄 단위 실패로 처리하기 위한 순수 경계다.
+fn truncated_limit_res() -> Arc<Res> {
+    Arc::new(Res {
+        ok: false,
+        why: Some("grammar"),
+        readings: vec![],
+        heads: vec![],
+        truncated: true,
+    })
+}
+
 fn key_and_limit_truncation(text: &str) -> (TKey, Vec<String>, Option<Arc<Res>>) {
+    if text.len() > np::MAX_TEXT_BYTES {
+        // 열쇠 본문을 빈 문자열로 두면 서로 다른 거대 입력이 `--templates` 산출물에서 같은 열쇠
+        // `["",0]` 으로 뭉친다. 앞부분과 전체 바이트 수·내용 해시(앞 8바이트)를 넣어 열쇠를 구분하되
+        // 본문 전체를 열쇠(메모·산출물)에 넣지 않는다.
+        let prefix: String = text.chars().take(64).collect();
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(text.as_bytes());
+            let d = h.finalize();
+            d.iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let key = TKey {
+            body: format!("{prefix}…<truncated:{}:{digest}>", text.len()),
+            n_refs: 0,
+            pfx: "Qref".to_string(),
+        };
+        return (key, Vec::new(), Some(truncated_limit_res()));
+    }
     let (body, refs, pfx) = np::template_of(text);
     let key = TKey {
         body,
         n_refs: refs.len(),
         pfx,
     };
-    if key.n_refs > np::MAX_REFS {
-        let template = Arc::new(Res {
-            ok: false,
-            why: Some("grammar"),
-            readings: vec![],
-            heads: vec![],
-            truncated: true,
-        });
-        (key, refs, Some(template))
+    if key.n_refs > np::MAX_REFS || key.body.len() > np::MAX_BODY_BYTES {
+        (key, refs, Some(truncated_limit_res()))
     } else {
         (key, refs, None)
     }
@@ -331,7 +358,13 @@ impl Analyzer {
         }
         let mut todo: Vec<(TKey, Vec<String>, Vec<(np::K, String)>)> = Vec::new();
         for text in texts {
+            if text.len() > np::MAX_TEXT_BYTES {
+                continue;
+            }
             let (body, refs, pfx) = np::template_of(text);
+            if body.len() > np::MAX_BODY_BYTES || refs.len() > np::MAX_REFS {
+                continue;
+            }
             let key = TKey {
                 body,
                 n_refs: refs.len(),
@@ -679,5 +712,59 @@ mod fix815_tests {
             Analyzer::load(None, Some("   ")).is_err(),
             "공백뿐인 model 인자는 폴백하면 안 됨"
         );
+    }
+
+    #[test]
+    fn text_and_body_byte_caps_truncate_and_memo_deduplicates_concurrent_insert() {
+        // 1) MAX_TEXT_BYTES 및 MAX_BODY_BYTES 초과는 토큰화 전 절단 실패(truncated: true)로 전환
+        let huge_text = "가".repeat(np::MAX_TEXT_BYTES / 3 + 10);
+        assert!(huge_text.len() > np::MAX_TEXT_BYTES);
+        let (k_huge, refs_huge, tr_huge) = key_and_limit_truncation(&huge_text);
+        assert!(refs_huge.is_empty());
+        assert!(
+            !k_huge.body.is_empty() && k_huge.body.len() < 256,
+            "거대 입력 열쇠가 빈 본문으로 뭉치거나 본문 전체를 담습니다: len={}",
+            k_huge.body.len()
+        );
+        // 서로 다른 거대 입력은 서로 다른 열쇠를 받는다(예전에는 둘 다 ["",0] 이었다).
+        let huge_other = format!("나{huge_text}");
+        let (k_other, _refs_other, _tr_other) = key_and_limit_truncation(&huge_other);
+        assert_ne!(
+            k_huge.to_json(),
+            k_other.to_json(),
+            "서로 다른 거대 입력이 --templates 에서 같은 열쇠로 뭉칩니다"
+        );
+        let r_huge = tr_huge.expect("MAX_TEXT_BYTES 초과는 절단 결과여야 함");
+        assert!(!r_huge.ok && r_huge.truncated && r_huge.why == Some("grammar"));
+
+        let over_body = "가".repeat(np::MAX_BODY_BYTES / 3 + 10);
+        assert!(over_body.len() > np::MAX_BODY_BYTES && over_body.len() <= np::MAX_TEXT_BYTES);
+        let (_k_body, _refs_body, tr_body) = key_and_limit_truncation(&over_body);
+        let r_body = tr_body.expect("MAX_BODY_BYTES 초과는 절단 결과여야 함");
+        assert!(!r_body.ok && r_body.truncated && r_body.why == Some("grammar"));
+
+        // 양성 대조: 정상 길이 본문은 절단되지 않는다.
+        let (_k_ok, _refs_ok, tr_ok) = key_and_limit_truncation("국세청장의 승인");
+        assert!(tr_ok.is_none());
+
+        // 2) BoundedMemo 동시 계산 경합 시 늦은 insert 는 첫 Arc<Res> 를 공유하고 바이트/개수를 이중 집계하지 않는다.
+        let mut memo = BoundedMemo::with_cap_and_bytes(8, 64 * 1024);
+        let key = TKey {
+            body: "승인".to_string(),
+            n_refs: 0,
+            pfx: "Qref".to_string(),
+        };
+        let first = Arc::new(np::gram_only(&[(np::K::N, "승인".to_string())]));
+        let second = Arc::new(np::gram_only(&[(np::K::N, "승인".to_string())]));
+        let out1 = memo.insert(key.clone(), first.clone());
+        let bytes_after_first = memo.bytes;
+        let out2 = memo.insert(key.clone(), second);
+        assert!(Arc::ptr_eq(&out1, &first));
+        assert!(
+            Arc::ptr_eq(&out2, &first),
+            "동일 열쇠 중복 삽입은 기존 Arc 를 공유해야 함"
+        );
+        assert_eq!(memo.len(), 1);
+        assert_eq!(memo.bytes, bytes_after_first);
     }
 }

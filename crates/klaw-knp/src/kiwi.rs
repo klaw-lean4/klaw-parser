@@ -397,6 +397,10 @@ impl Kiwi {
                     (self.res_close)(res);
                     return Err("kiwi_res_* 실패".into());
                 }
+                if l == 0 {
+                    (self.res_close)(res);
+                    return Err(format!("kiwi 토큰의 길이가 0 입니다(위치 {p})"));
+                }
                 let (p, l) = (p as usize, l as usize);
                 let max = cp_floor.len() - 1;
                 // 범위 밖 위치는 오류다. 예전에는 끝으로 clamp 해 길이 0 토큰을 만들었다.
@@ -435,6 +439,10 @@ impl Kiwi {
                 }
                 let b = cp_floor[p];
                 let e = cp_ceil[p + l];
+                if e <= b {
+                    (self.res_close)(res);
+                    return Err(format!("kiwi 토큰의 코드 포인트 길이가 0 입니다(위치 {p})"));
+                }
                 out.push(Token {
                     form,
                     tag,

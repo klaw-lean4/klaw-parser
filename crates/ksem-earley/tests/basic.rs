@@ -469,3 +469,258 @@ fn lean_closed_tables_rows_follow_items_and_enforce_byte_budget_and_ranges() {
     ri_over_rules.ri = 99;
     assert!(lean_closed_tables(&g, &[ri_over_rules], 4).is_err());
 }
+
+
+fn parse_lean_nat_lists(s: &str) -> Vec<Vec<usize>> {
+    let trimmed = s.trim();
+    assert!(trimmed.starts_with('[') && trimmed.ends_with(']'));
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '[' => {
+                if depth == 0 {
+                    start = idx;
+                }
+                depth += 1;
+            }
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let sub = inner[start + 1..idx].trim();
+                    let row = if sub.is_empty() {
+                        Vec::new()
+                    } else {
+                        sub.split(',')
+                            .map(|tok| tok.trim().parse::<usize>().unwrap())
+                            .collect()
+                    };
+                    out.push(row);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Lean KLawC.Theories.EarleyCert.reqOk 의 정의를 그대로 옮긴 검증기.
+fn mirror_lean_req_ok(g: &Grammar, sym_req_lists: &[Vec<usize>], rule_req_lists: &[Vec<usize>]) -> bool {
+    let rules_ok = (0..g.rules.len()).all(|ri| {
+        let r = &g.rules[ri];
+        let rq = rule_req_lists.get(ri).cloned().unwrap_or_default();
+        let rhs_u: Vec<usize> = r
+            .rhs
+            .iter()
+            .flat_map(|&x| sym_req_lists.get(x).cloned().unwrap_or_default())
+            .collect();
+        let lhs_sr = sym_req_lists.get(r.lhs).cloned().unwrap_or_default();
+        rq.iter().all(|t| rhs_u.contains(t)) && lhs_sr.iter().all(|t| rq.contains(t))
+    });
+    // Lean `reqOk` 는 단말 검사를 `List.range symReq.length` 범위로 돈다(길이가 어긋나면 그 자체가 어긋남).
+    let terms_ok = (0..sym_req_lists.len()).all(|s| {
+        g.is_nonterm(s)
+            || sym_req_lists
+                .get(s)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .all(|x| x == s)
+    });
+    rules_ok && terms_ok
+}
+
+#[test]
+fn ruleless_nonterminal_lean_req_ok_and_linear_certificate_and_mutated_bounds() {
+    // 1) 규칙 없는 비-nullable 비단말(기호 1 = U)이 포함된 문법:
+    //    0: S (NT), 1: U (규칙 없는 NT), 2: t0 (단말), 3: t1 (단말)
+    let base_rules = vec![
+        Rule { lhs: 0, rhs: vec![2], req: 0 },
+        Rule { lhs: 0, rhs: vec![1, 3], req: 0 },
+    ];
+    let tmp = Grammar::new(4, 0b0011, 0, base_rules, None, None, Limits::default()).unwrap();
+    let sr = sym_req(&tmp);
+    // U(1)는 생성 규칙이 없고 nullable도 아니므로 전체 단말 마스크(0b1100)를 유지한다.
+    assert_eq!(sr[1], 0b1100);
+    assert_eq!(sr[0], 0b0100); // S -> t0 갈래와의 교집합으로 t0 만 필수
+
+    // 양성 대조: 고정점 요구 마스크로 생성한 문법의 lean_req 는 Lean reqOk 를 정확히 만족한다.
+    let checked_rules = vec![
+        Rule { lhs: 0, rhs: vec![2], req: sr[2] },
+        Rule { lhs: 0, rhs: vec![1, 3], req: sr[1] | sr[3] },
+    ];
+    let g_req = Grammar::new(4, 0b0011, 0, checked_rules, None, None, Limits::default()).unwrap();
+    let (srs, rrs) = lean_req(&g_req);
+    let sr_lists = parse_lean_nat_lists(&srs);
+    let rr_lists = parse_lean_nat_lists(&rrs);
+    // 양성 대조가 공허하지 않게 정확한 값과 길이를 단언한다(빈 목록·길이 불일치가 통과하지 않음).
+    assert_eq!(sr_lists.len(), g_req.num_syms, "symReq 길이는 num_syms 와 같아야 합니다");
+    assert_eq!(rr_lists.len(), g_req.rules.len(), "ruleReq 길이는 규칙 수와 같아야 합니다");
+    assert_eq!(srs, "[[2], [2, 3], [2], [3]]");
+    assert_eq!(rrs, "[[2], [2, 3]]");
+    assert!(mirror_lean_req_ok(&g_req, &sr_lists, &rr_lists));
+
+    // 음성 대조: Lean reqOk 에서 단말 기호 요구 집합에 다른 단말을 섞거나, 우변 밖 단말 비트를 요구하면 거부된다.
+    let mut bad_sr = sr_lists.clone();
+    bad_sr[2].push(3);
+    assert!(!mirror_lean_req_ok(&g_req, &bad_sr, &rr_lists));
+    // 미러의 나머지 두 조건(lhs_sr ⊆ rule_req, rule_req ⊆ rhs_u)도 위반을 실제로 거부한다.
+    let mut bad_lhs_subset = rr_lists.clone();
+    bad_lhs_subset[0].clear();
+    assert!(!mirror_lean_req_ok(&g_req, &sr_lists, &bad_lhs_subset));
+    let mut bad_rhs_superset = rr_lists.clone();
+    bad_rhs_superset[0].push(3);
+    assert!(!mirror_lean_req_ok(&g_req, &sr_lists, &bad_rhs_superset));
+    let bad_rule = vec![Rule { lhs: 0, rhs: vec![2], req: 1 << 3 }];
+    assert_eq!(
+        Grammar::new(4, 0b0011, 0, bad_rule, None, None, Limits::default()).err(),
+        Some(Error::RuleReq(0))
+    );
+
+    // 2) 깊은 유도 사슬(어절 800개)에서 certificate 와 check_closed_with 가 완료되고
+    //    check_certificate 를 통과한다. 이차 재스캔으로 되돌아가면 이 규모가 크게 느려지지만,
+    //    시간 단언은 불안정하므로 규모 완료 자체를 회귀 가드로 둔다.
+    let deep_lim = Limits { max_rules: 16, max_rhs: 4, max_len: 900 };
+    // 0: S (NT), 1: A (NT), 2: t (단말)
+    // S -> A S | A, A -> t (우재귀 사슬: 완성 순서가 뒤에서 앞으로 풀려 과거 retain 루프에서 O(N^2) 패스 유발)
+    let deep_g = Grammar::new(
+        3,
+        0b011,
+        0,
+        vec![
+            Rule { lhs: 0, rhs: vec![1, 0], req: 1 << 2 },
+            Rule { lhs: 0, rhs: vec![1], req: 1 << 2 },
+            Rule { lhs: 1, rhs: vec![2], req: 1 << 2 },
+        ],
+        None,
+        None,
+        deep_lim,
+    )
+    .unwrap();
+    let deep_lat = vec![vec![2usize]; 800];
+    let mut deep_chart = recognize(&deep_g, &deep_lat, 0).unwrap();
+    assert!(deep_chart.parsed(0));
+    let (cert, missing) = certificate(&deep_chart);
+    assert_eq!(missing, 0);
+    assert_eq!(cert.len(), deep_chart.items.len());
+    assert_eq!(check_certificate(&deep_g, &deep_lat, &cert), Ok(()));
+    assert!(check_closed_with(&deep_g, &deep_lat, 0, &deep_chart.items, true).is_ok());
+
+    // 3) 음성/방어 대조: 공개 필드 Chart.items 에 근거 없는 항목이나 범위 밖 규칙 항목을 주입해도
+    //    패닉하지 않고 missing 으로 정확히 집계하며, 방출된 인증서는 여전히 check_certificate 를 만족한다.
+    let mut bogus_unjust = deep_chart.items[0].clone();
+    bogus_unjust.dot = 1;
+    bogus_unjust.k = 1;
+    bogus_unjust.org = 0;
+    let mut bogus_oob = deep_chart.items[0].clone();
+    bogus_oob.ri = 999;
+    deep_chart.items.push(bogus_unjust);
+    deep_chart.items.push(bogus_oob);
+    let (cert_mut, missing_mut) = certificate(&deep_chart);
+    assert_eq!(missing_mut, 2);
+    assert_eq!(check_certificate(&deep_g, &deep_lat, &cert_mut), Ok(()));
+}
+
+#[test]
+fn tampered_public_fields_never_panic_in_certificate_sym_req_and_closed_check() {
+    // 1) 변조된 `Grammar.num_syms = 100`: sym_req·lean_req·check_closed_with 가
+    //    시프트 오버플로 패닉 없이 방어한다(u64 비트 폭으로 자름 / 유효하지 않은 기호 수로 거부).
+    let rules = vec![
+        Rule { lhs: 0, rhs: vec![1, 0], req: 1 << 2 },
+        Rule { lhs: 0, rhs: vec![1], req: 1 << 2 },
+        Rule { lhs: 1, rhs: vec![2], req: 1 << 2 },
+    ];
+    let g = Grammar::new(3, 0b011, 0, rules, None, None, Limits::default()).unwrap();
+    let mut g_bad = g.clone();
+    g_bad.num_syms = 100;
+    let sr_bad = sym_req(&g_bad);
+    assert!(sr_bad.len() <= MAX_SYMS, "변조된 num_syms 는 MAX_SYMS 로 잘려야 함: {}", sr_bad.len());
+    let (srs_bad, rrs_bad) = lean_req(&g_bad);
+    assert!(parse_lean_nat_lists(&srs_bad).len() <= MAX_SYMS);
+    assert!(parse_lean_nat_lists(&rrs_bad).len() == g_bad.rules.len());
+    assert!(check_closed_with(&g_bad, &[vec![70]], 0, &[], false).is_err());
+    assert!(check_closed_with(&g_bad, &[vec![2]], 0, &[], false).is_err());
+
+    // 2) 역포인터가 가리키는 앞 항목의 공개 필드 `dot` 만 `usize::MAX` 로 바꿔도
+    //    certificate() 가 `ep.dot + 1` 오버플로 패닉 없이 missing 을 돌려주고,
+    //    방출된 인증서는 check_certificate 를 통과한다.
+    let lat = vec![vec![2usize]; 4];
+    let mut chart = recognize(&g, &lat, 0).unwrap();
+    assert!(chart.parsed(0));
+    let target = {
+        let mut found = None;
+        'outer: for (id, it) in chart.items.iter().enumerate() {
+            if it.dot == 0 {
+                continue;
+            }
+            for e in chart.bps(id) {
+                if let Some(p) = chart.slot(e.m, it.ri, it.dot - 1, it.org) {
+                    if p != id {
+                        found = Some(p);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        found
+    };
+    let p = target.expect("변조 대상 앞 항목을 찾지 못함");
+    chart.items[p].dot = usize::MAX;
+    let (cert, missing) = certificate(&chart);
+    assert!(missing >= 1, "변조된 앞 항목에 기대던 항목은 missing 이어야 함: {missing}");
+    assert_eq!(check_certificate(&g, &lat, &cert), Ok(()));
+}
+
+#[test]
+fn tampered_scalars_and_rule_index_never_hang_or_panic() {
+    // 양성 대조: 변조 없는 문법·차트는 그대로 동작한다.
+    let g = g();
+    let lat = [vec![1usize], vec![2]];
+    let c = recognize(&g, &lat, 0).unwrap();
+    assert_eq!(c.best_prefix(), 1);
+    let (gs, _, _) = lean_cert(&g, &lat, &[]);
+    assert!(gs.contains("nonterm := [true, false, false]"), "{gs}");
+
+    // 음성 대조 1: `Chart.n = usize::MAX` 변조에서도 best_prefix가 변조값에 비례해
+    // 훑지 않고 즉시 반환한다(과잉 무효화 방향, 패닉·무한 점유 없음).
+    let mut c_bad = recognize(&g, &lat, 0).unwrap();
+    c_bad.n = usize::MAX;
+    assert!(c_bad.best_prefix() <= g.limits.max_len);
+
+    // 음성 대조 2: `Grammar.num_syms = usize::MAX` 변조에서도 lean_cert의 nonterm
+    // 목록이 MAX_SYMS로 잘린다.
+    let mut g_bad = g.clone();
+    g_bad.num_syms = usize::MAX;
+    let (gs_bad, _, _) = lean_cert(&g_bad, &lat, &[]);
+    let nonterm_list = gs_bad.split("nonterm := [").nth(1).and_then(|rest| rest.split(']').next()).expect("nonterm 목록 없음");
+    assert_eq!(nonterm_list.split(", ").count(), MAX_SYMS, "{gs_bad}");
+
+    // 음성 대조 3: 내용이 어긋난 by_lhs·rules 변조는 recognize 진입부에서 Err로
+    // 거부된다(인덱스·시프트 패닉 없음).
+    let mut g_by_lhs = g.clone();
+    g_by_lhs.by_lhs[0] = vec![999];
+    assert_eq!(recognize(&g_by_lhs, &lat, 0).err(), Some(Error::Mask));
+
+    let mut g_rhs = g.clone();
+    g_rhs.rules[0].rhs = vec![100];
+    assert_eq!(recognize(&g_rhs, &lat, 0).err(), Some(Error::RhsSym(0)));
+
+    let mut g_lhs = g.clone();
+    g_lhs.rules[0].lhs = 100;
+    assert_eq!(recognize(&g_lhs, &lat, 0).err(), Some(Error::RuleShape(0)));
+
+    // 규칙이 by_lhs에서 빠진 변조(예측 누락으로 건전성이 깨지는 형태)도 거부한다.
+    let mut g_missing = g.clone();
+    g_missing.by_lhs[0].pop();
+    assert_eq!(recognize(&g_missing, &lat, 0).err(), Some(Error::Mask));
+
+    // 우변 길이를 늘려 dot_off와 어긋난 변조(슬롯 코드 겹침)도 거부한다.
+    let mut g_dot = g.clone();
+    g_dot.rules[1].rhs = vec![1, 1];
+    assert_eq!(recognize(&g_dot, &lat, 0).err(), Some(Error::Mask));
+}

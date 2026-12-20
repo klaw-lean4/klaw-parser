@@ -59,9 +59,12 @@ pub struct Rule {
 
 /// 검증된 문맥자유문법.
 ///
-/// 불변식: `Grammar::new`로 생성한 값을 변조하지 않아야 `by_lhs`·`dot_off`·`nullable`·`req`
-/// 건전성이 보장됩니다(공개 질의 함수는 변조 시에도 패닉하지 않고 경계를 방어합니다).
-/// 규칙 목록은 `(lhs, rhs)` 중복 없는 집합이어야 합니다.
+/// 불변식 및 공개 필드 계약:
+/// - 다운스트림 직렬화·GPU 커널 업로드(`ksem-front`, `klaw-gpu`)의 무복사 읽기를 위해 메타데이터 필드를
+///   공개하되, 내부 점 색인(`dot_off`, `dots`)은 비공개로 봉인해 외부 리터럴 생성을 차단합니다.
+/// - `Grammar::new`가 검증한 필드를 사후에 가변 참조로 변조하면 인식·유도 건전성이 깨질 수 있으나,
+///   모든 공개 질의·인증·검증 함수는 범위 밖 인덱스에 패닉하지 않고 방어합니다.
+/// - 규칙 목록은 `(lhs, rhs)` 중복 없는 집합이어야 합니다.
 #[derive(Clone, Debug)]
 pub struct Grammar {
     pub num_syms: usize,
@@ -86,6 +89,9 @@ fn compute_sym_req(
     by_lhs: &[Vec<usize>],
     bound_by_rule_req: bool,
 ) -> Vec<u64> {
+    // 사후 변조된 `Grammar.num_syms` 가 u64 비트 폭을 넘으면 `nonterm >> s`·`1u64 << s` 가
+    // 시프트 오버플로로 패닉한다. 공개 필드 계약(비패닉 경계 방어)에 따라 비트 폭으로 자른다.
+    let num_syms = num_syms.min(MAX_SYMS);
     let is_nt = |s: usize| s < num_syms && ((nonterm >> s) & 1 == 1);
     let all_term: u64 = (0..num_syms).filter(|&s| !is_nt(s)).fold(0, |a, s| a | (1u64 << s));
     let mut req: Vec<u64> = (0..num_syms)
@@ -321,7 +327,10 @@ thread_local! {
 
 /// 인식이 끝난 차트. 항목 번호는 삽입 순서입니다.
 ///
-/// 불변식: `recognize` / `recognize_with`가 만든 `g`·`n`·`items`를 변조하지 않아야 합니다.
+/// 불변식 및 공개 필드 계약:
+/// - `g`·`n`·`items`는 읽기 전용 검사를 위해 공개되며, 내부 슬롯·역포인터 판(`slots`, `bp`)은 비공개입니다.
+/// - `recognize` / `recognize_with`가 만든 필드를 사후 변조하면 차트 닫힘·인증 건전성이 깨질 수 있으나,
+///   `slot`·`bps`·`extract_dag`·`certificate` 등 공개 함수는 변조된 좌표에서도 패닉하지 않습니다.
 pub struct Chart<'g> {
     pub g: &'g Grammar,
     pub n: usize,
@@ -391,7 +400,12 @@ impl<'g> Chart<'g> {
 
     /// 파싱되지 않았을 때 C판이 돌려주는 값: `Elems`나 `Args`가 `[0, k)`를 덮는 가장 큰 `k`.
     pub fn best_prefix(&self) -> usize {
-        for k in (0..=self.n).rev() {
+        // 변조된 `Chart.n`(또는 `limits.max_len`)에 비례해 훑으면 종료가 보장되지 않는다.
+        // 정상 차트는 `n <= max_len`이고, 생성 시 `(max_len + 1)^2 * dots <= MAX_TABLE_CELLS`
+        // (`dots >= 1`)라 `max_len < 2^13`이므로, 스캔 상한을 그 범위 안으로 자른다.
+        // 상한을 넘는 변조 차트는 과잉 무효화 방향으로 0에 가깝게 떨어질 뿐 패닉·무한 점유는 없다.
+        let cap = self.n.min(self.g.limits.max_len).min(1 << 13);
+        for k in (0..=cap).rev() {
             if self.g.elems_sym.is_some_and(|s| self.complete_at(s, 0, k))
                 || self.g.args_sym.is_some_and(|s| self.complete_at(s, 0, k))
             {
@@ -472,6 +486,59 @@ pub fn recognize_with<'g>(
         return Err(Error::StartSym);
     }
     if g.num_syms == 0 || g.num_syms > MAX_SYMS || g.by_lhs.len() != g.num_syms || g.dot_off.len() != g.rules.len() {
+        return Err(Error::Mask);
+    }
+    // 공개 필드 사후 변조 방어: 형상만 맞고 내용이 어긋난 `by_lhs`·`rules`는 아래
+    // `g.rules[ri]`·`pos[k] >> sym`·`waits[org][lhs]`에서 패닉하거나, 어긋난 `dot_off`와
+    // 결합해 슬롯 코드가 겹쳐 항목이 중복·폭증할 수 있다. `Grammar::new`의 검증 중
+    // 패닉·자원 경계에 닿는 항목을 진입부에서 다시 확인해 `Err`로 거부한다.
+    // (인식 건전성 자체는 변조 시 보장되지 않는다는 계약은 그대로다.)
+    let valid_mask: u64 = if g.num_syms == MAX_SYMS { u64::MAX } else { (1u64 << g.num_syms) - 1 };
+    if (g.nonterm & !valid_mask) != 0 || (g.nullable & !valid_mask) != 0 || (g.nullable & !g.nonterm) != 0 {
+        return Err(Error::Mask);
+    }
+    if g.elems_sym.is_some_and(|s| !g.is_nonterm(s))
+        || g.args_sym.is_some_and(|s| !g.is_nonterm(s))
+        || (g.elems_sym.is_some() && g.elems_sym == g.args_sym)
+    {
+        return Err(Error::SpecialSym);
+    }
+    if g.rules.is_empty() || g.rules.len() > g.limits.max_rules {
+        return Err(Error::Rules);
+    }
+    let term_mask = valid_mask & !g.nonterm;
+    let mut expected_dot_off = 0usize;
+    for (ri, r) in g.rules.iter().enumerate() {
+        if r.lhs >= g.num_syms || r.rhs.len() > g.limits.max_rhs {
+            return Err(Error::RuleShape(ri));
+        }
+        if !g.is_nonterm(r.lhs) {
+            return Err(Error::LhsTerm(ri));
+        }
+        if r.rhs.iter().any(|&s| s >= g.num_syms) {
+            return Err(Error::RhsSym(ri));
+        }
+        if (r.req & !term_mask) != 0 {
+            return Err(Error::RuleReq(ri));
+        }
+        if g.dot_off[ri] != expected_dot_off {
+            return Err(Error::Mask);
+        }
+        expected_dot_off = expected_dot_off.checked_add(r.rhs.len() + 1).ok_or(Error::Limits)?;
+    }
+    if expected_dot_off != g.dots {
+        return Err(Error::Mask);
+    }
+    let mut seen_rule = vec![false; g.rules.len()];
+    for (lhs, rlist) in g.by_lhs.iter().enumerate() {
+        for &ri in rlist {
+            if ri >= g.rules.len() || g.rules[ri].lhs != lhs || seen_rule[ri] {
+                return Err(Error::Mask);
+            }
+            seen_rule[ri] = true;
+        }
+    }
+    if seen_rule.iter().any(|&seen| !seen) {
         return Err(Error::Mask);
     }
     let mut pos = vec![0u64; n + 1];
@@ -698,62 +765,119 @@ pub enum Just {
 /// 항목이 늘 앞에 오도록 늘어놓습니다. 근거를 찾지 못한 항목은 넣지 않습니다
 /// (인식기가 맞다면 없어야 하며, 그 수를 함께 돌려줍니다).
 pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
+    use std::collections::{HashMap, VecDeque};
+
+    struct CompEdge {
+        target: usize,
+        prev: usize,
+        gid: usize,
+    }
+
     let g = c.g;
     let nitems = c.items.len();
     let mut pos: Vec<Option<usize>> = vec![None; nitems];
-    let mut out: Vec<(Item, Just)> = Vec::with_capacity(nitems);
-    let mut unresolved: Vec<usize> = (0..nitems).collect();
-    let completed = |sym: usize, i: usize, j: usize, pos_ref: &[Option<usize>]| -> Option<usize> {
-        g.by_lhs.get(sym)?.iter().find_map(|&ri| {
-            let rlen = g.rules.get(ri)?.rhs.len();
-            let slot = c.slot(j, ri, rlen, i)?;
-            pos_ref.get(slot).copied().flatten()
-        })
-    };
-    loop {
-        let mut progress = false;
-        unresolved.retain(|&id| {
-            let it = &c.items[id];
-            let just = if it.dot == 0 {
-                if it.k == it.org && it.k <= c.n && g.rules.get(it.ri).is_some_and(|r| g.is_nonterm(r.lhs)) {
-                    Some(Just::Pred)
-                } else {
-                    None
-                }
-            } else {
-                let mut found = None;
-                for e in c.bps(id) {
-                    let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
-                    let Some(pp) = pos.get(p).copied().flatten() else { continue };
-                    match e.stem {
-                        Some(_) => {
-                            found = Some(Just::Scan(pp));
-                        }
-                        None => {
-                            if let Some(cc) = completed(e.sym, e.m, it.k, &pos) {
-                                found = Some(Just::Comp(pp, cc));
-                            }
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                found
-            };
-            if let Some(j) = just {
-                pos[id] = Some(out.len());
-                out.push((it.clone(), j));
-                progress = true;
-                false
-            } else {
-                true
+    let mut queued = vec![false; nitems];
+    let mut ready: VecDeque<(usize, Just)> = VecDeque::with_capacity(nitems);
+    let mut scan_waiters: Vec<Vec<usize>> = vec![Vec::new(); nitems];
+    let mut prev_edge_waiters: Vec<Vec<usize>> = vec![Vec::new(); nitems];
+    let mut comp_gid_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    let mut comp_edge_waiters: Vec<Vec<usize>> = Vec::new();
+    let mut comp_edges: Vec<CompEdge> = Vec::new();
+
+    for (id, it) in c.items.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else { continue };
+        if !g.is_nonterm(r.lhs) || it.k > c.n || it.org > it.k || it.dot > r.rhs.len() {
+            continue;
+        }
+        if it.dot == 0 {
+            if it.k == it.org {
+                queued[id] = true;
+                ready.push_back((id, Just::Pred));
             }
-        });
-        if !progress || unresolved.is_empty() {
-            break;
+            continue;
+        }
+        let expect_sym = r.rhs[it.dot - 1];
+        for e in c.bps(id) {
+            let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
+            let Some(ep) = c.items.get(p) else { continue };
+            // 변조된 앞 항목의 `dot`(`usize::MAX` 등)·역포인터 `m` 에서도 `+1` 오버플로 패닉이 없어야 한다.
+            if ep.k != e.m
+                || ep.ri != it.ri
+                || ep.dot.checked_add(1) != Some(it.dot)
+                || ep.org != it.org
+            {
+                continue;
+            }
+            match e.stem {
+                Some(_) => {
+                    if e.m.checked_add(1) == Some(it.k) && !g.is_nonterm(expect_sym) {
+                        scan_waiters[p].push(id);
+                    }
+                }
+                None => {
+                    if e.sym == expect_sym && g.is_nonterm(e.sym) && e.m <= it.k {
+                        let gid = match comp_gid_map.get(&(e.sym, e.m, it.k)) {
+                            Some(&gid) => gid,
+                            None => {
+                                let gid = comp_edge_waiters.len();
+                                comp_gid_map.insert((e.sym, e.m, it.k), gid);
+                                comp_edge_waiters.push(Vec::new());
+                                gid
+                            }
+                        };
+                        let eid = comp_edges.len();
+                        comp_edges.push(CompEdge { target: id, prev: p, gid });
+                        prev_edge_waiters[p].push(eid);
+                        comp_edge_waiters[gid].push(eid);
+                    }
+                }
+            }
         }
     }
+
+    let mut item_comp_gid: Vec<Option<usize>> = vec![None; nitems];
+    for (id, it) in c.items.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else { continue };
+        if g.is_nonterm(r.lhs) && it.k <= c.n && it.org <= it.k && it.dot == r.rhs.len() {
+            item_comp_gid[id] = comp_gid_map.get(&(r.lhs, it.org, it.k)).copied();
+        }
+    }
+
+    let mut comp_pos: Vec<Option<usize>> = vec![None; comp_edge_waiters.len()];
+    let mut out: Vec<(Item, Just)> = Vec::with_capacity(nitems);
+
+    while let Some((id, just)) = ready.pop_front() {
+        let cur_pos = out.len();
+        pos[id] = Some(cur_pos);
+        out.push((c.items[id].clone(), just));
+
+        for &target in &scan_waiters[id] {
+            if !queued[target] {
+                queued[target] = true;
+                ready.push_back((target, Just::Scan(cur_pos)));
+            }
+        }
+        for &eid in &prev_edge_waiters[id] {
+            let edge = &comp_edges[eid];
+            let Some(cc) = comp_pos[edge.gid] else { continue };
+            if !queued[edge.target] {
+                queued[edge.target] = true;
+                ready.push_back((edge.target, Just::Comp(cur_pos, cc)));
+            }
+        }
+        if let Some(gid) = item_comp_gid[id].filter(|&gid| comp_pos[gid].is_none()) {
+            comp_pos[gid] = Some(cur_pos);
+            for &eid in &comp_edge_waiters[gid] {
+                let edge = &comp_edges[eid];
+                let Some(pp) = pos[edge.prev] else { continue };
+                if !queued[edge.target] {
+                    queued[edge.target] = true;
+                    ready.push_back((edge.target, Just::Comp(pp, cur_pos)));
+                }
+            }
+        }
+    }
+
     let missing = nitems - out.len();
     (out, missing)
 }
@@ -773,8 +897,8 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
                     let ep = &cert[p].0;
                     ep.ri == it.ri
                         && ep.org == it.org
-                        && ep.dot + 1 == it.dot
-                        && ep.k + 1 == it.k
+                        && ep.dot.checked_add(1) == Some(it.dot)
+                        && ep.k.checked_add(1) == Some(it.k)
                         && r.rhs.get(ep.dot).is_some_and(|&s| {
                             !g.is_nonterm(s) && lattice.get(ep.k).is_some_and(|cell| cell.contains(&s))
                         })
@@ -785,7 +909,7 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
                     let (ep, ec) = (&cert[p].0, &cert[cc].0);
                     ep.ri == it.ri
                         && ep.org == it.org
-                        && ep.dot + 1 == it.dot
+                        && ep.dot.checked_add(1) == Some(it.dot)
                         && ec.org == ep.k
                         && ec.k == it.k
                         && g.rules.get(ec.ri).is_some_and(|rc| {
@@ -871,7 +995,9 @@ pub fn lean_cert(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> 
         write!(gs, "⟨{}, {:?}⟩", r.lhs, r.rhs).unwrap();
     }
     gs.push_str("], nonterm := [");
-    for s in 0..g.num_syms {
+    // 변조된 `num_syms`에 비례한 무한 할당을 막는다. 정상 문법은 `num_syms <= MAX_SYMS`라
+    // 출력이 바뀌지 않고, 64를 넘는 기호는 마스크로 표현할 수 없어 항상 `false`다.
+    for s in 0..g.num_syms.min(MAX_SYMS) {
         if s > 0 {
             gs.push_str(", ");
         }
@@ -911,6 +1037,10 @@ pub fn check_closed_with(
     if start >= g.num_syms || !g.is_nonterm(start) {
         return Err("범위 밖이거나 단말인 시작 기호".into());
     }
+    // 변조된 `Grammar.num_syms` 가 64 를 넘으면 흉내 비트 `1u64 << t` 가 시프트 오버플로로 패닉한다.
+    if g.num_syms == 0 || g.num_syms > MAX_SYMS {
+        return Err(format!("유효하지 않은 기호 수: {}", g.num_syms));
+    }
     let n = lattice.len();
     let mut suffix = vec![0u64; n + 1];
     for k in (0..n).rev() {
@@ -931,10 +1061,10 @@ pub fn check_closed_with(
         return Err("좌변이 단말인 규칙".into());
     }
     let need = |k: usize, rj: usize| !prune || g.rules[rj].req & !suffix.get(k).copied().unwrap_or(0) == 0;
-    // 1차 패스: 모든 항목의 규칙·위치·점 범위를 먼저 검증하고 위치별 색인(`by_k`)을 만든다.
-    // 이렇게 해야 완성 의무 검사에서 뒤쪽 항목의 잘못된 `p.ri`로 패닉하지 않는다.
-    let mut by_k: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-    use std::collections::HashSet;
+    // 1차 패스: 모든 항목의 규칙·위치·점 범위를 먼저 검증하고 `(위치, 대기 비단말)` 색인(`wait_nt`)을 만든다.
+    // 완성 항목마다 해당 위치의 전체 항목을 재스캔하지 않고 대기 비단말이 일치하는 항목만 선형 조회한다.
+    use std::collections::{HashMap, HashSet};
+    let mut wait_nt: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     let mut set: HashSet<(usize, usize, usize, usize)> = HashSet::with_capacity(items.len());
     for (x, it) in items.iter().enumerate() {
         let Some(r) = g.rules.get(it.ri) else {
@@ -946,7 +1076,9 @@ pub fn check_closed_with(
         if it.dot > r.rhs.len() {
             return Err(format!("범위 밖 점 위치: 항목 {x}"));
         }
-        by_k[it.k].push(x);
+        if r.rhs.get(it.dot).is_some_and(|&s| g.is_nonterm(s)) {
+            wait_nt.entry((it.k, r.rhs[it.dot])).or_default().push(x);
+        }
         set.insert((it.k, it.ri, it.dot, it.org));
     }
     let has = |k, ri, dot, org| set.contains(&(k, ri, dot, org));
@@ -955,14 +1087,19 @@ pub fn check_closed_with(
             return Err(format!("시작 예측 없음: 규칙 {ri}"));
         }
     }
+    let mut seen_comp: HashSet<(usize, usize, usize)> = HashSet::new();
+    // 예측 의무는 `(위치, 대기 비단말)` 이 같으면 중복 검사하므로 한 번만 본다.
+    let mut seen_pred: HashSet<(usize, usize)> = HashSet::new();
     for (x, it) in items.iter().enumerate() {
         let r = &g.rules[it.ri];
         match r.rhs.get(it.dot) {
             Some(&s) if g.is_nonterm(s) => {
-                if let Some(rlist) = g.by_lhs.get(s) {
-                    for &rj in rlist {
-                        if rj < g.rules.len() && need(it.k, rj) && !has(it.k, rj, 0, it.k) {
-                            return Err(format!("예측 빠짐: 항목 {x}"));
+                if seen_pred.insert((it.k, s)) {
+                    if let Some(rlist) = g.by_lhs.get(s) {
+                        for &rj in rlist {
+                            if rj < g.rules.len() && need(it.k, rj) && !has(it.k, rj, 0, it.k) {
+                                return Err(format!("예측 빠짐: 항목 {x}"));
+                            }
                         }
                     }
                 }
@@ -973,10 +1110,12 @@ pub fn check_closed_with(
                 }
             }
             None => {
-                for &pi in &by_k[it.org] {
-                    let p = &items[pi];
-                    if g.rules[p.ri].rhs.get(p.dot) == Some(&r.lhs) && !has(it.k, p.ri, p.dot + 1, p.org) {
-                        return Err(format!("완성 빠짐: 항목 {x}"));
+                if seen_comp.insert((r.lhs, it.org, it.k)) {
+                    for &pi in wait_nt.get(&(it.org, r.lhs)).map_or(&[][..], Vec::as_slice) {
+                        let p = &items[pi];
+                        if !has(it.k, p.ri, p.dot + 1, p.org) {
+                            return Err(format!("완성 빠짐: 항목 {x}"));
+                        }
                     }
                 }
             }

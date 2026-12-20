@@ -35,12 +35,22 @@ fn flat_keeps_modifier_cells_on_conj() {
         ("conj", Ir::S("및".into())),
         (
             "items",
-            Ir::L(vec![d(vec![("head", Ir::S("승인".into()))]), d(vec![("head", Ir::S("지명".into()))])]),
+            Ir::L(vec![
+                d(vec![("head", Ir::S("승인".into()))]),
+                d(vec![("head", Ir::S("지명".into()))]),
+            ]),
         ),
-        ("gen", Ir::L(vec![d(vec![("head", Ir::S("위원장".into()))])])),
+        (
+            "gen",
+            Ir::L(vec![d(vec![("head", Ir::S("위원장".into()))])]),
+        ),
     ]);
     let f = flat(&conj);
-    assert!(np_key(&f).contains("gen="), "flat 이 접속 dict 의 gen 칸을 버렸습니다: {}", np_key(&f));
+    assert!(
+        np_key(&f).contains("gen="),
+        "flat 이 접속 dict 의 gen 칸을 버렸습니다: {}",
+        np_key(&f)
+    );
 }
 
 #[test]
@@ -56,8 +66,13 @@ fn gram_only_keeps_gen_and_det_readings() {
     let keys: Vec<String> = res.readings.iter().map(np_key).collect();
     assert!(res.ok);
     // 접속 dict 위에 붙은 수식은 접속 키(“,items=” 앞)에 남아야 한다.
-    let top_level_gen = keys.iter().any(|k| k.split(",items=").next().unwrap_or("").contains("gen="));
-    assert!(top_level_gen, "접속 dict 의 gen 칸이 사라졌습니다: {keys:?}");
+    let top_level_gen = keys
+        .iter()
+        .any(|k| k.split(",items=").next().unwrap_or("").contains("gen="));
+    assert!(
+        top_level_gen,
+        "접속 dict 의 gen 칸이 사라졌습니다: {keys:?}"
+    );
     assert!(
         keys.iter().all(|k| k.contains("위원장")),
         "어느 읽기에서 위원장이 사라졌습니다: {keys:?}"
@@ -71,8 +86,13 @@ fn gram_only_keeps_gen_and_det_readings() {
     ];
     let res2 = gram_only(&us2);
     let keys2: Vec<String> = res2.readings.iter().map(np_key).collect();
-    let top_level_det = keys2.iter().any(|k| k.split(",items=").next().unwrap_or("").contains("det="));
-    assert!(top_level_det, "접속 dict 의 det 칸이 사라졌습니다: {keys2:?}");
+    let top_level_det = keys2
+        .iter()
+        .any(|k| k.split(",items=").next().unwrap_or("").contains("det="));
+    assert!(
+        top_level_det,
+        "접속 dict 의 det 칸이 사라졌습니다: {keys2:?}"
+    );
     assert!(
         keys2.iter().all(|k| k.contains("그")),
         "어느 읽기에서 `그` 가 사라졌습니다: {keys2:?}"
@@ -125,12 +145,23 @@ fn model_fingerprint_covers_deep_files_and_empty_dirs() {
     std::fs::create_dir_all(base.join("one")).unwrap();
     let f = deep.join("dict.bin");
     std::fs::write(&f, b"AAAA").unwrap();
-    let fixed = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
-    std::fs::File::options().write(true).open(&f).unwrap().set_times(fixed).unwrap();
+    let fixed = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_times(fixed)
+        .unwrap();
     let (m1, _) = namespaces(base.to_str().unwrap());
 
     std::fs::write(&f, b"BBBB").unwrap();
-    std::fs::File::options().write(true).open(&f).unwrap().set_times(fixed).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_times(fixed)
+        .unwrap();
     let (m2, _) = namespaces(base.to_str().unwrap());
     assert_ne!(m1, m2, "깊은 폴더 파일 내용이 지문에 반영되지 않았습니다");
 
@@ -148,8 +179,14 @@ fn model_fingerprint_follows_dir_symlink_targets() {
     std::fs::create_dir_all(&target).unwrap();
     let f = target.join("dict.bin");
     std::fs::write(&f, b"AAAA").unwrap();
-    let fixed = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
-    std::fs::File::options().write(true).open(&f).unwrap().set_times(fixed).unwrap();
+    let fixed = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_times(fixed)
+        .unwrap();
 
     let base = dir.join("model");
     std::fs::create_dir_all(&base).unwrap();
@@ -157,8 +194,16 @@ fn model_fingerprint_follows_dir_symlink_targets() {
     let (m1, _) = namespaces(base.to_str().unwrap());
 
     std::fs::write(&f, b"BBBB").unwrap();
-    std::fs::File::options().write(true).open(&f).unwrap().set_times(fixed).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_times(fixed)
+        .unwrap();
     let (m2, _) = namespaces(base.to_str().unwrap());
-    assert_ne!(m1, m2, "링크 디렉터리 대상의 파일 내용이 지문에 반영되지 않았습니다");
+    assert_ne!(
+        m1, m2,
+        "링크 디렉터리 대상의 파일 내용이 지문에 반영되지 않았습니다"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
