@@ -5,6 +5,7 @@
 //! 세어 경고로 남긴다 (#756).
 use crate::gate::validate_noun;
 use crate::model::FailureRecord;
+use crate::store::write_atomic_synced;
 use ksem_front::grammar::compute_tags;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,22 +28,19 @@ fn has_jsonl_ext(p: &Path) -> bool {
 
 /// `OUT/sem/*.jsonl` 및 하위(깊이 4까지) `*/sem/*.jsonl`을 모은다.
 ///
-/// - 읽을 수 없는 무관한 디렉터리는 경고만 남기고 건너뛴다.
-/// - `a/b/sem`, `a/p1/p2/sem`, 확장자 `.JSONL` 도 찾는다.
-/// - 심볼릭 링크로 같은 파일에 닿는 경로는 정규화해 한 번만 센다.
+/// - 읽을 수 없는 무관한 디렉터리·메타데이터 실패는 경고만 남기고 건너뛴다.
+/// - `a/b/sem`, `a/p1/p2/sem`, 확장자 `.JSONL` 도 찾되, `sem` 디렉터리의 직속 파일만 수집한다 (#12).
+/// - 심볼릭 링크로 같은 디렉터리를 가리키는 일반 경로가 먼저 방문되어도 `(정규화 경로, here_is_sem)`
+///   쌍으로 방문 여부를 기록해 방문 순서에 따라 `sem` 탐지가 누락되지 않게 한다 (#12).
 fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
     if !build_dir.is_dir() {
         return Err(format!("빌드 디렉터리가 없습니다: {}", build_dir.display()));
     }
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut visited_dirs: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
     let mut saw_sem_dir = false;
-    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(build_dir.to_path_buf(), 0, false)];
-    while let Some((dir, depth, in_sem)) = stack.pop() {
-        let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if !visited_dirs.insert(dir_canon) {
-            continue;
-        }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(build_dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
         let here_is_sem = dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -50,7 +48,10 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
         if here_is_sem {
             saw_sem_dir = true;
         }
-        let in_sem = in_sem || here_is_sem;
+        let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert((dir_canon, here_is_sem)) {
+            continue;
+        }
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if depth == 0 => {
@@ -64,26 +65,36 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
                 continue;
             }
         };
+        let mut entries = Vec::new();
         for ent in rd {
-            let ent = match ent {
-                Ok(ent) => ent,
+            match ent {
+                Ok(ent) => entries.push(ent),
                 Err(e) => {
                     eprintln!(
                         "[klaw-kb] 경고: 디렉터리 항목 읽기 실패로 건너뜀 ({}): {e}",
                         dir.display()
                     );
+                }
+            }
+        }
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let p = ent.path();
+            let meta = match fs::metadata(&p) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!(
+                        "[klaw-kb] 경고: 항목 메타데이터 읽기 실패로 건너뜀 ({}): {e}",
+                        p.display()
+                    );
                     continue;
                 }
             };
-            let p = ent.path();
-            let Ok(meta) = fs::metadata(&p) else {
-                continue;
-            };
             if meta.is_dir() {
                 if depth < MAX_SCAN_DEPTH {
-                    stack.push((p, depth + 1, in_sem));
+                    stack.push((p, depth + 1));
                 }
-            } else if meta.is_file() && in_sem && has_jsonl_ext(&p) {
+            } else if meta.is_file() && here_is_sem && has_jsonl_ext(&p) {
                 let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
                 files.insert(canon);
             }
@@ -191,28 +202,31 @@ fn is_stopword(w: &str) -> bool {
     )
 }
 
-/// 스칼라 값을 문자열로 옮긴다. 객체·배열은 `key` 타입 오류다.
+/// 문자열·null 스칼라 값을 문자열로 옮긴다. 불리언·숫자·객체·배열은 `key` 타입 오류다 (#12).
 fn scalar_text(v: &serde_json::Value, key: &str) -> Result<String, String> {
     match v {
         serde_json::Value::String(s) => Ok(s.trim().to_string()),
-        serde_json::Value::Number(n) => Ok(n.to_string()),
-        serde_json::Value::Bool(b) => Ok(b.to_string()),
         serde_json::Value::Null => Ok(String::new()),
         _ => Err(format!("{key} 타입 오류")),
     }
 }
 
 /// `art` 를 정수로 해석한다. `"12"`, `12.0` 은 12이고 `null` 은 0이다.
+/// `2^63` 이상의 값이나 `f64` 정확 정수 범위를 넘는 부동소수점은 포화시키지 않고 거부한다 (#12).
 fn int_field(v: &serde_json::Value, key: &str) -> Result<i64, String> {
     match v {
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 return Ok(i);
             }
+            if n.as_u64().is_some() {
+                return Err(format!("{key} 정수 범위 초과: {n}"));
+            }
             let f = n
                 .as_f64()
                 .ok_or_else(|| format!("{key} 숫자 값 오류: {n}"))?;
-            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+            const MAX_EXACT_F64_INT: f64 = (1i64 << 53) as f64;
+            if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_EXACT_F64_INT {
                 Ok(f as i64)
             } else {
                 Err(format!("{key} 정수 아님: {n}"))
@@ -282,13 +296,15 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
     let chunk_size = total.div_ceil(workers).max(1);
     let done = std::sync::atomic::AtomicUsize::new(0);
 
-    let partials: Vec<Result<(HashMap<FailKey, FailureRecord>, BTreeMap<String, u64>), String>> =
+    type PartialExtract = Result<(HashMap<FailKey, FailureRecord>, BTreeMap<String, u64>), String>;
+
+    let partials: Vec<PartialExtract> =
         std::thread::scope(|s| {
             let mut handles = Vec::new();
             for chunk in files.chunks(chunk_size) {
                 let done_ref = &done;
                 handles.push(s.spawn(
-                    move || -> Result<(HashMap<FailKey, FailureRecord>, BTreeMap<String, u64>), String> {
+                    move || -> PartialExtract {
                         let mut agg: HashMap<FailKey, FailureRecord> = HashMap::new();
                         let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
                         let skip = |why: &str, skipped: &mut BTreeMap<String, u64>| {
@@ -416,7 +432,7 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
                                 );
                             }
                             let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                            if n % 5000 == 0 || n == total {
+                            if n.is_multiple_of(5000) || n == total {
                                 eprintln!("[klaw-kb] sem 스캔: {n}/{total}");
                             }
                         }
@@ -447,20 +463,79 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
     Ok(out)
 }
 
-/// 캐시된 `failures.jsonl`이 동일 빌드 식별자(`build_id`)와 일치하고 레코드 모양이 온전하면
-/// 재사용하고, 그렇지 않으면 `sem/*.jsonl`(하위 코퍼스 포함)에서 재추출해 저장한다 (#541, #612, #613, #756).
+fn format_failures_header(build_id: &str, records: usize, total_count: u64) -> String {
+    format!("# build_id={build_id} records={records} total_count={total_count}")
+}
+
+fn parse_failures_header(line: &str) -> Option<(&str, usize, u64)> {
+    let rest = line.strip_prefix("# ")?;
+    let mut build_id: Option<&str> = None;
+    let mut records: Option<usize> = None;
+    let mut total_count: Option<u64> = None;
+    for tok in rest.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("build_id=") {
+            if !v.is_empty() {
+                build_id = Some(v);
+            }
+        } else if let Some(v) = tok.strip_prefix("records=") {
+            records = v.parse().ok();
+        } else {
+            let v = tok.strip_prefix("total_count=")?;
+            total_count = v.parse().ok();
+        }
+    }
+    Some((build_id?, records?, total_count?))
+}
+
+/// 캐시를 읽지 않고 실패 문장을 새로 추출하면서 추출 전후 빌드 지문이 변하지 않았음을 검증한다 (#12).
+pub fn extract_failures_consistent(build_dir: &Path) -> Result<(String, Vec<FailureRecord>), String> {
+    for _attempt in 0..2 {
+        let files = collect_sem_jsonl_files(build_dir)?;
+        let build_id = compute_build_fingerprint(build_dir, &files)?;
+        let out = extract_failures_from_files(&files)?;
+        let post_files = collect_sem_jsonl_files(build_dir)?;
+        let post_id = compute_build_fingerprint(build_dir, &post_files)?;
+        if post_id == build_id {
+            return Ok((build_id, out));
+        }
+    }
+    Err(format!(
+        "sem 실패 문장 추출 중 입력 파일이 변경되었습니다: {}",
+        build_dir.display()
+    ))
+}
+
+/// 추출된 실패 문장 목록을 `build_id`·`records`·`total_count` 헤더와 함께 원자적으로 저장한다 (#12).
+pub fn save_failures_cache(
+    cache_file: &Path,
+    build_id: &str,
+    out: &[FailureRecord],
+) -> Result<(), String> {
+    let total_count: u64 = out.iter().fold(0u64, |acc, r| acc.saturating_add(r.count));
+    let header = format_failures_header(build_id, out.len(), total_count);
+    let mut data = format!("{header}\n");
+    for rec in out {
+        let line =
+            serde_json::to_string(rec).map_err(|e| format!("failures 직렬화 실패: {e}"))?;
+        data.push_str(&line);
+        data.push('\n');
+    }
+    write_atomic_synced(cache_file, data.as_bytes())
+}
+
+/// 캐시된 `failures.jsonl`이 동일 빌드 식별자(`build_id`)·레코드 수(`records`)·총건수(`total_count`)와
+/// 일치하고 모든 레코드 모양이 온전하면 재사용하고, 그렇지 않으면 재추출해 저장한다 (#541, #612, #613, #756, #12).
 pub fn load_or_extract_failures(
     build_dir: &Path,
     cache_file: &Path,
 ) -> Result<Vec<FailureRecord>, String> {
     let files = collect_sem_jsonl_files(build_dir)?;
     let build_id = compute_build_fingerprint(build_dir, &files)?;
-    let expected_header = format!("# build_id={build_id}");
 
     if cache_file.is_file() {
         let mut raw_records = Vec::new();
         let mut bad_lines = 0usize;
-        let mut header_matched = false;
+        let mut header_meta: Option<(usize, u64)> = None;
         let mut first_nonempty = true;
         let f = File::open(cache_file).map_err(|e| format!("failures 캐시 열기 실패: {e}"))?;
         let mut rd = BufReader::new(f);
@@ -485,12 +560,11 @@ pub fn load_or_extract_failures(
             }
             if first_nonempty {
                 first_nonempty = false;
-                if trimmed.starts_with('#') {
-                    header_matched = trimmed == expected_header;
-                    if !header_matched {
-                        break;
+                if let Some((hid, exp_rec, exp_tot)) = parse_failures_header(trimmed) {
+                    if hid == build_id {
+                        header_meta = Some((exp_rec, exp_tot));
+                        continue;
                     }
-                    continue;
                 }
                 break;
             }
@@ -499,50 +573,60 @@ pub fn load_or_extract_failures(
                 Err(_) => bad_lines += 1,
             }
         }
-        if header_matched && bad_lines == 0 {
-            // 헤더가 맞아도 레코드 모양(빈 text, 0·거대 count)과 중복은 다시 검증한다 (#756).
-            let mut invalid = 0usize;
-            let mut merged: HashMap<FailKey, FailureRecord> = HashMap::new();
-            for rec in raw_records {
-                if rec.text.trim().is_empty() || rec.count == 0 || rec.count > MAX_CACHE_COUNT {
-                    invalid += 1;
-                    continue;
+        if let Some((exp_records, exp_total)) = header_meta {
+            if bad_lines == 0 && raw_records.len() == exp_records {
+                let mut invalid = 0usize;
+                let mut merged: HashMap<FailKey, FailureRecord> = HashMap::new();
+                for rec in raw_records {
+                    let trimmed_text = rec.text.trim();
+                    if trimmed_text.is_empty()
+                        || rec.text != trimmed_text
+                        || rec.count == 0
+                        || rec.count > MAX_CACHE_COUNT
+                    {
+                        invalid += 1;
+                        continue;
+                    }
+                    push_record(&mut merged, rec);
                 }
-                push_record(&mut merged, rec);
-            }
-            if invalid == 0 {
-                let mut out: Vec<FailureRecord> = merged.into_values().collect();
-                sort_failures(&mut out);
-                if !out.is_empty() {
+                let sum_count = merged
+                    .values()
+                    .try_fold(0u64, |acc, r| {
+                        if r.count > MAX_CACHE_COUNT {
+                            None
+                        } else {
+                            acc.checked_add(r.count)
+                        }
+                    });
+                if invalid == 0
+                    && merged.len() == exp_records
+                    && sum_count == Some(exp_total)
+                {
+                    let mut out: Vec<FailureRecord> = merged.into_values().collect();
+                    sort_failures(&mut out);
+                    if !out.is_empty() {
+                        eprintln!(
+                            "[klaw-kb] failures 캐시 재사용: {}종 (총 {}건)",
+                            out.len(),
+                            exp_total
+                        );
+                        return Ok(out);
+                    }
+                } else {
                     eprintln!(
-                        "[klaw-kb] failures 캐시 재사용: {}종 (중복 병합 후)",
-                        out.len()
+                        "[klaw-kb] 경고: failures 캐시 레코드·건수 검증 실패(invalid={invalid}) → 재추출"
                     );
-                    return Ok(out);
                 }
             } else {
                 eprintln!(
-                    "[klaw-kb] 경고: failures 캐시 레코드 {invalid}건이 모양에 맞지 않아 재추출"
+                    "[klaw-kb] 경고: failures 캐시 절단·손상 감지(bad={bad_lines}, records={}/{exp_records}) → 재추출",
+                    raw_records.len()
                 );
             }
-        } else if header_matched && bad_lines > 0 {
-            eprintln!("[klaw-kb] 경고: failures 캐시 손상 줄 {bad_lines}건 감지 → 재추출");
         }
     }
-    let out = extract_failures_from_files(&files)?;
-    if let Some(parent) = cache_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = cache_file.with_extension(format!("jsonl.{}.tmp", std::process::id()));
-    let mut data = format!("{expected_header}\n");
-    for rec in &out {
-        if let Ok(line) = serde_json::to_string(rec) {
-            data.push_str(&line);
-            data.push('\n');
-        }
-    }
-    fs::write(&tmp, data).map_err(|e| format!("failures 캐시 쓰기 실패: {e}"))?;
-    fs::rename(&tmp, cache_file).map_err(|e| format!("failures 캐시 교체 실패: {e}"))?;
+    let (verified_id, out) = extract_failures_consistent(build_dir)?;
+    save_failures_cache(cache_file, &verified_id, &out)?;
     Ok(out)
 }
 

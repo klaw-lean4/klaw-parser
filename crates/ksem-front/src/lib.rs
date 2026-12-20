@@ -4,6 +4,7 @@
 //! `ksem/karith.py`(산술 IR), `ksem/ktax.py` 의 `krw` 를 옮겼습니다. Earley 인식과 공유 포리스트는
 //! `ksem-earley` 를 씁니다. 같은 입력에서 파이썬과 같은 결과(dict 의 키 순서까지)를 냅니다.
 pub mod analyze;
+pub mod delta_rules;
 pub mod eval;
 pub mod gpu_client;
 pub mod grammar;
@@ -15,18 +16,29 @@ pub mod lexer;
 pub mod py;
 pub mod prov;
 mod pytables;
+pub mod sentence_ir;
 
 pub use analyze::{
-    analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item, analyze_item_with_table,
-    analyze_text, analyze_text_with_table,
+    analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item,
+    analyze_item_with_table, analyze_text, analyze_text_with_table,
 };
+pub use delta_rules::{DeltaRuleFilter, RuleTableSnapshot, UnitProvenanceSummary};
 pub use gpu_client::{
     gpu_earley_stats, gpu_earley_stats_json, gpu_mode_active, prewarm_earley_for_cleaned_units,
     shutdown_gpu_worker,
 };
 pub use lexer::clean;
-pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
+pub use prov::{
+    analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov,
+    analyze_text_with_prov_table, Provenance12,
+};
 pub use py::V;
+pub use sentence_ir::{
+    emit_sentence_ir_stream, ensure_all_parsed, parse_ast_unit_with_table, parse_ast_units,
+    parse_ast_units_with_table, read_ast_units_jsonl, read_sentence_ir_jsonl,
+    verify_sentence_ir_rows, write_sentence_ir_jsonl, SentenceIrError, SentenceIrReport,
+    AST_SCHEMA_ID, SENTENCE_IR_PRODUCER, SENTENCE_IR_SCHEMA_ID,
+};
 
 /// 오류 응답 한 줄(`{"err": ...}`).
 pub fn err_line(msg: &str) -> String {
@@ -88,8 +100,8 @@ pub fn handle(line: &str) -> String {
         "karith" => {
             let (e, why) = karith::parse_expr(text, &[], true);
             dict! {"is_arith" => V::Bool(karith::is_arith(text)), "parse_expr" => V::List(vec![e.unwrap_or(V::Null), V::opt_s(&why)]),
-                "phrases" => V::List(karith::phrases(text, &[])), "formulas" => V::List(karith::formulas(text)),
-                "has_table" => V::Bool(karith::has_table(text))}
+            "phrases" => V::List(karith::phrases(text, &[])), "formulas" => V::List(karith::formulas(text)),
+            "has_table" => V::Bool(karith::has_table(text))}
         }
         _ => dict! {"err" => V::s("unknown op")},
     };
@@ -122,7 +134,10 @@ mod tests {
         ] {
             let v = parsed(line);
             assert!(v.get("err").is_some(), "err 가 없음: {line} -> {v}");
-            assert!(v.get("out").is_none() && v.get("ok").is_none(), "정상 응답처럼 보임: {line} -> {v}");
+            assert!(
+                v.get("out").is_none() && v.get("ok").is_none(),
+                "정상 응답처럼 보임: {line} -> {v}"
+            );
         }
         let v = parsed("{\"op\":\"no-such-op\",\"text\":\"가\"}");
         assert_eq!(v["err"], "unknown op");

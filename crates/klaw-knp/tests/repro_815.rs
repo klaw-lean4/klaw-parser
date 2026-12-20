@@ -25,7 +25,12 @@ fn flush_success_clears_pending() {
     let db = dir.join("knp.sqlite");
     let mut st = Store::open(&db, "test-model-815").unwrap();
     for i in 0..kas_morph_batch() {
-        st.put_morph(&format!("본문{i}"), 0, "Qref", &Some(vec![(K::N, "본문".to_string())]));
+        st.put_morph(
+            &format!("본문{i}"),
+            0,
+            "Qref",
+            &Some(vec![(K::N, "본문".to_string())]),
+        );
     }
     assert_eq!(
         st.pending_len(),
@@ -52,7 +57,13 @@ fn failed_grammar_result_is_not_trusted_from_cache() {
     let dir = tmpdir("gramfail");
     let db = dir.join("knp.sqlite");
     let units = vec![(K::N, "승인".to_string())];
-    let fail = Res { ok: false, why: Some("grammar"), readings: vec![], heads: vec![], truncated: false };
+    let fail = Res {
+        ok: false,
+        why: Some("grammar"),
+        readings: vec![],
+        heads: vec![],
+        truncated: false,
+    };
     {
         let mut st = Store::open(&db, "test-model-815-fail").unwrap();
         st.put_gram(&units, &fail);
@@ -121,12 +132,22 @@ fn units_cache_rejects_particle_unit() {
 
 #[test]
 fn gram_cache_requires_every_unit_occurrence() {
-    let units = vec![(K::N, "승인".to_string()), (K::Gen, "의".to_string()), (K::N, "승인".to_string())];
+    let units = vec![
+        (K::N, "승인".to_string()),
+        (K::Gen, "의".to_string()),
+        (K::N, "승인".to_string()),
+    ];
     let once = vec![d(vec![("head", s("승인"))])];
     assert!(
         !np::readings_match_units(&units, &once),
         "같은 표기가 두 번 필요한 단위 열에 한 번만 든 읽기가 통과했습니다"
     );
-    let twice = vec![d(vec![("head", s("승인")), ("gen", Ir::L(vec![d(vec![("head", s("승인"))])]))])];
-    assert!(np::readings_match_units(&units, &twice), "정상 읽기를 거부했습니다");
+    let twice = vec![d(vec![
+        ("head", s("승인")),
+        ("gen", Ir::L(vec![d(vec![("head", s("승인"))])])),
+    ])];
+    assert!(
+        np::readings_match_units(&units, &twice),
+        "정상 읽기를 거부했습니다"
+    );
 }

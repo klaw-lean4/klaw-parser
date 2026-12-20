@@ -32,6 +32,15 @@ static UNWRAP1: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=[가-힣])│\s*│(
 static UNWRAP2: LazyLock<Regex> = LazyLock::new(|| re(r"\s*│\s*│\s*"));
 static NOT_ARITH: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한다|말한다|본다|같다|이다)\s*$"));
 static ARITH_SYM: LazyLock<Regex> = LazyLock::new(|| re(r"[＋+×÷Ｘ]"));
+static ARITH_STAR: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:\d|⟦E\d+⟧|(?<![A-Za-z가-힣*])[A-Za-z](?![A-Za-z가-힣*])|[)\]）])\s*\*\s*(?:\d|⟦E\d+⟧|(?<![A-Za-z가-힣*])[A-Za-z](?![A-Za-z가-힣*])|[(\[（])")
+});
+static ARITH_SLASH: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:\d|⟦E\d+⟧|(?<![A-Za-z가-힣])[A-Za-z](?![A-Za-z가-힣])|(?<=\d|\)|[A-Za-z])[)\]）])\s*/\s*(?:\d|⟦E\d+⟧|(?<![A-Za-z가-힣])[A-Za-z](?![A-Za-z가-힣])|[(\[（](?:\d|⟦E\d+⟧|[A-Za-z]))")
+});
+static SLASH_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?<!\d)\d{4}/\d{1,2}/\d{1,2}(?!\d)")
+});
 static ARITH_MINUS: LazyLock<Regex> = LazyLock::new(|| re(
     r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)|(?<=[가-힣)\]}）⟧])-(?=[가-힣0-9(\[{（⟦])|(?<=[A-Za-z)\]}）⟧])-(?=[A-Za-z(\[{（⟦])",
 ));
@@ -96,17 +105,25 @@ fn fraction(s: &str) -> Result<BigRational, ()> {
 }
 
 fn small(t: &str) -> Result<BigRational, ()> {
+    if t.is_empty() {
+        return Err(());
+    }
     let mut v = BigRational::zero();
     let mut num = String::new();
+    let mut last_rank = 4u32;
     for ch in t.chars() {
         if decimal_value(ch).is_some() || ch == '.' {
             num.push(ch);
-        } else if let Some(m) = match ch {
-            '천' => Some(1000),
-            '백' => Some(100),
-            '십' => Some(10),
+        } else if let Some((m, rank)) = match ch {
+            '천' => Some((1000, 3)),
+            '백' => Some((100, 2)),
+            '십' => Some((10, 1)),
             _ => None,
         } {
+            if rank >= last_rank {
+                return Err(());
+            }
+            last_rank = rank;
             let base = if num.is_empty() { BigRational::one() } else { fraction(&num)? };
             v += base * BigRational::from_integer(BigInt::from(m));
             num.clear();
@@ -117,14 +134,58 @@ fn small(t: &str) -> Result<BigRational, ()> {
     Ok(v + if num.is_empty() { BigRational::zero() } else { fraction(&num)? })
 }
 
+fn has_valid_commas(compact: &str) -> bool {
+    if !compact.contains(',') {
+        return true;
+    }
+    let bytes = compact.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || bytes[i] == b',' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
+                i += 1;
+            }
+            let seg = &compact[start..i];
+            if seg.contains(',') {
+                let mut groups = seg.split(',');
+                let Some(first) = groups.next() else {
+                    return false;
+                };
+                if !(1..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                for g in groups {
+                    if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 /// `ktax.krw(s)`: 한국어 금액 → 원(정수). ValueError 는 Err.
+#[allow(clippy::result_unit_err)]
 pub fn krw(s: &str) -> Result<BigInt, ()> {
-    let mut s: String = s.chars().filter(|&c| !is_space(c) && c != ',').collect();
+    let compact: String = s.chars().filter(|&c| !is_space(c)).collect();
+    if compact.is_empty() || !has_valid_commas(&compact) {
+        return Err(());
+    }
+    let mut s: String = compact.chars().filter(|&c| c != ',').collect();
     let mut total = BigRational::zero();
+    let mut saw_unit = false;
     for (unit, exp) in [("조", 12u32), ("억", 8), ("만", 4)] {
         if let Some(i) = s.find(unit) {
             let head = s[..i].to_string();
             s = s[i + unit.len()..].to_string();
+            if head.is_empty() && saw_unit {
+                return Err(());
+            }
+            saw_unit = true;
             let h = if head.is_empty() { BigRational::one() } else { small(&head)? };
             total += h * BigRational::from_integer(BigInt::from(10u32).pow(exp));
         }
@@ -146,8 +207,10 @@ fn num_v(q: &BigRational, unit: &str) -> V {
 pub fn number(s: &str) -> Option<V> {
     let s: String = s.chars().filter(|&c| !is_space(c)).collect();
     if let Some(m) = py::search(&RATE_FULL, &s) {
-        // 파이썬은 여기서 krw 오류를 잡지 않지만, 이 정규식이 받는 글은 krw 가 늘 읽는다
-        let d = krw(m.get(1).unwrap().as_str()).expect("krw(rate)");
+        // 손상된 쉼표(예: 1,2,3분의5) 등 krw 가 거부하는 분모는 패닉 대신 None 을 반환한다.
+        let Ok(d) = krw(m.get(1).unwrap().as_str()) else {
+            return None;
+        };
         if d.is_zero() {
             return None;
         }
@@ -159,7 +222,11 @@ pub fn number(s: &str) -> Option<V> {
         return Some(num_v(&q, "rate"));
     }
     if let Some(m) = py::search(&WON_FULL, &s) {
-        return match krw(m.get(1).unwrap().as_str()) {
+        let inner = m.get(1).unwrap().as_str();
+        if matches!(inner, "만" | "억" | "조") {
+            return None;
+        }
+        return match krw(inner) {
             Ok(v) => Some(num_v(&BigRational::from_integer(v), "won")),
             Err(()) => None,
         };
@@ -207,6 +274,9 @@ fn tokens(s: &str) -> Option<Vec<Tok>> {
         }
         if let Some(r) = py::search(&EREF_FULL, t) {
             out.push(Tok::Ref(int_of(r.get(1).unwrap().as_str())));
+        } else if py::is_match(&EREF, t) {
+            // `금액⟦E0⟧`·`⟦E0⟧금액`처럼 표지가 비연산자 글에 붙은 조각은 침묵 제거하지 않고 거부한다 (#11).
+            return false;
         } else if py::is_match(&NUM_TOK_FULL, t) {
             match number(t) {
                 Some(n) => out.push(Tok::Val(n)),
@@ -280,7 +350,7 @@ fn split_next(s: &str, pos: usize) -> Option<(usize, usize)> {
                 return Some((q, q + c.len_utf8()));
             }
         }
-        let after_ns = prev.map_or(false, |p| !is_space(p));
+        let after_ns = prev.is_some_and(|p| !is_space(p));
         let j = skip_sp(q);
         let cj = ch(j);
         // 2. (?<=\S)\s*[－−]\s*(?=\S)
@@ -300,10 +370,10 @@ fn split_next(s: &str, pos: usize) -> Option<(usize, usize)> {
                 return Some((q, k));
             }
             // 4. (?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])
-            let lb_en = prev.map_or(false, |p| p.is_ascii_alphabetic() || ")]}）⟧".contains(p));
-            let la_en = ck.map_or(false, |c| c.is_ascii_alphabetic() || "([{（⟦".contains(c));
-            let lb_ko = prev.map_or(false, |p| ('가'..='힣').contains(&p) || ")]}）⟧".contains(p));
-            let la_ko = ck.map_or(false, |c| ('가'..='힣').contains(&c) || c.is_ascii_digit() || "([{（⟦".contains(c));
+            let lb_en = prev.is_some_and(|p| p.is_ascii_alphabetic() || ")]}）⟧".contains(p));
+            let la_en = ck.is_some_and(|c| c.is_ascii_alphabetic() || "([{（⟦".contains(c));
+            let lb_ko = prev.is_some_and(|p| ('가'..='힣').contains(&p) || ")]}）⟧".contains(p));
+            let la_ko = ck.is_some_and(|c| ('가'..='힣').contains(&c) || c.is_ascii_digit() || "([{（⟦".contains(c));
             if (lb_en && la_en) || (lb_ko && la_ko) {
                 return Some((q, k));
             }
@@ -392,6 +462,26 @@ struct P<'a> {
     sizes: Vec<Option<(usize, usize)>>,
 }
 
+fn is_zero_expr(v: &V) -> bool {
+    match v {
+        V::List(xs) if xs.len() >= 2 && xs[0] == V::s("num") => {
+            matches!(&xs[1], V::Int(z) if z.is_zero())
+        }
+        V::List(xs) if xs.len() == 2 && xs[0] == V::s("var") => {
+            if let V::Str(s) = &xs[1] {
+                if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+                    return number(rest).is_some_and(|nv| is_zero_expr(&nv));
+                }
+            }
+            false
+        }
+        V::List(xs) if xs.len() == 3 && xs[0] == V::s("sub") => {
+            is_zero_expr(&xs[1]) && is_zero_expr(&xs[2])
+        }
+        _ => false,
+    }
+}
+
 impl P<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.ts.get(self.pos)
@@ -464,6 +554,9 @@ impl P<'_> {
             let nn = n + nb + 1;
             if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
+            }
+            if op == '/' && is_zero_expr(&b) {
+                return Err("divByZero");
             }
             e = V::List(vec![V::s(if op == '*' { "mul" } else { "div" }), e, b]);
             d = nd;
@@ -541,8 +634,14 @@ pub fn is_arith(body: &str) -> bool {
     if py::is_match(&NOT_ARITH, body) {
         return false;
     }
-    if py::is_match(&ARITH_SYM, body) {
+    if py::is_match(&ARITH_SYM, body) || py::is_match(&ARITH_STAR, body) {
         return true;
+    }
+    if body.contains('/') {
+        let masked = py::sub(&SLASH_DATE, body, " ", 0);
+        if py::is_match(&ARITH_SLASH, &masked) {
+            return true;
+        }
     }
     // ARITH_MINUS 는 빼기 글자 없이는 맞지 않는다(뒤보기라 느린 정규식을 건너뜀, 결과 같음).
     body.contains(['－', '−', '-']) && py::is_match(&ARITH_MINUS, body)
@@ -623,6 +722,7 @@ pub fn formulas(text: &str) -> Vec<V> {
         let mut last: Option<String> = None;
         let mut eqs: Vec<(String, String, bool)> = Vec::new();
         let mut cur: Option<usize> = None;
+        let mut pending_frac = false;
         for ln in &lines {
             // 파이썬은 표지를 글 "├", "─" 로 넣으므로 내용이 꼭 그 글인 줄도 표지로 읽힌다
             let ln = match ln {
@@ -634,11 +734,14 @@ pub fn formulas(text: &str) -> Vec<V> {
                 Line::Sep => {
                     cur = None;
                     last = None;
+                    pending_frac = false;
                     continue;
                 }
                 Line::Frac => {
                     if let Some(c) = cur {
                         eqs[c].2 = true;
+                    } else {
+                        pending_frac = true;
                     }
                     continue;
                 }
@@ -650,6 +753,7 @@ pub fn formulas(text: &str) -> Vec<V> {
             if ln.starts_with("비고") {
                 cur = None;
                 last = None;
+                pending_frac = false;
                 continue;
             }
             let m = py::search(&LEGEND, ln);
@@ -658,13 +762,24 @@ pub fn formulas(text: &str) -> Vec<V> {
                 let k = m.get(1).unwrap().as_str().to_string();
                 let v = m.get(2).unwrap().as_str().to_string();
                 match legend.iter_mut().find(|e| e.0 == k) {
-                    Some(e) => e.1 = v,
+                    Some(e) => {
+                        if !e.1.split("; ").any(|part| part == v) {
+                            e.1.push_str("; ");
+                            e.1.push_str(&v);
+                        }
+                    }
                     None => legend.push((k.clone(), v)),
                 }
+                pending_frac = false;
                 last = Some(k);
                 cur = None;
             } else if let Some(q) = &q {
-                eqs.push((strip(q.get(1).unwrap().as_str()).to_string(), strip(q.get(2).unwrap().as_str()).to_string(), false));
+                eqs.push((
+                    strip(q.get(1).unwrap().as_str()).to_string(),
+                    strip(q.get(2).unwrap().as_str()).to_string(),
+                    pending_frac,
+                ));
+                pending_frac = false;
                 cur = Some(eqs.len() - 1);
                 last = None;
             } else if let Some(c) = cur {
@@ -815,7 +930,7 @@ mod tests {
         assert_eq!(number("천분의 5"), Some(V::List(vec![V::s("num"), V::i(1), V::i(200), V::s("rate")])));
 
         let inner = parse_expr("총수입금액-필요경비", &[], false);
-        let ps = phrases("금액⟦E0⟧의 백분의 20", &[inner.clone()]);
+        let ps = phrases("금액⟦E0⟧의 백분의 20", std::slice::from_ref(&inner));
         assert_eq!(ps.len(), 1);
         let expected = V::List(vec![
             V::s("mul"),
@@ -825,5 +940,39 @@ mod tests {
         let V::Dict(entries) = &ps[0] else { panic!("expected dict") };
         let got_expr = entries.iter().find(|(k, _)| k == "expr").map(|(_, v)| v);
         assert_eq!(got_expr, Some(&expected));
+    }
+
+    #[test]
+    fn issue_5_karith_unit_comma_and_mul_div_controls() {
+        // 음성 대조 (INV-02/INV-10): 중복·역전 단위, 빈 입력, 잘못된 쉼표 자릿수, 수 없는 단독 원 단위는 거부한다.
+        for bad in ["", ",,", "십십", "십백", "1십2십", "1천1천", "1,,000", "1,2,3", ",100", "100,", "조억만", "0조억", "0억만", "0조만"] {
+            assert!(krw(bad).is_err(), "손상 금액이 통과함: {bad:?}");
+        }
+        assert_eq!(number("1,2,3분의5"), None);
+        assert_eq!(number("1,,000분의5"), None);
+        assert_eq!(number("만원"), None);
+        assert_eq!(number("억원"), None);
+        assert_eq!(number("조원"), None);
+        assert!(!is_arith("갑/을"));
+        assert!(!is_arith("시/군/구"));
+        assert!(!is_arith("1+2이다"));
+        assert!(!is_arith("제1조*"));
+        assert!(!is_arith("**중요**"));
+        assert!(!is_arith("and/or"));
+        assert!(!is_arith("km/h"));
+        assert!(!is_arith("2026/12/19"));
+        assert!(!is_arith("2025/01/01"));
+        assert!(!is_arith("(갑)/(을)"));
+
+        // 양성 대조: 정상 금액·비율·곱셈/나눗셈 산술식은 보존한다.
+        assert_eq!(krw("1,000").unwrap(), BigInt::from(1000));
+        assert_eq!(krw("12,345만").unwrap(), BigInt::from(123_450_000i64));
+        assert_eq!(krw("1.5만").unwrap(), BigInt::from(15_000));
+        assert_eq!(number("1만원"), Some(V::List(vec![V::s("num"), V::i(10_000), V::i(1), V::s("won")])));
+        assert_eq!(number("십만원"), Some(V::List(vec![V::s("num"), V::i(100_000), V::i(1), V::s("won")])));
+        assert_eq!(number("만분의 5"), Some(V::List(vec![V::s("num"), V::i(1), V::i(2_000), V::s("rate")])));
+        assert!(is_arith("2*3"));
+        assert!(is_arith("2/3"));
+        assert!(is_arith("⟦E0⟧/100"));
     }
 }

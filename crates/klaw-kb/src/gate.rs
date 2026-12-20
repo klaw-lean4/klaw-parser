@@ -55,7 +55,7 @@ pub(crate) fn note_marks_homonym(note: &str) -> bool {
             note[..bi_in_orig]
                 .chars()
                 .next_back()
-                .map_or(true, |c| !is_han(c))
+                .is_none_or(|c| !is_han(c))
         };
         if !is_prefix_bi {
             let tail = n[j..].strip_prefix('어').unwrap_or(&n[j..]);
@@ -80,7 +80,7 @@ fn homonym_tail_marks(tail: &str) -> bool {
             break;
         }
     }
-    t = t.trim_start_matches(|c| matches!(c, ':' | '=' | '/'));
+    t = t.trim_start_matches([':', '=', '/']);
     // `동음이의어(아님)`·`동음이의어(비동음)`처럼 바로 뒤 괄호로 부정한 경우만 풀고,
     // `동음이의어(특이사항 없음)`처럼 무관한 부수 괄호는 열지 않는다.
     let paren_inner = t
@@ -361,7 +361,7 @@ fn has_an_doeda_negation(s: &str) -> bool {
     let mut start = 0usize;
     while let Some(pos) = s[start..].find('안') {
         let i = start + pos;
-        let before_ok = s[..i].chars().next_back().map_or(true, |c| !is_han(c));
+        let before_ok = s[..i].chars().next_back().is_none_or(|c| !is_han(c));
         if before_ok && FORMS.iter().any(|f| s[i..].starts_with(f)) {
             return true;
         }
@@ -371,6 +371,7 @@ fn has_an_doeda_negation(s: &str) -> bool {
 }
 
 /// 부정·금지 표지. 짧은 표지는 낱말 경계에서만 본다.
+/// 허용 조동사(`할 수 있다`)의 `할 수`·`할수`는 부정이 아니므로 여기에 넣지 않는다 (#12).
 fn has_negation(s: &str) -> bool {
     const PLAIN: &[&str] = &[
         "아니",
@@ -382,8 +383,6 @@ fn has_negation(s: &str) -> bool {
         "못할",
         "못하게",
         "못함",
-        "할 수",
-        "할수",
         "불가능",
         "그러하지",
         "말아야",
@@ -394,6 +393,23 @@ fn has_negation(s: &str) -> bool {
         || BOUNDED
             .iter()
             .any(|t| contains_marker_or_verb(s, t))
+}
+
+/// 허용 양상 표지(`할 수 있다` 등). 동의어 치환 후보 정적 검사에서는 배제하되 부정 표지와는 분리한다 (#12).
+fn has_permission(s: &str) -> bool {
+    const PERM: &[&str] = &[
+        "할 수",
+        "할수",
+        "될 수",
+        "될수",
+        "수 있다",
+        "수있다",
+        "수 있습니다",
+        "수있습니다",
+        "수 있음",
+        "수있음",
+    ];
+    PERM.iter().any(|t| s.contains(t))
 }
 
 /// 의무 표지. 공백 없는 `하여야한다`, `의무가 있다`, `하여야함`·`해야함`·`의무이다` 도 본다 (#756, #885).
@@ -423,7 +439,7 @@ fn has_obligation(s: &str) -> bool {
 }
 
 fn has_modality_or_negation(s: &str) -> bool {
-    has_negation(s) || has_obligation(s)
+    has_negation(s) || has_obligation(s) || has_permission(s)
 }
 
 fn has_korean_numeral_article_ref(s: &str) -> bool {
@@ -482,7 +498,7 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
 
 fn has_article_ref_or_digit(s: &str) -> bool {
     s.chars()
-        .any(|c| c.is_ascii_digit() || ('0'..='9').contains(&c) || matches!(c, '①'..='㊿'))
+        .any(|c| c.is_ascii_digit() || matches!(c, '①'..='㊿'))
         || has_korean_numeral_article_ref(s)
         || s.chars().any(|c| {
             matches!(
@@ -950,17 +966,121 @@ fn parse_with_table(rec: &FailureRecord, table: &TermTable) -> (bool, Vec<(Strin
     }
 }
 
-/// 원문 부정/의무 표지와 새로 파싱된 양상 사이의 충실도 검사.
-///
-/// 표지는 **같은 절** 안에서만 대조한다. 한 문장의 `PERM` 과 다른 문장의 의무 표지를
-/// 섞어 거부하지 않는다 (#756).
-fn modality_ok(mods: &[(String, String)]) -> bool {
-    for (clause, m) in mods {
-        if m != "PERM" {
-            continue;
+/// 절의 주술어 꼬리(조건·전제 절을 뗀 끝 술어)에서 표면 양상을 추출한다 (#12).
+fn predicate_tail(clause: &str) -> &str {
+    let mut t = clause.trim().trim_end_matches(['.', ';', ' ']);
+    for sep in [
+        ", ",
+        "경우에는 ",
+        "경우에 ",
+        "경우 ",
+        "때에는 ",
+        "때에 ",
+        "때 ",
+        "없으면 ",
+        "아니하면 ",
+        "않으면 ",
+        "확인되면 ",
+        "인정되면 ",
+        "있으면 ",
+    ] {
+        if let Some((_, rest)) = t.rsplit_once(sep) {
+            let r = rest.trim();
+            if !r.is_empty() {
+                t = r;
+                break;
+            }
         }
-        if has_negation(clause) || has_obligation(clause) {
+    }
+    t
+}
+
+fn tail_has_negative_predicate(tail: &str) -> bool {
+    const NEG_ENDS: &[&str] = &[
+        "아니 된다",
+        "아니된다",
+        "아니 됩니다",
+        "아니됩니다",
+        "안 된다",
+        "안된다",
+        "안 됩니다",
+        "안됩니다",
+        "아니한다",
+        "아니합니다",
+        "아니함",
+        "아니다",
+        "아닙니다",
+        "수 없다",
+        "수없다",
+        "수 없습니다",
+        "수없습니다",
+        "수 없음",
+        "수없음",
+        "없다",
+        "없습니다",
+        "없음",
+        "않는다",
+        "않습니다",
+        "않다",
+        "않음",
+        "못한다",
+        "못합니다",
+        "못함",
+        "못하다",
+        "금지한다",
+        "금지합니다",
+        "금지된다",
+        "금지됩니다",
+        "금지함",
+        "금지됨",
+        "불가하다",
+        "불가능하다",
+        "마라",
+        "말아야 한다",
+        "말아야한다",
+    ];
+    NEG_ENDS.iter().any(|e| tail.ends_with(e))
+}
+
+fn tail_has_permission_predicate(tail: &str) -> bool {
+    const PERM_ENDS: &[&str] = &[
+        "수 있다",
+        "수있다",
+        "수 있습니다",
+        "수있습니다",
+        "수 있음",
+        "수있음",
+    ];
+    PERM_ENDS.iter().any(|e| tail.ends_with(e))
+}
+
+/// 원문 부정/의무/허용 표지와 새로 파싱된 양상 사이의 양방향 충실도 검사 (#756, #12).
+///
+/// - 표지는 **같은 절의 주술어 꼬리** 안에서만 대조하므로 앞선 조건절(`하자가 없는 경우에는 … 할 수 있다`)이나
+///   부사(`지체 없이 … 할 수 있다`) 때문에 허용(`PERM`) 절을 오판하지 않는다.
+/// - `PERM` 뿐 아니라 부정·금지 술어가 `OBL`로 읽히거나, 의무 술어가 `PROH`로 읽히거나,
+///   허용 술어가 `PROH`·`OBL`로 뒤집힌 모순도 모두 차단한다.
+pub fn modality_ok(mods: &[(String, String)]) -> bool {
+    for (clause, m) in mods {
+        let tail = predicate_tail(clause);
+        let is_neg = tail_has_negative_predicate(tail);
+        let is_obl = !is_neg && has_obligation(tail);
+        let is_perm = !is_neg && !is_obl && tail_has_permission_predicate(tail);
+
+        if is_neg && matches!(m.as_str(), "PERM" | "OBL") {
             return false;
+        }
+        if is_obl && matches!(m.as_str(), "PERM" | "PROH" | "NEG") {
+            return false;
+        }
+        if is_perm && matches!(m.as_str(), "PROH" | "OBL" | "NEG") {
+            return false;
+        }
+        if m == "PERM" {
+            let stripped_adv = tail.replace("지체 없이", "").replace("지체없이", "");
+            if has_negation(&stripped_adv) || has_obligation(&stripped_adv) {
+                return false;
+            }
         }
     }
     true
@@ -1035,7 +1155,7 @@ pub fn run_gate(
 
     // 실패 문장 중 현재 파서에서도 실제로 실패하는 항목만 병렬로 추린다.
     let fail_workers = 4usize.min(failures.len().max(1));
-    let fail_chunk = (failures.len() + fail_workers - 1) / fail_workers;
+    let fail_chunk = failures.len().div_ceil(fail_workers);
     let active_fails: Vec<&FailureRecord> = if failures.is_empty() {
         Vec::new()
     } else {
@@ -1078,29 +1198,39 @@ pub fn run_gate(
     }
 
     // 1. 법령용어 명사(`lstrmAI`) 후보 병렬 평가 (결과는 사전순·순서 무관 병합으로 결정적)
+    // 공백이 든 법령용어도 실패 문장에 나타나면 후보에 넣어 명시적 탈락 판정(`verdict.jsonl`)을 남긴다 (#12).
     let mut noun_cands_map: BTreeMap<String, AggNounCand> = BTreeMap::new();
     for t in legal_terms {
-        if !word_to_fails.contains_key(&t.name) {
+        let trimmed_name = t.name.trim();
+        let in_fails = word_to_fails.contains_key(&t.name)
+            || (!trimmed_name.is_empty()
+                && trimmed_name.contains(char::is_whitespace)
+                && (active_fails.iter().any(|r| r.text.contains(trimmed_name))
+                    || trimmed_name
+                        .split_whitespace()
+                        .all(|part| word_to_fails.contains_key(part))));
+        if !in_fails {
             continue;
         }
-        let is_hom = homonym_legal_names.contains(&t.name);
+        let is_hom = homonym_legal_names.contains(trimmed_name) || homonym_legal_names.contains(&t.name);
+        let tid = t.term_id.trim();
         noun_cands_map
             .entry(t.name.clone())
             .and_modify(|e| {
                 e.homonym |= is_hom;
-                if !t.term_id.is_empty() && (e.term_id.is_empty() || t.term_id < e.term_id) {
-                    e.term_id = t.term_id.clone();
+                if !tid.is_empty() && (e.term_id.is_empty() || tid < e.term_id.as_str()) {
+                    e.term_id = tid.to_string();
                 }
             })
             .or_insert_with(|| AggNounCand {
                 name: t.name.clone(),
-                term_id: t.term_id.clone(),
+                term_id: tid.to_string(),
                 homonym: is_hom,
             });
     }
     let noun_cands: Vec<AggNounCand> = noun_cands_map.into_values().collect();
     let noun_workers = 4usize.min(noun_cands.len().max(1));
-    let noun_chunk = (noun_cands.len() + noun_workers - 1) / noun_workers;
+    let noun_chunk = noun_cands.len().div_ceil(noun_workers);
 
     let noun_parts: Vec<(Vec<NounRule>, Vec<GateVerdict>)> = if noun_cands.is_empty() {
         Vec::new()
@@ -1127,6 +1257,17 @@ pub fn run_gate(
                             });
                             continue;
                         }
+                        if term.term_id.trim().is_empty() {
+                            vs.push(GateVerdict {
+                                rule: label,
+                                to: None,
+                                ok: false,
+                                why: Some("용어 식별자(term_id) 없음".to_string()),
+                                gain: 0,
+                                examples: Vec::new(),
+                            });
+                            continue;
+                        }
                         let cand_table = TermTable::from_entries(vec![name.clone()], vec![]);
                         let mut gain = 0u64;
                         let mut bad_mod = false;
@@ -1142,7 +1283,7 @@ pub fn run_gate(
                                 if ok {
                                     if !modality_ok(&mods) {
                                         bad_mod = true;
-                                        break;
+                                        continue;
                                     }
                                     if source_shows_noun(&rec.text, name) {
                                         gain = gain.saturating_add(rec.count);
@@ -1153,6 +1294,10 @@ pub fn run_gate(
                                     }
                                 }
                             }
+                        }
+                        if bad_mod {
+                            gain = 0;
+                            examples.clear();
                         }
                         let (ok, why) = if bad_mod {
                             (false, Some("양상 충실도 불일치".to_string()))
@@ -1287,7 +1432,7 @@ pub fn run_gate(
         .collect();
     let sub_cands: Vec<AggSubCand> = sub_cands_map.into_values().collect();
     let sub_workers = 4usize.min(sub_cands.len().max(1));
-    let sub_chunk = (sub_cands.len() + sub_workers - 1) / sub_workers;
+    let sub_chunk = sub_cands.len().div_ceil(sub_workers);
 
     let sub_parts: Vec<(Vec<SubRule>, Vec<GateVerdict>)> = if sub_cands.is_empty() {
         Vec::new()
@@ -1350,7 +1495,7 @@ pub fn run_gate(
                             if ok {
                                 if !modality_ok(&mods) {
                                     bad_mod = true;
-                                    break;
+                                    continue;
                                 }
                                 gain = gain.saturating_add(rec.count);
                                 pick_better_rescued_src(&mut rescued_src, rec, None);
@@ -1358,6 +1503,10 @@ pub fn run_gate(
                                     examples.push(rec.text.clone());
                                 }
                             }
+                        }
+                        if bad_mod {
+                            gain = 0;
+                            examples.clear();
                         }
                         let (ok, why) = if bad_mod {
                             (false, Some("양상 충실도 불일치".to_string()))
@@ -1411,7 +1560,232 @@ pub fn run_gate(
 
     table.nouns.sort_by(|a, b| a.noun.cmp(&b.noun));
     table.substitutions.sort_by(|a, b| a.find.cmp(&b.find));
+
+    // 3. 최종 표 전체(명사·치환 단독 포함 전체 조합) 재검증 (#12).
+    reverify_combined_table(&mut table, &mut verdicts, &active_fails, &sub_fails, min_gain);
+
     (table, verdicts)
+}
+
+/// 최종 채택 후보 표(`nouns` + `substitutions`)를 전체 조합 `TermTable`로 다시 검증해,
+/// 다른 규칙과의 간섭이나 `src` 불일치로 깨진 치환·명사 규칙을 결정적으로 탈락시킨다 (#12).
+pub fn reverify_combined_table(
+    table: &mut RuleTable,
+    verdicts: &mut [GateVerdict],
+    active_fails: &[&FailureRecord],
+    sub_fails: &[&FailureRecord],
+    min_gain: u64,
+) {
+    if table.nouns.is_empty() && table.substitutions.is_empty() {
+        return;
+    }
+    loop {
+        let noun_list: Vec<String> = table.nouns.iter().map(|n| n.noun.clone()).collect();
+        let sub_list: Vec<(String, String)> = table
+            .substitutions
+            .iter()
+            .map(|s| (s.find.clone(), s.to.clone()))
+            .collect();
+        let combined = TermTable::from_entries(noun_list, sub_list);
+        let mut drop_find: Option<String> = None;
+        let mut drop_noun: Option<String> = None;
+
+        for sub in &table.substitutions {
+            let sub_only =
+                TermTable::from_entries(vec![], vec![(sub.find.clone(), sub.to.clone())]);
+            let mut gain = 0u64;
+            let mut bad_mod = false;
+            let mut src_ok = false;
+            for rec in sub_fails {
+                if rec.count == 0 || sub_only.apply(&rec.text).1.is_empty() {
+                    continue;
+                }
+                let (ok, mods) = parse_with_table(rec, &combined);
+                if ok {
+                    if !modality_ok(&mods) {
+                        bad_mod = true;
+                        continue;
+                    }
+                    gain = gain.saturating_add(rec.count);
+                    if rec.text == sub.src.text {
+                        src_ok = true;
+                    }
+                }
+            }
+            let below_min = min_gain > 0 && gain < min_gain;
+            if bad_mod || below_min || gain == 0 || !src_ok {
+                drop_find = Some(sub.find.clone());
+                break;
+            }
+        }
+
+        if drop_find.is_none() {
+            for noun in &table.nouns {
+                let mut noun_gain = 0u64;
+                let mut noun_bad_mod = false;
+                let mut src_matched = false;
+                let mut src_ok = true;
+                for rec in active_fails {
+                    if rec.text == noun.src.text {
+                        src_matched = true;
+                        let (ok, mods) = parse_with_table(rec, &combined);
+                        if !(ok && modality_ok(&mods)) {
+                            src_ok = false;
+                        }
+                    }
+                    if rec.count > 0 && source_shows_noun(&rec.text, &noun.noun) {
+                        let (ok, mods) = parse_with_table(rec, &combined);
+                        if ok {
+                            if !modality_ok(&mods) {
+                                noun_bad_mod = true;
+                            } else {
+                                noun_gain = noun_gain.saturating_add(rec.count);
+                            }
+                        }
+                    }
+                }
+                let below_min = min_gain > 0 && noun_gain < min_gain;
+                if !src_matched || !src_ok || noun_bad_mod || noun_gain == 0 || below_min {
+                    let applied_interfering = table.substitutions.iter().find(|s| {
+                        let single = TermTable::from_entries(
+                            vec![],
+                            vec![(s.find.clone(), s.to.clone())],
+                        );
+                        !single.apply(&noun.src.text).1.is_empty()
+                    });
+                    if let Some(interfering) = applied_interfering.or_else(|| {
+                        table
+                            .substitutions
+                            .iter()
+                            .find(|s| noun.src.text.contains(&s.find))
+                    }) {
+                        drop_find = Some(interfering.find.clone());
+                    } else {
+                        drop_noun = Some(noun.noun.clone());
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(bad_find) = drop_find {
+            if let Some(pos) = table.substitutions.iter().position(|s| s.find == bad_find) {
+                let removed = table.substitutions.remove(pos);
+                let label = format!("S:{}->{}", removed.find, removed.to);
+                if let Some(v) = verdicts.iter_mut().find(|v| v.rule == label) {
+                    v.ok = false;
+                    v.why = Some("최종 조합 표 간섭으로 재검증 탈락".to_string());
+                    v.gain = 0;
+                    v.examples.clear();
+                }
+                continue;
+            }
+        }
+        if let Some(bad_noun) = drop_noun {
+            if let Some(pos) = table.nouns.iter().position(|n| n.noun == bad_noun) {
+                let removed = table.nouns.remove(pos);
+                let label = format!("N:{}", removed.noun);
+                if let Some(v) = verdicts.iter_mut().find(|v| v.rule == label) {
+                    v.ok = false;
+                    v.why = Some("최종 조합 표 간섭으로 재검증 탈락".to_string());
+                    v.gain = 0;
+                    v.examples.clear();
+                }
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+/// 최종 채택된 규칙 표 전체로 구제되는 고유 실패 문장 종수와 가중 건수 합을 계산한다 (#12).
+pub fn compute_unique_rescued(table: &RuleTable, failures: &[FailureRecord]) -> (usize, u64) {
+    if (table.nouns.is_empty() && table.substitutions.is_empty()) || failures.is_empty() {
+        return (0, 0);
+    }
+    let empty = TermTable::empty();
+    let combined = TermTable::from_entries(
+        table.nouns.iter().map(|n| n.noun.clone()).collect(),
+        table
+            .substitutions
+            .iter()
+            .map(|s| (s.find.clone(), s.to.clone()))
+            .collect(),
+    );
+    let mut kinds = 0usize;
+    let mut weighted = 0u64;
+    for rec in failures {
+        if rec.count == 0 || check_baseline_ok(rec, &empty) {
+            continue;
+        }
+        let (ok, mods) = parse_with_table(rec, &combined);
+        if ok && modality_ok(&mods) {
+            kinds += 1;
+            weighted = weighted.saturating_add(rec.count);
+        }
+    }
+    (kinds, weighted)
+}
+
+/// 직렬화된 규칙 표 JSON 을 소비자(`ksem_front::kterm::TermTable::from_json`)로 되읽어
+/// 버전·중복·출처 및 채택 규칙 수 보존 여부를 검증한다 (#12).
+pub fn verify_emitted_table(table: &RuleTable, json: &str) -> Result<TermTable, String> {
+    if table.version != 1 {
+        return Err(format!("지원하지 않는 규칙 표 version: {}", table.version));
+    }
+    let mut seen_nouns = BTreeSet::new();
+    for n in &table.nouns {
+        if n.noun.trim().is_empty() || !seen_nouns.insert(n.noun.as_str()) {
+            return Err(format!("채택 명사 규칙 중복 또는 빈 값: {:?}", n.noun));
+        }
+        if n.term_id.trim().is_empty() || n.src.text.trim().is_empty() {
+            return Err(format!("채택 명사 규칙 출처(term_id/src) 누락: {:?}", n.noun));
+        }
+    }
+    let mut seen_subs = BTreeSet::new();
+    for s in &table.substitutions {
+        if s.find.trim().is_empty() || !seen_subs.insert(s.find.as_str()) {
+            return Err(format!("채택 치환 규칙 중복 또는 빈 값: {:?}", s.find));
+        }
+        if s.src.text.trim().is_empty() {
+            return Err(format!("채택 치환 규칙 출처(src) 누락: {}->{}", s.find, s.to));
+        }
+    }
+    let loaded = TermTable::from_json(json)
+        .map_err(|e| format!("소비자 TermTable::from_json 재해석 실패: {e}"))?;
+    if loaded.report.dropped_nouns > 0
+        || loaded.report.dropped_subs > 0
+        || loaded.report.loaded_nouns != table.nouns.len()
+        || loaded.report.loaded_subs != table.substitutions.len()
+    {
+        return Err(format!(
+            "소비자 TermTable 적재 건수 불일치: 기대(명사 {}, 치환 {}), 실제(적재 명사 {}/탈락 {}, 적재 치환 {}/탈락 {})",
+            table.nouns.len(),
+            table.substitutions.len(),
+            loaded.report.loaded_nouns,
+            loaded.report.dropped_nouns,
+            loaded.report.loaded_subs,
+            loaded.report.dropped_subs
+        ));
+    }
+    for n in &table.nouns {
+        if !loaded.match_nouns(&n.noun).contains(&n.noun) {
+            return Err(format!(
+                "소비자 TermTable 재해석에서 명사 규칙이 유실되었습니다: {}",
+                n.noun
+            ));
+        }
+    }
+    for s in &table.substitutions {
+        let (out, used) = loaded.apply(&s.find);
+        if out != s.to || used.is_empty() {
+            return Err(format!(
+                "소비자 TermTable 재해석에서 치환 규칙이 유실·변형되었습니다: {} -> {} (실제: {})",
+                s.find, s.to, out
+            ));
+        }
+    }
+    Ok(loaded)
 }
 
 #[cfg(test)]
