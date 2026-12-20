@@ -790,11 +790,13 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
         return Err(());
     }
 
-    let is_item_kw = is_top_item_keyword(tokens[j]);
+    let is_const_block =
+        tokens[j] == Tok::Ident("const") && tokens.get(j + 1) == Some(&Tok::Punct("{"));
+    let is_item_kw = is_top_item_keyword(tokens[j]) && !is_const_block;
 
-    // `const` 가 `const fn` / `const unsafe fn` 이 아닌 상수 선언이면 반드시 최상위 `;` 에서 끝난다.
+    // `let` 구문과 `const` 상수 선언(`const fn`/`const { ... }` 제외) 등은 반드시 최상위 `;` 에서 끝난다.
     let must_end_with_semi = match tokens[j] {
-        Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") => true,
+        Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") | Tok::Ident("let") => true,
         Tok::Ident("extern") if tokens.get(j + 1) == Some(&Tok::Ident("crate")) => true,
         Tok::Ident("const") => {
             let next = tokens.get(j + 1).copied();
@@ -804,6 +806,7 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                     | Some(Tok::Ident("unsafe"))
                     | Some(Tok::Ident("async"))
                     | Some(Tok::Ident("extern"))
+                    | Some(Tok::Punct("{"))
             )
         }
         _ => false,
@@ -861,8 +864,48 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                     if is_macro_rules && tokens.get(k + 1) == Some(&Tok::Punct(";")) {
                         return Ok(k + 2);
                     }
-                    if !is_item_kw && tokens.get(k + 1) == Some(&Tok::Punct(",")) {
-                        return Ok(k + 2);
+                    if !is_item_kw {
+                        // 비아이템 블록이 닫힌 뒤 `else` 가지나 후행 메서드/연산(`.`·`?`·`as`·순수 이항 연산자 등,
+                        // 단 다음 문/꼬리식/패턴의 선두가 될 수 있는 `-`·`*`·`&`·`|`·`!`·`<` 는 제외)이 이어지면
+                        // 식이 끝나지 않았으므로 계속 건너뛴다 (`INV-06`, #26).
+                        if matches!(
+                            tokens.get(k + 1),
+                            Some(
+                                Tok::Ident("else" | "as")
+                                    | Tok::Punct(
+                                        "."
+                                            | "?"
+                                            | "=>"
+                                            | "+"
+                                            | "/"
+                                            | "%"
+                                            | "^"
+                                            | "=="
+                                            | "!="
+                                            | "<="
+                                            | ">="
+                                            | ">"
+                                            | ">>"
+                                            | "+="
+                                            | "-="
+                                            | "*="
+                                            | "/="
+                                            | "%="
+                                            | "&="
+                                            | "|="
+                                            | "^="
+                                            | "<<="
+                                            | ">>="
+                                    )
+                            )
+                        ) {
+                            in_expr = true;
+                            k += 1;
+                            continue;
+                        }
+                        if tokens.get(k + 1) == Some(&Tok::Punct(",")) {
+                            return Ok(k + 2);
+                        }
                     }
                     return Ok(k + 1);
                 }
@@ -1122,5 +1165,41 @@ mod tests {
         let disc_a = "#[repr(isize)] pub enum E { #[cfg(test)] A = (1 < 2) as isize, B = 2 }";
         let disc_b = "#[repr(isize)] pub enum E { #[cfg(test)] A = (1 < 2) as isize, B = 3 }";
         assert_ne!(strip_rust_for_hash(disc_a), strip_rust_for_hash(disc_b));
+
+        // `#[cfg(test)]` 매치 암·`if-else` 문·`let` 구문의 `else` 가지 및 후행 `.`/`?` 연산이 누수되지 않고,
+        // 뒤따르는 프로덕션 토큰(단항 `-1` 꼬리식 포함)은 그대로 해시에 반영되어야 한다 (`INV-06`/`INV-10`).
+        let arm_else_1 = "pub fn f(x: u8) -> u8 { match x { #[cfg(test)] y => if y < 10 { 1 } else { 2 }, _ => 3 } }";
+        let arm_else_2 = "pub fn f(x: u8) -> u8 { match x { #[cfg(test)] y => if y < 10 { 1 } else if y < 20 { 88 } else { 99 }, _ => 3 } }";
+        let arm_else_prod = "pub fn f(x: u8) -> u8 { match x { #[cfg(test)] y => if y < 10 { 1 } else { 2 }, _ => 4 } }";
+        let arm_else_clean = "pub fn f(x: u8) -> u8 { match x { _ => 3 } }";
+        assert_eq!(strip_rust_for_hash(arm_else_1), strip_rust_for_hash(arm_else_clean));
+        assert_eq!(strip_rust_for_hash(arm_else_1), strip_rust_for_hash(arm_else_2));
+        assert_ne!(strip_rust_for_hash(arm_else_1), strip_rust_for_hash(arm_else_prod));
+
+        let stmt_else_1 = "pub fn h() -> u8 { #[cfg(test)] if 1 < 2 { a(); } else { b(); } 2 }";
+        let stmt_else_2 = "pub fn h() -> u8 { #[cfg(test)] if 1 < 2 { a(); } else { c(); } 2 }";
+        let stmt_else_prod = "pub fn h() -> u8 { #[cfg(test)] if 1 < 2 { a(); } else { b(); } 3 }";
+        assert_eq!(strip_rust_for_hash(stmt_else_1), strip_rust_for_hash(if_stmt_clean));
+        assert_eq!(strip_rust_for_hash(stmt_else_1), strip_rust_for_hash(stmt_else_2));
+        assert_ne!(strip_rust_for_hash(stmt_else_1), strip_rust_for_hash(stmt_else_prod));
+
+        // 블록 직후 단항 연산자(`-1`, `*p`, `&x`)로 시작하는 프로덕션 꼬리식은 절대 삼키면 안 된다.
+        let neg_tail_1 = "pub fn h() -> i32 { #[cfg(test)] if 1 < 2 { a(); } else { b(); } -1 }";
+        let neg_tail_2 = "pub fn h() -> i32 { #[cfg(test)] if 1 < 2 { a(); } else { b(); } -2 }";
+        assert_ne!(strip_rust_for_hash(neg_tail_1), strip_rust_for_hash(neg_tail_2));
+
+        let let_else_1 = "pub fn l() -> u8 { #[cfg(test)] let v = if true { 1 } else { 2 }; 2 }";
+        let let_else_2 = "pub fn l() -> u8 { #[cfg(test)] let v: Vec<u8> = if 1 < 2 { vec![1] } else { vec![99] }; 2 }";
+        let let_else_prod = "pub fn l() -> u8 { #[cfg(test)] let v = if true { 1 } else { 2 }; 3 }";
+        let let_else_clean = "pub fn l() -> u8 { 2 }";
+        assert_eq!(strip_rust_for_hash(let_else_1), strip_rust_for_hash(let_else_clean));
+        assert_eq!(strip_rust_for_hash(let_else_1), strip_rust_for_hash(let_else_2));
+        assert_ne!(strip_rust_for_hash(let_else_1), strip_rust_for_hash(let_else_prod));
+
+        let postfix_1 = "pub fn p(x: u8) -> Result<u8, ()> { #[cfg(test)] if x < 2 { Ok(1u8) } else { Err(()) }?.checked_add(1); Ok(2) }";
+        let postfix_2 = "pub fn p(x: u8) -> Result<u8, ()> { #[cfg(test)] if x < 2 { Ok(9u8) } else { Err(()) }?.checked_add(99); Ok(2) }";
+        let postfix_prod = "pub fn p(x: u8) -> Result<u8, ()> { #[cfg(test)] if x < 2 { Ok(1u8) } else { Err(()) }?.checked_add(1); Ok(3) }";
+        assert_eq!(strip_rust_for_hash(postfix_1), strip_rust_for_hash(postfix_2));
+        assert_ne!(strip_rust_for_hash(postfix_1), strip_rust_for_hash(postfix_prod));
     }
 }

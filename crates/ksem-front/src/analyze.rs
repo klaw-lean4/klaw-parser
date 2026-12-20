@@ -1249,19 +1249,12 @@ fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) 
     retry_long_clause_inner(cl, si, role, table, 0)
 }
 
-/// `retry_long_clause_inner` 가 `retry_with_table`(`knorm`/`kterm`)로 넘길 수 있는 모든 파생 절 표면을
-/// 동일 분할 규칙(`INLINE_ITEM_MARK_RX`, `clauses_long`, `split_comma_chunks(..., 55)`, `depth <= 2`)으로
-/// 순회하며 `pred` 가 참인 표면이 하나라도 있으면 즉시 `true` 를 돌려준다 (`DeltaRuleFilter` 0-FN, #26).
-///
-/// 런타임 `retry_long_clause` 진입은 절 어절 수가 90을 넘을 때뿐이므로(`tooLong`/장문
-/// `unknownPredicate`), 어절 수 90 이하인 노드는 `pred` 확인 후 더 분할하지 않는다.
-/// 이 게이트로 일반 90어절 이하 절의 파생 표면 주사 비용을 없애고, 재귀 비용은
-/// 90어절 초과 장문(`depth <= 2`, `clauses_long`/`split_comma_chunks` 분할)에만 한정된다.
-/// 런타임이 `retry_long_clause_inner` 분할로 진입할 수 있는 절인지 판정한다 (`0-FN`, #26).
-/// - 장문 `unknownPredicate` 경로(`analyze.rs:1475`): `cl.split_whitespace().count() > 90`
-/// - `tooLong` 경로(`analyze.rs:712`, `:1231`): `lex_refs`가 인용·산술 치환 시 앞 공백(`" ⟦Rk⟧"`, `" ⟦Ek⟧"`)을
-///   삽입해 원문 90어절 이하 절도 렉싱 후 `pred_coord(split_ws(&p.pre))` 어절 수가 90을 넘을 수 있으므로,
-///   인용·괄호 표지(`제`·`「`·`목`·`(`)가 있으면 실제 `lex_refs` + `lex_pred` + `pred_coord` 셈법까지 대조한다.
+/// 런타임이 `retry_long_clause_inner` 장문 분할로 진입할 수 있는 절인지 판정한다 (`0-FN`, #26).
+/// - 장문 `unknownPredicate` 복구 경로(`retry_with_table`): 원문 공백 기준 어절 수 `> 90`
+/// - `tooLong` 복구 경로(`analyze_clause_inner` / `retry_with_table`): `lex_refs`가 인용·산술 치환 시
+///   앞 공백(`" ⟦Rk⟧"`, `" ⟦Ek⟧"`)을 삽입해 원문 90어절 이하 절도 렉싱 후 `pred_coord(split_ws(&p.pre))`
+///   어절 수가 90을 넘을 수 있으므로, 인용·괄호 표지(`제`·`「`·`목`·`(`)가 있으면 실제
+///   `lex_refs` + `lex_pred` + `pred_coord` 셈법(`> 90`)까지 대조한다.
 pub(crate) fn can_enter_long_retry(cl: &str) -> bool {
     if cl
         .split(crate::py::is_space)
@@ -1294,6 +1287,12 @@ pub(crate) fn can_enter_long_retry(cl: &str) -> bool {
     }
 }
 
+/// `retry_long_clause_inner` 가 `retry_with_table`(`knorm`/`kterm`)로 넘길 수 있는 모든 파생 절 표면을
+/// 동일 분할 규칙(`INLINE_ITEM_MARK_RX`, `clauses_long`, `split_comma_chunks(..., 55)`, `depth <= 2`)으로
+/// 순회하며 `pred` 가 참인 표면이 하나라도 있으면 즉시 `true` 를 돌려준다 (`DeltaRuleFilter` 0-FN, #26).
+///
+/// 런타임 장문 복구 진입 조건(`can_enter_long_retry`: 원문 > 90어절이거나 `lex_refs` 인용·산술 공백 확장 후
+/// `pred_coord` 어절 수 > 90)을 충족하지 않는 노드는 `pred` 확인 후 더 분할하지 않는다.
 pub(crate) fn any_long_retry_surface(
     cl: &str,
     depth: u8,

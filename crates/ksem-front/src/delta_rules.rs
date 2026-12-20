@@ -305,8 +305,9 @@ impl DeltaRuleFilter {
     }
 
     /// 원문·`clean(..., false)` 정규화 텍스트·복문/장문 복구 파생 표면(`clauses`, 그리고
-    /// 절 어절 수가 90을 넘을 때만 `clauses_long`/`split_comma_chunks`) 중 어디에든
-    /// `ΔR`(전상 포함) 어간이 등장하면 `true`를 반환한다 (`0-FN`, #26).
+    /// `can_enter_long_retry` 장문 복구 진입 조건—원문 > 90어절 또는 `lex_refs` 인용·산술 공백 확장 후
+    /// `pred_coord` 어절 수 > 90—을 충족할 때의 `clauses_long`/`split_comma_chunks`, `depth <= 2`) 중
+    /// 어디에든 `ΔR`(전상 포함) 어간이 등장하면 `true`를 반환한다 (`0-FN`, #26).
     pub fn may_affect(&self, text: &str) -> bool {
         if self.stems.is_empty() || text.is_empty() {
             return false;
@@ -384,8 +385,9 @@ mod tests {
 
     #[test]
     fn inv10_delta_rule_filter_long_surface_gated_by_90_words() {
-        // 런타임 `retry_long_clause`는 절 어절 수가 90을 넘을 때만 진입한다.
-        // 90어절 이하 절에서는 `clauses_long`/`split_comma_chunks` 파생 표면을 주사하지 않아야 한다(정밀도/비용).
+        // 런타임 `retry_long_clause`는 `can_enter_long_retry`(원문 > 90어절이거나 `lex_refs` 공백 확장 후
+        // `pred_coord` 어절 수 > 90)를 만족할 때만 진입한다. 인용 확장이 없는 90어절 이하 일반 절에서는
+        // `clauses_long`/`split_comma_chunks` 파생 표면을 주사하지 않아야 한다(정밀도/비용).
         let old = r#"{"nouns":[],"rules":[]}"#;
         let new = r#"{"nouns":[],"rules":[{"find":"신고한다","to":"보고한다"}]}"#;
         let f = DeltaRuleFilter::between(

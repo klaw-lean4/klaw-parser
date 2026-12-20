@@ -2155,6 +2155,21 @@ mod fix815_tests {
         std::fs::set_permissions(&fa, std::fs::Permissions::from_mode(0o000)).unwrap();
         std::fs::set_permissions(&fb, std::fs::Permissions::from_mode(0o000)).unwrap();
         std::fs::set_permissions(&fc, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root(CAP_DAC_READ_SEARCH) 등 권한 우회 환경에서도 공허 통과하지 않도록
+        // 서로 다른 상위 경로 아래의 부재 파일에 대한 `digest_or_fp_err` 상대 경로 불변성을 무조건 단언한다 (`INV-03`/`INV-06`/`INV-10`).
+        let uncond_a = digest_or_fp_err(&err_dir_a.join("sub/missing_reloc.bin"), "sub/locked.bin");
+        let uncond_b = digest_or_fp_err(&err_dir_b.join("sub/missing_reloc.bin"), "sub/locked.bin");
+        let uncond_c =
+            digest_or_fp_err(&err_dir_c.join("sub/missing_reloc.bin"), "sub/other_locked.bin");
+        assert!(uncond_a.starts_with("io_err:"));
+        assert_eq!(
+            uncond_a, uncond_b,
+            "error tag must depend only on relative model path, independent of outer directory root or UID"
+        );
+        assert_ne!(
+            uncond_a, uncond_c,
+            "distinct relative paths must produce distinct deterministic error tags regardless of UID"
+        );
         if std::fs::File::open(&fa).is_err() {
             assert_eq!(
                 namespaces(&err_dir_a).0,
@@ -2165,6 +2180,10 @@ mod fix815_tests {
                 namespaces(&err_dir_a).0,
                 namespaces(&err_dir_c).0,
                 "different unreadable relative paths must still produce distinct fingerprints"
+            );
+        } else {
+            eprintln!(
+                "[참고] 현재 실행 계정이 chmod 0000 권한을 우회(root/CAP_DAC_READ_SEARCH)하여 chmod 기반 namespaces 보조 단언은 건너뛰고 환경 무관 digest_or_fp_err 단언으로 검증함"
             );
         }
         let _ = std::fs::set_permissions(&fa, std::fs::Permissions::from_mode(0o600));
