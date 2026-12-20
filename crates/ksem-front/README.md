@@ -160,3 +160,13 @@ law/body 7개마다(806개 법령, 요청 324,242개) 같은 요청 파일로, �
 - 구 파이썬의 64어절 이상 별도 폴백 Earley 경로는 두지 않습니다. 현행 `src/analyze.rs`는 `analyze_clause_with`·`analyze_item_inner` 모두 90어절 초과(`words.len() > 90`)에서 `tooLong`으로 판정하고, `src/grammar.rs`가 `ksem-earley` 문법을 `Limits { max_len: 128, ..Limits::default() }`로 생성하므로 `1..=90`어절 전 구간이 `ksem-earley`로 처리됩니다(선택적 GPU 배치 예열인 `src/gpu_client.rs`만 `6..=63`어절 격자를 예열하고 `1..=5`·`64..=90`어절은 동일 `ksem-earley` CPU 경로로 처리합니다).
 - 정규식 `\b`(`<img\b`, `HTML_TAG`)는 Rust 의 유니코드 단어 경계이며, 대소문자 접기도 Rust 유니코드 단순 접기를 따릅니다.
 - 숫자 4300자리를 넘는 구 파이썬 `int()`/`Fraction()` 한도 오류와 깊은 괄호의 `RecursionError` 는 재현하지 않습니다.
+
+## `--cache-sig` 서브해시 조합 계약
+
+`ksem-front --cache-sig`는 `schema: 1` JSON으로 `bin_hash`와 서브해시
+(`lex_pred`, `tagger`, `earley_cfg`, `eval_ir`, `norm_rules`, `builtin_kb_terms`)를 낸다.
+각 코드 서브해시는 해당 층의 전이 의존 파일 전체와 해시 생성기(`build.rs`, `crates/buildsig.rs`)를
+포함한다. 소비자 재사용 판정은 층을 거슬러 조합해야 한다: L1은 `lex_pred`,
+L2는 `lex_pred + tagger + earley_cfg`, L3는 여기에 `eval_ir + norm_rules + builtin_kb_terms`까지
+전부 불변일 때만 재사용한다. 데이터 해시는 코드 서브해시에 들어 있지 않으므로 L3 판정에 반드시 함께 쓴다.
+층 구분 없는 전체 재사용은 `bin_hash`로 판정한다. 상세 파일 목록은 `build.rs` 머리 주석이 정본이다.

@@ -11,6 +11,8 @@
 
 use libloading::Library;
 use std::ffi::{c_char, c_float, c_int, c_void, CStr, CString};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 pub const KIWI_LIB_VERSION: &str = "0.25.0";
@@ -79,6 +81,10 @@ pub struct Token {
 
 pub struct Kiwi {
     _lib: Library,
+    /// 실제로 적재된 libkiwi 파일 경로(#26). 단독 파일명으로 시스템 탐색 적재된 경우
+    /// 동적 로더가 찾은 실제 파일을 `dladdr`로 확정한다. 확정할 수 없으면 `None`이며,
+    /// 호출자는 해시 대상이 실제 적재 파일과 갈리는 캐시를 열면 안 된다(fail-closed).
+    loaded_path: Option<PathBuf>,
     handle: *mut c_void,
     analyze_w: FnAnalyzeW,
     res_word_num: FnResWordNum,
@@ -115,6 +121,67 @@ pub fn lib_path(arg: Option<&str>) -> PathBuf {
     })
 }
 
+/// 적재된 라이브러리의 실제 파일 경로를 확정한다(#26).
+///
+/// 디렉터리가 붙은 경로는 로더가 그 파일을 그대로 열므로 그 경로가 정답이다.
+/// 단독 파일명은 로더 탐색(캐시·기본 디렉터리·rpath 등)으로 정해지므로, 탐색 규칙을
+/// 흉내 내지 않고 적재된 심볼 주소에서 `dladdr`(unix)로 실제 파일을 묻는다.
+/// `PATH`는 Linux/macOS 로더가 보지 않으므로 해시 대상이 될 수 없다.
+/// 확정할 수 없으면 `None`을 돌려 호출자가 캐시를 끄게 한다(상수 센티널로 캐시를
+/// 열면 바이너리 교체가 이름공간에 반영되지 않는 과소 무효화가 된다).
+pub fn resolve_loaded_lib_path(requested: &Path, sym: *const c_void) -> Option<PathBuf> {
+    if requested.components().count() > 1 || requested.is_absolute() {
+        return Some(std::fs::canonicalize(requested).unwrap_or_else(|_| requested.to_path_buf()));
+    }
+    #[cfg(unix)]
+    {
+        let _ = requested;
+        dladdr_path(sym)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sym;
+        None
+    }
+}
+
+#[cfg(unix)]
+fn dladdr_path(sym: *const c_void) -> Option<PathBuf> {
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+    extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+    if sym.is_null() {
+        return None;
+    }
+    let mut info = DlInfo {
+        dli_fname: std::ptr::null(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null(),
+        dli_saddr: std::ptr::null_mut(),
+    };
+    // SAFETY: sym은 적재된 라이브러리에서 얻은 함수 포인터이고 info는 유효한 출력 버퍼다.
+    let rc = unsafe { dladdr(sym, &mut info) };
+    if rc == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: dladdr 성공 시 dli_fname은 NUL 종단 문자열이다.
+    let name = unsafe { CStr::from_ptr(info.dli_fname) };
+    #[cfg(unix)]
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    if path.components().count() <= 1 && !path.is_absolute() {
+        // 로더가 단독 이름만 돌려주면 실제 파일을 특정할 수 없다.
+        return None;
+    }
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
 /// 모델 폴더: 인자 → 환경변수 KLAW_KIWI_MODEL. 빈 인자는 없는 것으로 본다.
 pub fn model_path(arg: Option<&str>) -> Option<PathBuf> {
     arg.filter(|a| !a.trim().is_empty())
@@ -144,6 +211,7 @@ impl Kiwi {
             if vp.is_null() {
                 return Err("libkiwi: kiwi_version() 이 널 포인터를 돌려줬습니다".into());
             }
+            let loaded_path = resolve_loaded_lib_path(lib, version as *const c_void);
             let v = CStr::from_ptr(vp).to_string_lossy().into_owned();
             if v != KIWI_LIB_VERSION {
                 return Err(format!(
@@ -202,6 +270,7 @@ impl Kiwi {
                 },
             );
             Ok(Kiwi {
+                loaded_path,
                 handle: h,
                 analyze_w,
                 res_word_num,
@@ -215,6 +284,11 @@ impl Kiwi {
                 _lib: l,
             })
         }
+    }
+
+    /// 실제로 적재된 libkiwi 파일 경로. 확정 불가면 `None`(#26, 캐시 fail-closed용).
+    pub fn loaded_lib_path(&self) -> Option<&Path> {
+        self.loaded_path.as_deref()
     }
 
     /// `kiwi.tokenize(text)` (top 1). 위치는 코드 포인트 단위.
@@ -353,6 +427,35 @@ impl Drop for Kiwi {
     fn drop(&mut self) {
         unsafe {
             (self.close)(self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv10_resolve_loaded_lib_path_explicit_and_bare() {
+        // 음성 대조: 디렉터리가 붙은 명시 경로는 그 파일 자체가 해시 대상이다.
+        let explicit = Path::new("some/dir/libkiwi.so");
+        assert_eq!(
+            resolve_loaded_lib_path(explicit, std::ptr::null()),
+            Some(explicit.to_path_buf())
+        );
+        // 양성 대조(unix): 단독 파일명은 적재된 심볼의 실제 파일로 확정된다.
+        // 여기서는 테스트 바이너리 자신의 함수 주소로 dladdr 경로를 검증한다.
+        #[cfg(unix)]
+        {
+            let sym = resolve_loaded_lib_path as *const c_void;
+            let got = resolve_loaded_lib_path(Path::new("libkiwi.so"), sym)
+                .expect("dladdr must resolve a loaded symbol to a real file");
+            assert!(got.is_file(), "resolved path must exist: {}", got.display());
+            // 널 심볼은 확정 불가(None)로 떨어져 캐시가 fail-closed 돼야 한다.
+            assert_eq!(
+                resolve_loaded_lib_path(Path::new("libkiwi.so"), std::ptr::null()),
+                None
+            );
         }
     }
 }

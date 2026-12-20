@@ -566,21 +566,20 @@ fn run_legacy_streaming(args: &[String]) {
     }
 }
 
+/// `--cache-sig` JSON. 키 순서는 빌드 조합(serde_json preserve_order 피처 통합)에
+/// 따라 달라지면 안 되므로 수동으로 고정 순서로 찍는다(#26).
+/// 서브해시 조합 계약은 `build.rs` 머리 주석 참조.
 fn cache_sig_json() -> String {
-    serde_json::json!({
-        "schema": 1,
-        "binary": "ksem-front",
-        "bin_hash": env!("KSEM_FRONT_CODE_SEM_HASH"),
-        "sub_hashes": {
-            "builtin_kb_terms": env!("KSEM_FRONT_SUB_BUILTIN_KB_TERMS_HASH"),
-            "earley_cfg": env!("KSEM_FRONT_SUB_EARLEY_CFG_HASH"),
-            "eval_ir": env!("KSEM_FRONT_SUB_EVAL_IR_HASH"),
-            "lex_pred": env!("KSEM_FRONT_SUB_LEX_PRED_HASH"),
-            "norm_rules": env!("KSEM_FRONT_SUB_NORM_RULES_HASH"),
-            "tagger": env!("KSEM_FRONT_SUB_TAGGER_HASH"),
-        }
-    })
-    .to_string()
+    format!(
+        "{{\"schema\":1,\"binary\":\"ksem-front\",\"bin_hash\":\"{}\",\"sub_hashes\":{{\"builtin_kb_terms\":\"{}\",\"earley_cfg\":\"{}\",\"eval_ir\":\"{}\",\"lex_pred\":\"{}\",\"norm_rules\":\"{}\",\"tagger\":\"{}\"}}}}",
+        env!("KSEM_FRONT_CODE_SEM_HASH"),
+        env!("KSEM_FRONT_SUB_BUILTIN_KB_TERMS_HASH"),
+        env!("KSEM_FRONT_SUB_EARLEY_CFG_HASH"),
+        env!("KSEM_FRONT_SUB_EVAL_IR_HASH"),
+        env!("KSEM_FRONT_SUB_LEX_PRED_HASH"),
+        env!("KSEM_FRONT_SUB_NORM_RULES_HASH"),
+        env!("KSEM_FRONT_SUB_TAGGER_HASH"),
+    )
 }
 
 fn main() {
@@ -624,5 +623,78 @@ mod cache_sig_tests {
             let h = subs.get(key).and_then(|x| x.as_str()).unwrap_or("");
             assert!(h.len() > 16, "missing or short sub_hash for {key}: {h}");
         }
+    }
+
+    #[test]
+    fn inv10_subhash_dependency_closure_lists() {
+        // #26: 서브해시 파일 목록이 전이 의존을 닫고 있는지 build.rs 원문으로 고정한다.
+        // 양성: pytables 변경이 lex_pred/eval_ir를 바꿔야 하므로 목록에 있어야 한다.
+        // 음성: ksem-earley 별도 바이너리는 front bin_hash에서 제외돼야 한다.
+        let build_rs = include_str!("../build.rs");
+        let section = |name: &str| -> &str {
+            let start = build_rs
+                .find(&format!("let {name} ="))
+                .unwrap_or_else(|| panic!("build.rs에 {name} 목록이 없음"));
+            let rest = &build_rs[start..];
+            let end = rest.find(");").expect("목록 종료");
+            &rest[..end]
+        };
+        for (name, required) in [
+            (
+                "lex_pred",
+                vec![
+                    "src/lexer.rs",
+                    "src/karith.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "../buildsig.rs",
+                ],
+            ),
+            (
+                "tagger",
+                vec![
+                    "src/grammar.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "../ksem-earley/src/lib.rs",
+                ],
+            ),
+            (
+                "earley_cfg",
+                vec![
+                    "src/grammar.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "../ksem-earley/src/text.rs",
+                ],
+            ),
+            (
+                "eval_ir",
+                vec![
+                    "src/analyze.rs",
+                    "src/grammar.rs",
+                    "src/lexer.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "src/gpu_client.rs",
+                    "../ksem-earley/src/lib.rs",
+                ],
+            ),
+        ] {
+            let sec = section(name);
+            for f in required {
+                assert!(
+                    sec.contains(f),
+                    "{name} 서브해시에 {f} 누락 (의존 폐쇄 위반)"
+                );
+            }
+        }
+        assert!(
+            build_rs.contains("../ksem-earley/src/bin/ksem-earley.rs"),
+            "earley 별도 바이너리 제외가 사라짐"
+        );
+        // 키 순서 고정: schema가 binary보다, bin_hash가 sub_hashes보다 먼저 찍힌다.
+        let json = cache_sig_json();
+        assert!(json.starts_with("{\"schema\":1,\"binary\":\"ksem-front\",\"bin_hash\":\""));
     }
 }

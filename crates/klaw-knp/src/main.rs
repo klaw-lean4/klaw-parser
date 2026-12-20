@@ -481,17 +481,16 @@ fn read_batch<B: BufRead>(
     Ok(batch)
 }
 
+/// `--cache-sig` JSON. 키 순서는 빌드 조합(serde_json preserve_order)에 따라
+/// 달라지면 안 되므로 수동으로 고정 순서로 찍는다(#26).
+/// 서브해시 조합 계약은 `build.rs` 머리 주석 참조.
 fn cache_sig_json() -> String {
-    serde_json::json!({
-        "schema": 1,
-        "binary": "klaw-knp",
-        "bin_hash": env!("KLAW_KNP_CODE_SEM_HASH"),
-        "sub_hashes": {
-            "np_grammar": env!("KLAW_KNP_SUB_NP_GRAMMAR_HASH"),
-            "store": env!("KLAW_KNP_SUB_STORE_HASH"),
-        }
-    })
-    .to_string()
+    format!(
+        "{{\"schema\":1,\"binary\":\"klaw-knp\",\"bin_hash\":\"{}\",\"sub_hashes\":{{\"np_grammar\":\"{}\",\"store\":\"{}\"}}}}",
+        env!("KLAW_KNP_CODE_SEM_HASH"),
+        env!("KLAW_KNP_SUB_NP_GRAMMAR_HASH"),
+        env!("KLAW_KNP_SUB_STORE_HASH"),
+    )
 }
 
 fn run() -> Result<(), String> {
@@ -1008,5 +1007,33 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .starts_with("KLW_KNP_STORE_"));
+    }
+
+    #[test]
+    fn inv10_subhash_dependency_closure_lists() {
+        // #26: np_grammar는 kiwi/lib, store는 np까지 닫혀 있어야 한다.
+        let build_rs = include_str!("../build.rs");
+        let section = |name: &str| -> &str {
+            let start = build_rs
+                .find(&format!("let {name} ="))
+                .unwrap_or_else(|| panic!("build.rs에 {name} 목록이 없음"));
+            let rest = &build_rs[start..];
+            &rest[..rest.find(");").expect("목록 종료")]
+        };
+        for f in ["src/np.rs", "src/kiwi.rs", "src/lib.rs", "../buildsig.rs"] {
+            assert!(section("np_hash").contains(f), "np_grammar에 {f} 누락");
+        }
+        for f in [
+            "src/store.rs",
+            "src/kiwi.rs",
+            "src/lib.rs",
+            "src/np.rs",
+            "../buildsig.rs",
+        ] {
+            assert!(section("store_hash").contains(f), "store에 {f} 누락");
+        }
+        assert!(
+            cache_sig_json().starts_with("{\"schema\":1,\"binary\":\"klaw-knp\",\"bin_hash\":\"")
+        );
     }
 }

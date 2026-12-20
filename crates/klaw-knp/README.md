@@ -157,3 +157,11 @@ kiwipiepy 의 `getTagStr` 규칙을 옮겨(`kiwi::py_tag`) 맞췄습니다. `-` 
 
 - kiwipiepy 작업자(모델 약 283 MB씩)가 제거되어 ordin 표본 최대 프로세스 RSS 가 1026 → 721 MB, `all,sem` law+admrul 이 959 → 668 MB 로 감소했습니다.
 - 현행 v2 파이프라인에서는 구 파이썬 피클 캐시(`_knp_cache.pkl`) 대신 본 크레이트의 SHA-256 서명 기반 SQLite 캐시(`knp.sqlite`)만 사용합니다.
+
+## `--cache-sig` 서브해시 조합 계약
+
+`klaw-knp --cache-sig`는 `schema: 1` JSON으로 `bin_hash`와 서브해시(`np_grammar`, `store`)를 낸다.
+각 서브해시는 해당 층의 전이 의존 파일 전체와 해시 생성기(`build.rs`, `crates/buildsig.rs`)를 포함한다
+(`np_grammar`는 `kiwi.rs`·`lib.rs`, `store`는 이름공간 계산에 쓰이는 `np.rs`까지).
+형태소 층 재사용은 `store` 불변, 문법 층 재사용은 `np_grammar + store` 불변일 때만 하며,
+전체 재사용은 `bin_hash`로 판정한다. 상세 파일 목록은 `build.rs` 머리 주석이 정본이다.

@@ -713,42 +713,49 @@ fn model_fingerprint(model_path: &str) -> String {
     fp
 }
 
+/// libkiwi 해시를 반영하지 않는 이름공간. 하위 소비자가 직접 쓰면 libkiwi 바이너리
+/// 교체가 반영되지 않으므로, 실제 실행 경로는 `namespaces_with_lib`를 써야 한다(#26).
 pub fn namespaces(model_path: &str) -> (String, String) {
-    namespaces_with_lib(model_path, None)
+    namespaces_with_lib(model_path, None).expect("lib 없는 이름공간은 실패하지 않는다")
 }
 
-fn resolve_and_hash_libkiwi(lib_path: &Path) -> String {
-    if let Some(h) = hash_file_sha16(lib_path) {
-        return h;
+/// 지정된 libkiwi 파일 내용 해시. 단독 파일명은 동적 로더 탐색으로 실제 적재 파일이
+/// 정해지므로 여기서 탐색 규칙을 흉내 내지 않는다(#26): `PATH`는 Linux/macOS 로더가
+/// 보지 않고, 로더 캐시·기본 디렉터리는 여기서 재현할 수 없어 해시 대상이 실제 적재
+/// 파일과 갈릴 수 있다. 호출자는 적재된 실제 경로(`Kiwi::loaded_lib_path`)를 넘겨야
+/// 하며, 확정 불가·읽기 실패는 상수 센티널이 아니라 오류로 전파해 캐시를 열지 않는다.
+fn resolve_and_hash_libkiwi(lib_path: &Path) -> Result<String, String> {
+    if lib_path.components().count() <= 1 && !lib_path.is_absolute() {
+        return Err(format!(
+            "libkiwi 단독 파일명({})으로는 실제 적재 파일을 확정할 수 없어 캐시를 열지 않습니다",
+            lib_path.display()
+        ));
     }
-    // 시스템 동적 로더 검색 경로(LD_LIBRARY_PATH / PATH)에 있는 단독 파일명인 경우 탐색해 해싱한다.
-    if lib_path.components().count() == 1 {
-        for var in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH"] {
-            if let Some(paths) = std::env::var_os(var) {
-                for dir in std::env::split_paths(&paths) {
-                    let cand = dir.join(lib_path);
-                    if let Some(h) = hash_file_sha16(&cand) {
-                        return h;
-                    }
-                }
-            }
-        }
-    }
-    // 지정된 라이브러리 해싱 실패 시 미지정(None -> "")과 절대 동일해지지 않도록 구분 센티널을 부여한다.
-    format!(
-        "unreadable_lib:{}",
-        sha_full(&["unreadable_lib", &lib_path.to_string_lossy()])
-    )
+    hash_file_sha16(lib_path).ok_or_else(|| {
+        format!(
+            "libkiwi 파일을 읽을 수 없어 캐시를 열지 않습니다: {}",
+            lib_path.display()
+        )
+    })
 }
 
 /// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산한다 (#20).
-pub fn namespaces_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> (String, String) {
+/// `libkiwi_path`가 단독 파일명이거나 읽을 수 없으면 오류다(#26, fail-closed).
+pub fn namespaces_with_lib(
+    model_path: &str,
+    libkiwi_path: Option<&Path>,
+) -> Result<(String, String), String> {
     let fp = model_fingerprint(model_path);
     let lib_sha = match libkiwi_path {
-        Some(p) => resolve_and_hash_libkiwi(p),
+        Some(p) => resolve_and_hash_libkiwi(p)?,
         None => String::new(),
     };
-    namespaces_for_src_with_lib(&fp, &lib_sha, include_str!("kiwi.rs"), include_str!("np.rs"))
+    Ok(namespaces_for_src_with_lib(
+        &fp,
+        &lib_sha,
+        include_str!("kiwi.rs"),
+        include_str!("np.rs"),
+    ))
 }
 
 /// `KLAW_KNP_CACHE` 의 끄는 값인가. 대소문자를 가리지 않는다(#903: `false` 가 상대 경로 `false` 가 됐다).
@@ -821,6 +828,8 @@ pub struct Store {
 }
 
 impl Store {
+    /// libkiwi 해시를 반영하지 않는 열기. 실제 실행 경로는 `open_with_lib`를 써야
+    /// libkiwi 바이너리 교체가 이름공간에 반영된다(#26).
     pub fn open(path: &Path, model_path: &str) -> Result<Store, String> {
         Self::open_with_lib(path, model_path, None)
     }
@@ -830,6 +839,8 @@ impl Store {
         model_path: &str,
         libkiwi_path: Option<&Path>,
     ) -> Result<Store, String> {
+        // libkiwi 해시 확정 실패 시 캐시 파일 생성·옛 이름공간 정리보다 먼저 실패한다(#26).
+        let (ns_morph, ns_gram) = namespaces_with_lib(model_path, libkiwi_path)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -849,7 +860,6 @@ impl Store {
              ) WITHOUT ROWID;",
         )
         .map_err(|e| e.to_string())?;
-        let (ns_morph, ns_gram) = namespaces_with_lib(model_path, libkiwi_path);
         let mut st = Store {
             conn,
             ns_morph,
@@ -865,6 +875,7 @@ impl Store {
         Ok(st)
     }
 
+    /// libkiwi 해시를 반영하지 않는 기본 열기(`open`의 경고 참조, #26).
     pub fn open_default(model_path: &str) -> Option<Store> {
         Self::open_default_with_lib(model_path, None)
     }
@@ -1809,9 +1820,9 @@ mod fix815_tests {
         let lib = dir.join("libkiwi.so");
         std::fs::write(&lib, b"libkiwi-bytes-v1").unwrap();
 
-        let (m1, np1) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
+        let (m1, np1) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib)).unwrap();
         std::fs::write(&lib, b"libkiwi-bytes-v2").unwrap();
-        let (m2, np2) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib));
+        let (m2, np2) = namespaces_with_lib(model.to_str().unwrap(), Some(&lib)).unwrap();
         assert_ne!(m1, m2, "libkiwi 바이트 변경 시 morph 네임스페이스가 바뀌어야 합니다");
         assert_eq!(np1, np2, "libkiwi 바이트 변경만으로 np 네임스페이스가 바뀌면 안 됩니다");
 
@@ -1837,8 +1848,8 @@ mod fix815_tests {
         let lib = dir.join("libkiwi.so");
         std::fs::write(&lib, b"same-lib").unwrap();
 
-        let (m_a, np_a) = namespaces_with_lib(model_a.to_str().unwrap(), Some(&lib));
-        let (m_b, np_b) = namespaces_with_lib(model_b.to_str().unwrap(), Some(&lib));
+        let (m_a, np_a) = namespaces_with_lib(model_a.to_str().unwrap(), Some(&lib)).unwrap();
+        let (m_b, np_b) = namespaces_with_lib(model_b.to_str().unwrap(), Some(&lib)).unwrap();
         assert_eq!(m_a, m_b, "모델 절대 경로가 달라도 내용이 같으면 morph 네임스페이스가 같아야 합니다");
         assert_eq!(np_a, np_b, "모델 절대 경로가 달라도 내용이 같으면 np 네임스페이스가 같아야 합니다");
 
@@ -1885,13 +1896,22 @@ mod fix815_tests {
         std::fs::create_dir_all(&model).unwrap();
         std::fs::write(model.join("dict.bin"), b"kiwi-model").unwrap();
         let missing_lib = dir.join("missing_libkiwi.so");
-        let (m_none, _) = namespaces_with_lib(model.to_str().unwrap(), None);
-        let (m_missing, _) = namespaces_with_lib(model.to_str().unwrap(), Some(&missing_lib));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_ne!(
-            m_none, m_missing,
-            "libkiwi 읽기 실패가 None 과 동일한 네임스페이스로 침묵 폴백되면 안 됩니다"
+        assert!(
+            namespaces_with_lib(model.to_str().unwrap(), Some(&missing_lib)).is_err(),
+            "libkiwi 읽기 실패는 센티널 이름공간이 아니라 오류여야 합니다(#26)"
         );
+        assert!(
+            namespaces_with_lib(model.to_str().unwrap(), Some(Path::new("libkiwi.so"))).is_err(),
+            "단독 파일명 libkiwi는 해시 대상을 확정할 수 없어 오류여야 합니다(#26)"
+        );
+        let db = dir.join("knp.sqlite");
+        assert!(
+            Store::open_with_lib(&db, model.to_str().unwrap(), Some(Path::new("libkiwi.so")))
+                .is_err(),
+            "단독 파일명으로는 캐시를 열면 안 됩니다(#26)"
+        );
+        assert!(!db.exists(), "해시 확정 실패 시 캐시 파일을 만들면 안 됩니다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

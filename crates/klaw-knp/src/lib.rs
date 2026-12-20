@@ -279,7 +279,16 @@ impl Analyzer {
         // Kiwi 적재가 실패하는 실행에서 캐시 폴더·파일·테이블 생성이나 옛 이름공간 삭제가
         // 먼저 일어나지 않도록 모델 적재 뒤에 캐시를 연다.
         let kw = kiwi::Kiwi::load(Path::new(&l), &m)?;
-        let st = store::Store::open_default_with_lib(&m.to_string_lossy(), Some(Path::new(&l)));
+        // 해시 대상은 요청 경로가 아니라 실제로 적재된 파일이어야 한다(#26).
+        // 단독 파일명 시스템 탐색에서 실제 파일을 확정할 수 없으면, 상수 센티널
+        // 이름공간으로 캐시를 여는 대신 캐시를 끈다(fail-closed, 과소 무효화 방지).
+        let st = match kw.loaded_lib_path() {
+            Some(actual) => store::Store::open_default_with_lib(&m.to_string_lossy(), Some(actual)),
+            None => {
+                eprintln!("[주의] 적재된 libkiwi 실제 경로를 확정할 수 없어 명사구 캐시를 끕니다");
+                None
+            }
+        };
         Ok(Analyzer::with_store(kw, st))
     }
 
