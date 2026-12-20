@@ -32,7 +32,26 @@ target/release/ksem-front sentence-ir [--input FILE|-] [--out FILE|-] [--jobs N]
 
 # 3) klaw.spec.v1.sentence_ir 헤더·행 수·보존 등식 검증
 target/release/ksem-front verify-ir [--input FILE|-] [--expected-units N] [--require-all-parsed]
+
+# 4) 정규화 코드·규칙표 캐시 서명(schema: 1) JSON 조회
+target/release/ksem-front --cache-sig
 ```
+
+### `--cache-sig` 서브해시 전이 의존 폐쇄 및 조합 계약 (`#20`, `#26`)
+
+`ksem-front --cache-sig`는 고정된 키 순서의 JSON(`schema`, `binary`, `bin_hash`, `sub_hashes`)을 출력하며, 각 코드 서브해시는 주석·비의미 공백·`#[cfg(test)]` 항목을 제거한 토큰 스트림과 매니페스트·잠금 파일·해시 생성기(`Cargo.toml`, 워크스페이스 `Cargo.lock`, `crates/buildsig.rs`, `build.rs`)까지 전이적으로 닫아 계산합니다.
+
+| 키 | 도메인 접두사 | 포함 범위 (전이 의존 폐쇄) | 다운스트림 조합 계약 |
+|---|---|---|---|
+| `bin_hash` | `KSEM_ALL_` | `ksem-front/src/*.rs` 전체 + `ksem-earley/src/{lib,text}.rs`(`bin/ksem-earley.rs` 제외) + 매니페스트/잠금/해시 생성기 + 두 규칙표 해시 결합 | 전체 바이너리·데이터 단일 무효화 키 |
+| `sub_hashes.lex_pred` | `KSEM_L1_LEX_` | `src/{lexer,karith,py,pytables}.rs` + 공통 빌드 메타 | L1 정리·문장/절 분리·산술·술어 렉싱 불변성 판정 |
+| `sub_hashes.tagger` | `KSEM_L2_TAG_` | `src/{grammar,py,pytables}.rs` + `ksem-earley/src/lib.rs` + `ksem-earley/Cargo.toml` + 공통 빌드 메타 | L2 품사 격자 태거(`compute_tags`) 불변성 판정 |
+| `sub_hashes.earley_cfg` | `KSEM_L2_CFG_` | `src/{grammar,py,pytables}.rs` + `ksem-earley/src/{lib,text}.rs` + `ksem-earley/Cargo.toml` + 공통 빌드 메타 | L2 CFG 규칙·Earley 인식·SPPF 추출 불변성 판정 |
+| `sub_hashes.eval_ir` | `KSEM_L3_EVAL_` | `src/{analyze,eval,sentence_ir,prov,knorm,kterm,gpu_client,grammar,lexer,karith,py,pytables}.rs` + `ksem-earley/src/lib.rs` + 공통 빌드 메타 | L3 K-최선 의미 평가·IR 조립·폴백 재시도 전이 폐쇄 서명 (`delta_rules.rs`·`lib.rs`·`main.rs` CLI 래퍼만 제외되며 해당 파일 변경은 `bin_hash`에서 포착) |
+| `sub_hashes.norm_rules` | `KSEM_DATA_NORM_` | `norm_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 1차 폴백 규칙표(`rules_ver` 축) |
+| `sub_hashes.builtin_kb_terms` | `KSEM_DATA_KB_` | `data/kb_term_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 내장 지식베이스 용어 규칙표(`rules_ver` 축; 외부 `KLAW_KB_TERMS` 사용 시 소비자가 활성 파일 바이트를 함께 결합) |
+
+- **부분 재사용 규칙**: 다운스트림(`klaw-sem` `UnitCas` 등)이 코드 변경 시 층별 캐시를 건너뛰려면 해당 층과 그 선행 층(`L1 -> L2 -> L3`)의 서브해시를 함께 대조해야 하며, `norm_rules`·`builtin_kb_terms`만 변경된 경우에는 1차 파싱 직접 성공(`UnitProvenanceSummary::is_primary_invariant() == true`) 유닛을 재사용하고 비불변 유닛은 `DeltaRuleFilter::may_affect` (`0-FN`, 선행 치환 전상 및 `clause_end_fix` 포함)로 필터링합니다.
 
 `run` 모드의 요청은 한 줄에 하나(JSONL)입니다. 결과는 입력과 같은 순서로 한 줄씩 나옵니다(2048줄 창 단위로 rayon 병렬 처리,
 전체를 들고 있지 않음). 결과 줄은 구 파이썬 `json.dumps(…, ensure_ascii=False)` 와 바이트까지 같은 꼴입니다.

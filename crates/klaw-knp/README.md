@@ -66,7 +66,20 @@ cargo test --locked -p klaw-knp
 target/release/klaw-knp table  --texts T.jsonl [--out K.jsonl|-] [--templates TPL.jsonl|-] [--jobs N] [--window N] [--kiwi-lib F] [--kiwi-model D]
 target/release/klaw-knp tokens --texts T.jsonl [--out F|-] [--jobs N] [--window N] [--kiwi-lib F] [--kiwi-model D]
 target/release/klaw-knp bodies --texts B.jsonl [--out F|-] [--jobs N] [--window N] [--kiwi-lib F] [--kiwi-model D]
+target/release/klaw-knp --cache-sig
 ```
+
+### `--cache-sig` 서브해시 전이 의존 폐쇄 및 조합 계약 (`#20`, `#26`)
+
+`klaw-knp --cache-sig`는 고정된 키 순서의 JSON(`schema`, `binary`, `bin_hash`, `sub_hashes`)을 방출하며, 각 서브해시는 공통 토큰 정규화기(`crates/buildsig.rs`)와 매니페스트·잠금 파일(`Cargo.toml`, 워크스페이스 `Cargo.lock`, `build.rs`)을 포함합니다.
+
+| 키 | 도메인 접두사 | 포함 범위 (전이 의존 폐쇄) | 다운스트림 조합 계약 |
+|---|---|---|---|
+| `bin_hash` | `KLW_KNP_ALL_` | `src/{kiwi,lib,main,np,store}.rs` + `Cargo.toml` + `Cargo.lock` + `crates/buildsig.rs` + `build.rs` | CLI(`main.rs`) 포함 전체 바이너리 무효화 키 |
+| `sub_hashes.np_grammar` | `KLW_KNP_NP_` | `src/{np,kiwi}.rs` + 공통 빌드 메타 | 형태소 토큰화·단위 매핑·명사구 CYK 문법·IR 변환 계층 (`store.rs`·`lib.rs`·`main.rs` 전용 수정에 불변) |
+| `sub_hashes.store` | `KLW_KNP_STORE_` | `src/{store,kiwi,np,lib}.rs` + 공통 빌드 메타 | 라이브러리 소비자(`Analyzer` + SQLite `Store` 캐시 검증 `units_match_body`/`readings_match_units`) 전이 폐쇄 서명 (`main.rs` CLI 전용 수정에만 불변) |
+
+- 런타임 SQLite 캐시(`knp.sqlite`)의 형태소 이름공간(`rm<sha256>`)은 `Analyzer::load`가 적재된 심볼 주소(`dladdr` / `GetModuleFileNameW`)에서 확정한 실제 `libkiwi` 바이너리 SHA-256과 모델 내용 지문(절대 경로·`mtime`·심볼릭 링크 대상 경로 문자열 배제) 및 `crates/buildsig.rs` 정규화 토큰을 결합하며, 단독 파일명 탐색 시 Unix에서는 `PATH`를 절대 참조하지 않고 실제 경로를 해싱할 수 없으면 상수 센티널 대신 오류를 반환해 과소 무효화를 차단합니다. `Store::open`·`Store::open_default`·`namespaces`는 `libkiwi` 미지정(`None`) 진입점이므로 실제 동적 적재 경로에서는 `Store::open_with_lib` / `Store::open_default_with_lib`을 사용해야 합니다.
 
 - `T.jsonl`: 줄마다 JSON 문자열(주어 글). `K.jsonl`: `_knp_rows` 와 같은 줄을 같은 차례로(klaw-rec·klaw-sem `--knp` 가 받는 표).
 - `--templates`: 줄마다 `{"text","key","res"}` — `knp._analyze_body` 의 열쇠(`[body, n_refs]` 또는 `[body, n_refs, pfx]`)와 결과.

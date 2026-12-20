@@ -30,8 +30,8 @@ fn is_han(c: char) -> bool {
 impl Table {
     pub fn try_from_json(raw: &str) -> Result<Self, String> {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let v: serde_json::Value =
-            serde_json::from_str(raw).map_err(|e| format!("ksem/norm_rules.json 파싱 실패: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("ksem/norm_rules.json 파싱 실패: {e}"))?;
         let Some(obj) = v.as_object() else {
             return Err("ksem/norm_rules.json 최상위는 JSON 객체여야 합니다".into());
         };
@@ -44,7 +44,9 @@ impl Table {
                         return Err("norm_rules.json nouns 항목은 JSON 객체여야 합니다".into());
                     };
                     let Some(n) = item_obj.get("noun").and_then(|x| x.as_str()) else {
-                        return Err("norm_rules.json nouns 항목에 문자열 noun 필드가 없습니다".into());
+                        return Err(
+                            "norm_rules.json nouns 항목에 문자열 noun 필드가 없습니다".into()
+                        );
                     };
                     if !n.trim().is_empty()
                         && !py::strip(n).is_empty()
@@ -75,7 +77,9 @@ impl Table {
                         item_obj.get("find").and_then(|x| x.as_str()),
                         item_obj.get("to").and_then(|x| x.as_str()),
                     ) else {
-                        return Err("norm_rules.json rules 항목에 문자열 find/to 필드가 없습니다".into());
+                        return Err(
+                            "norm_rules.json rules 항목에 문자열 find/to 필드가 없습니다".into(),
+                        );
                     };
                     // 빈 find 는 전 위치 빈 매치를 만들고, find == to 는 쓴 규칙으로 기록되며
                     // 공백 정규화까지 유발한다. 앞뒤 공백 포함 find·to 도 항등 치환·경계
@@ -110,8 +114,23 @@ impl Table {
         // 어간을 일반화하지 않으므로 `해외에` 같은 다른 낱말은 건드리지 않는다.
         const OE_ADV_BASES: &[&str] = &["외에", "이외에"];
         const OE_PARTICLES: &[&str] = &[
-            "", "는", "도", "만", "까지", "라도", "조차", "마저", "의", "만은", "만도", "까지는",
-            "까지도", "까지만", "조차도", "마저도", "라도는",
+            "",
+            "는",
+            "도",
+            "만",
+            "까지",
+            "라도",
+            "조차",
+            "마저",
+            "의",
+            "만은",
+            "만도",
+            "까지는",
+            "까지도",
+            "까지만",
+            "조차도",
+            "마저도",
+            "라도는",
         ];
         let mut tails: Vec<String> = OE_ADV_BASES
             .iter()
@@ -133,7 +152,12 @@ impl Table {
             }
         }
         let mut stems: Vec<String> = stem_set.into_iter().collect();
-        stems.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+        stems.sort_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
         for stem in stems {
             for tail in &tails {
                 to.entry(format!("{stem}{tail}"))
@@ -141,15 +165,28 @@ impl Table {
             }
         }
         let mut keys: Vec<String> = to.keys().cloned().collect();
-        keys.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+        keys.sort_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
         let rx = if keys.is_empty() {
             None
         } else {
             let pats: Vec<String> = keys
                 .iter()
                 .map(|f| {
-                    let prefix = if f.chars().count() == 1 { "(?<=[가-힣])" } else { "" };
-                    let suffix = if f.chars().last().is_some_and(is_han) { "(?![가-힣])" } else { "" };
+                    let prefix = if f.chars().count() == 1 {
+                        "(?<=[가-힣])"
+                    } else {
+                        ""
+                    };
+                    let suffix = if f.chars().last().is_some_and(is_han) {
+                        "(?![가-힣])"
+                    } else {
+                        ""
+                    };
                     format!("{prefix}{}{suffix}", fancy_regex::escape(f))
                 })
                 .collect();
@@ -161,6 +198,10 @@ impl Table {
             rx,
             report,
         })
+    }
+
+    pub(crate) fn rules_map(&self) -> &BTreeMap<String, String> {
+        &self.to
     }
 
     fn from_json(raw: &str) -> Self {

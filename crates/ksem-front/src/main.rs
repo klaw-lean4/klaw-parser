@@ -567,20 +567,22 @@ fn run_legacy_streaming(args: &[String]) {
 }
 
 fn cache_sig_json() -> String {
-    serde_json::json!({
-        "schema": 1,
-        "binary": "ksem-front",
-        "bin_hash": env!("KSEM_FRONT_CODE_SEM_HASH"),
-        "sub_hashes": {
-            "builtin_kb_terms": env!("KSEM_FRONT_SUB_BUILTIN_KB_TERMS_HASH"),
-            "earley_cfg": env!("KSEM_FRONT_SUB_EARLEY_CFG_HASH"),
-            "eval_ir": env!("KSEM_FRONT_SUB_EVAL_IR_HASH"),
-            "lex_pred": env!("KSEM_FRONT_SUB_LEX_PRED_HASH"),
-            "norm_rules": env!("KSEM_FRONT_SUB_NORM_RULES_HASH"),
-            "tagger": env!("KSEM_FRONT_SUB_TAGGER_HASH"),
-        }
-    })
-    .to_string()
+    // 워크스페이스 피처 통합(`serde_json/preserve_order`) 활성 여부에 무관하게
+    // 항상 동일한 키 순서의 JSON 바이트열을 방출한다 (`INV-06`, #26).
+    format!(
+        concat!(
+            r#"{{"schema":1,"binary":"ksem-front","bin_hash":"{}","sub_hashes":{{"#,
+            r#""builtin_kb_terms":"{}","earley_cfg":"{}","eval_ir":"{}","#,
+            r#""lex_pred":"{}","norm_rules":"{}","tagger":"{}"}}}}"#,
+        ),
+        env!("KSEM_FRONT_CODE_SEM_HASH"),
+        env!("KSEM_FRONT_SUB_BUILTIN_KB_TERMS_HASH"),
+        env!("KSEM_FRONT_SUB_EARLEY_CFG_HASH"),
+        env!("KSEM_FRONT_SUB_EVAL_IR_HASH"),
+        env!("KSEM_FRONT_SUB_LEX_PRED_HASH"),
+        env!("KSEM_FRONT_SUB_NORM_RULES_HASH"),
+        env!("KSEM_FRONT_SUB_TAGGER_HASH"),
+    )
 }
 
 fn main() {
@@ -599,19 +601,41 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_for_test;
+
+#[cfg(test)]
 mod cache_sig_tests {
     use super::*;
 
     #[test]
     fn inv10_ksem_front_cache_sig_json_schema_and_subhashes() {
-        let v: serde_json::Value =
-            serde_json::from_str(&cache_sig_json()).expect("valid cache-sig json");
+        let raw = cache_sig_json();
+        assert!(
+            raw.starts_with(r#"{"schema":1,"binary":"ksem-front","bin_hash":"KSEM_ALL_"#),
+            "cache-sig top-level key order must be deterministic regardless of serde_json features: {raw}"
+        );
+        let sub_pos: Vec<usize> = [
+            r#""builtin_kb_terms":"#,
+            r#""earley_cfg":"#,
+            r#""eval_ir":"#,
+            r#""lex_pred":"#,
+            r#""norm_rules":"#,
+            r#""tagger":"#,
+        ]
+        .iter()
+        .map(|k| raw.find(k).expect(k))
+        .collect();
+        for w in sub_pos.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "sub_hashes keys must be strictly ordered: {raw}"
+            );
+        }
+
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid cache-sig json");
         assert_eq!(v["schema"], 1);
         assert_eq!(v["binary"], "ksem-front");
-        assert!(v["bin_hash"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("KSEM_ALL_"));
         let subs = v["sub_hashes"].as_object().expect("sub_hashes object");
         for key in [
             "lex_pred",
@@ -624,5 +648,212 @@ mod cache_sig_tests {
             let h = subs.get(key).and_then(|x| x.as_str()).unwrap_or("");
             assert!(h.len() > 16, "missing or short sub_hash for {key}: {h}");
         }
+    }
+
+    #[test]
+    fn inv10_buildsig_text_invariants_and_subhash_closure_issue26() {
+        // 1) buildsig.rs 는 리터럴 NUL 바이트와 CRLF 가 없는 순수 UTF-8 LF 텍스트여야 한다 (#26 차단 4).
+        let buildsig_bytes = include_bytes!("../../buildsig.rs");
+        assert!(
+            !buildsig_bytes.contains(&0u8),
+            "crates/buildsig.rs must not contain literal NUL bytes"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            !buildsig_bytes.windows(2).any(|w| w == b"\r\n"),
+            "crates/buildsig.rs must use LF line endings in git tree, not CRLF"
+        );
+        assert!(std::str::from_utf8(buildsig_bytes).is_ok());
+
+        // 2) 도메인 접두사 암호학적 바인딩, 데이터 CRLF 정규화, TOML 다중 줄 문자열 보존 검증.
+        let h_a = buildsig_for_test::hash_str("payload", "P1");
+        let h_b = buildsig_for_test::hash_str("payload", "P2");
+        assert_ne!(
+            &h_a[3..],
+            &h_b[3..],
+            "domain prefix must be mixed into SHA-256 preimage, not only prepended"
+        );
+        assert_eq!(
+            buildsig_for_test::normalize_text_crlf_if_utf8(b"{\"a\": 1}\r\n"),
+            b"{\"a\": 1}\n"
+        );
+        let toml_a =
+            "name = \"x\" # comment\ndesc = \"\"\"\n  keep   spaces # not comment\n\"\"\"\n";
+        let toml_b = "name = \"x\" # changed comment\ndesc = \"\"\"\n  keep   spaces # not comment\n\"\"\"\n";
+        let toml_c = "name = \"x\"\ndesc = \"\"\"\n  keep spaces # not comment\n\"\"\"\n";
+        assert_eq!(
+            buildsig_for_test::strip_toml_comments(toml_a),
+            buildsig_for_test::strip_toml_comments(toml_b),
+            "inline TOML comment changes outside strings must be stripped"
+        );
+        assert_ne!(
+            buildsig_for_test::strip_toml_comments(toml_a),
+            buildsig_for_test::strip_toml_comments(toml_c),
+            "whitespace changes inside TOML multi-line strings must change normalized output"
+        );
+
+        // 3) 서브해시 전이 의존 폐쇄 검증 (#26 차단 3):
+        //    `pytables.rs` 변경 시 `lex_pred`·`tagger`·`earley_cfg`·`eval_ir` 가 모두 변해야 하며,
+        //    `eval.rs` 전용 변경 시 `lex_pred`·`tagger`·`earley_cfg` 는 불변이고 `eval_ir` 만 변해야 한다.
+        let dir = std::env::temp_dir().join(format!("ksem_front_subhash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let front = dir.join("crates").join("ksem-front");
+        let earley = dir.join("crates").join("ksem-earley");
+        std::fs::create_dir_all(front.join("src")).unwrap();
+        std::fs::create_dir_all(earley.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(dir.join("crates").join("buildsig.rs"), buildsig_bytes).unwrap();
+        std::fs::write(
+            front.join("Cargo.toml"),
+            "[package]\nname = \"ksem-front\"\n",
+        )
+        .unwrap();
+        std::fs::write(front.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            earley.join("Cargo.toml"),
+            "[package]\nname = \"ksem-earley\"\n",
+        )
+        .unwrap();
+        std::fs::write(earley.join("src/lib.rs"), "pub fn earley() -> u32 { 1 }\n").unwrap();
+        std::fs::write(earley.join("src/text.rs"), "pub fn text() -> u32 { 1 }\n").unwrap();
+        for f in [
+            "lexer.rs",
+            "karith.rs",
+            "py.rs",
+            "pytables.rs",
+            "grammar.rs",
+            "analyze.rs",
+            "eval.rs",
+            "sentence_ir.rs",
+            "prov.rs",
+            "knorm.rs",
+            "kterm.rs",
+            "gpu_client.rs",
+        ] {
+            std::fs::write(
+                front.join("src").join(f),
+                format!("pub fn m() -> usize {{ {} }}\n", f.len()),
+            )
+            .unwrap();
+        }
+        let calc = |base: &std::path::Path| {
+            let lex = buildsig_for_test::hash_files(
+                base,
+                &[
+                    "src/lexer.rs",
+                    "src/karith.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "Cargo.toml",
+                    "../../Cargo.lock",
+                    "../buildsig.rs",
+                    "build.rs",
+                ],
+                "KSEM_L1_LEX",
+            );
+            let tag = buildsig_for_test::hash_files(
+                base,
+                &[
+                    "src/grammar.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "../ksem-earley/src/lib.rs",
+                    "Cargo.toml",
+                    "../ksem-earley/Cargo.toml",
+                    "../../Cargo.lock",
+                    "../buildsig.rs",
+                    "build.rs",
+                ],
+                "KSEM_L2_TAG",
+            );
+            let cfg = buildsig_for_test::hash_files(
+                base,
+                &[
+                    "src/grammar.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "../ksem-earley/src/lib.rs",
+                    "../ksem-earley/src/text.rs",
+                    "Cargo.toml",
+                    "../ksem-earley/Cargo.toml",
+                    "../../Cargo.lock",
+                    "../buildsig.rs",
+                    "build.rs",
+                ],
+                "KSEM_L2_CFG",
+            );
+            let ev = buildsig_for_test::hash_files(
+                base,
+                &[
+                    "src/analyze.rs",
+                    "src/eval.rs",
+                    "src/sentence_ir.rs",
+                    "src/prov.rs",
+                    "src/knorm.rs",
+                    "src/kterm.rs",
+                    "src/gpu_client.rs",
+                    "src/grammar.rs",
+                    "src/lexer.rs",
+                    "src/karith.rs",
+                    "src/py.rs",
+                    "src/pytables.rs",
+                    "../ksem-earley/src/lib.rs",
+                    "Cargo.toml",
+                    "../ksem-earley/Cargo.toml",
+                    "../../Cargo.lock",
+                    "../buildsig.rs",
+                    "build.rs",
+                ],
+                "KSEM_L3_EVAL",
+            );
+            (lex, tag, cfg, ev)
+        };
+
+        let base_sigs = calc(&front);
+        // 양성: pytables.rs 토큰 변경 시 4개 계층 서브해시 모두 변경되어야 함
+        std::fs::write(
+            front.join("src/pytables.rs"),
+            "pub fn m() -> usize { 999 }\n",
+        )
+        .unwrap();
+        let after_pytables = calc(&front);
+        assert_ne!(
+            base_sigs.0, after_pytables.0,
+            "pytables edit must invalidate lex_pred"
+        );
+        assert_ne!(
+            base_sigs.1, after_pytables.1,
+            "pytables edit must invalidate tagger"
+        );
+        assert_ne!(
+            base_sigs.2, after_pytables.2,
+            "pytables edit must invalidate earley_cfg"
+        );
+        assert_ne!(
+            base_sigs.3, after_pytables.3,
+            "pytables edit must invalidate eval_ir"
+        );
+
+        // 음성: eval.rs 전용 변경 시 L1/L2 서브해시는 불변이고 L3 eval_ir 만 변경되어야 함
+        std::fs::write(front.join("src/eval.rs"), "pub fn m() -> usize { 777 }\n").unwrap();
+        let after_eval = calc(&front);
+        assert_eq!(
+            after_pytables.0, after_eval.0,
+            "eval.rs edit must preserve lex_pred"
+        );
+        assert_eq!(
+            after_pytables.1, after_eval.1,
+            "eval.rs edit must preserve tagger"
+        );
+        assert_eq!(
+            after_pytables.2, after_eval.2,
+            "eval.rs edit must preserve earley_cfg"
+        );
+        assert_ne!(
+            after_pytables.3, after_eval.3,
+            "eval.rs edit must invalidate eval_ir"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
