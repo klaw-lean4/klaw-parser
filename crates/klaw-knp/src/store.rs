@@ -949,16 +949,22 @@ impl Store {
         }
         // 조회 오류를 `None`(캐시 없음)으로 접으면 스키마가 다른 캐시에서 매번 조용히 다시 계산하고
         // 넣기는 계속 실패한다. 오류를 드러내고 캐시를 끊는다(#755).
+        // 원시 값이 쓰기 상한(MAX_CACHE_VAL_BYTES)을 넘는 오염 행은 SQLite 조건절에서 먼저 걸러
+        // 거대 문자열을 Rust 메모리에 적재하기 전에 캐시 없음으로 본다(#11). 텍스트가 아닌 손상
+        // 자료형(NULL·BLOB·정수 등)은 1바이트 BLOB 으로 바꿔 조회 오류 경로(degrade)를 유지한다.
         match self
             .conn
             .query_row(
-                "SELECT v FROM kv WHERE ns = ?1 AND k = ?2",
-                params![ns, k],
+                "SELECT CASE WHEN typeof(v) = 'text' THEN v ELSE zeroblob(1) END \
+                 FROM kv \
+                 WHERE ns = ?1 AND k = ?2 \
+                   AND (typeof(v) != 'text' \
+                        OR (length(v) <= ?3 AND length(CAST(v AS BLOB)) <= ?3))",
+                params![ns, k, MAX_CACHE_VAL_BYTES as i64],
                 |r| r.get::<_, String>(0),
             )
             .optional()
         {
-            // 기존·오염 행의 원시 값이 쓰기 상한을 넘으면 파싱하기 전에 캐시 없음으로 본다.
             Ok(Some(raw)) if raw.len() > MAX_CACHE_VAL_BYTES => None,
             Ok(v) => v,
             Err(e) => {

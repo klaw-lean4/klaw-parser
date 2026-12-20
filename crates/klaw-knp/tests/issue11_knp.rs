@@ -279,3 +279,176 @@ fn store_rejects_oversized_body_and_trims_rows_and_bytes_during_runtime_flush() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn combining_marks_cover_full_unicode_mark_category_and_cv_chain_boundaries() {
+    // 1) Round 2 비차단 2 회귀 고정(INV-02·INV-05·INV-10):
+    //    부분 블록 나열에서 빠졌던 U+07FD(Mn), U+0898(Mn), U+0488(Me), U+302E(Mc),
+    //    고평면 U+1E94A(Mn), 변이 선택자 보충 U+E01EF(Mn) 소실을 모두 거부(음성)하고 보존 시 통과(양성).
+    for mark in [
+        '\u{07FD}',
+        '\u{0898}',
+        '\u{0488}',
+        '\u{302E}',
+        '\u{1E94A}',
+        '\u{E01EF}',
+    ] {
+        let body = format!("가{mark}");
+        assert!(
+            !np::units_match_body(&[(K::N, "가".into())], &body, 0, "Qref"),
+            "결합 표시 {mark:?}(U+{:04X}) 소실이 캐시 대조를 통과함",
+            mark as u32
+        );
+        assert!(
+            np::units_match_body(&[(K::N, body.clone())], &body, 0, "Qref"),
+            "결합 표시 {mark:?}(U+{:04X}) 보존 단위가 거부됨",
+            mark as u32
+        );
+    }
+
+    // 2) Round 2 비차단 3 회귀 고정(INV-03·INV-10):
+    //    `위원장이 승인하고 심의하여 지명한 사항`은 `units_from_tokens`가 어간+EC 단위를 접어
+    //    연속 `Cv -> Cv`(`[N, Case, Cv, Cv, Vetm, N]`)를 실제로 생성하고 CYK 가 중첩 부사절로 파싱한다(양성).
+    let body_chain = "위원장이 승인하고 심의하여 지명한 사항";
+    let toks = vec![
+        ("위원장".into(), "NNG".into(), 0, 3),
+        ("이".into(), "JKS".into(), 3, 1),
+        ("승인".into(), "NNG".into(), 5, 2),
+        ("하".into(), "XSV".into(), 7, 1),
+        ("고".into(), "EC".into(), 8, 1),
+        ("심의".into(), "NNG".into(), 10, 2),
+        ("하".into(), "XSV".into(), 12, 1),
+        ("여".into(), "EC".into(), 13, 1),
+        ("지명".into(), "NNG".into(), 15, 2),
+        ("하".into(), "XSV".into(), 17, 1),
+        ("\u{11AB}".into(), "ETM".into(), 17, 1),
+        ("사항".into(), "NNG".into(), 19, 2),
+    ];
+    let units = np::units_from_tokens(&toks, body_chain.chars().count(), &[], "Qref")
+        .expect("연속 부사절 토큰에서 단위 열이 생성되어야 함");
+    assert_eq!(
+        units,
+        vec![
+            (K::N, "위원장".into()),
+            (K::Case, "이".into()),
+            (K::Cv, "승인하고".into()),
+            (K::Cv, "심의하여".into()),
+            (K::Vetm, "지명한".into()),
+            (K::N, "사항".into()),
+        ]
+    );
+    assert!(np::units_match_body(&units, body_chain, 0, "Qref"));
+
+    // 음성 대조: 첫 단위 Cv, 후행 Vetm 없는 Cv, Gen/Cj/Det/Vetm 뒤의 Cv 는 모두 거부
+    for (bad_units, bad_body) in [
+        (
+            vec![
+                (K::Cv, "승인하고".into()),
+                (K::Vetm, "지명한".into()),
+                (K::N, "사항".into()),
+            ],
+            "승인하고 지명한 사항",
+        ),
+        (
+            vec![
+                (K::N, "위원장".into()),
+                (K::Case, "이".into()),
+                (K::Cv, "승인하고".into()),
+                (K::N, "사항".into()),
+            ],
+            "위원장이 승인하고 사항",
+        ),
+        (
+            vec![
+                (K::N, "위원장".into()),
+                (K::Gen, "의".into()),
+                (K::Cv, "승인하고".into()),
+                (K::Vetm, "지명한".into()),
+                (K::N, "사항".into()),
+            ],
+            "위원장의 승인하고 지명한 사항",
+        ),
+        (
+            vec![
+                (K::Det, "그".into()),
+                (K::Cv, "승인하고".into()),
+                (K::Vetm, "지명한".into()),
+                (K::N, "사항".into()),
+            ],
+            "그 승인하고 지명한 사항",
+        ),
+    ] {
+        assert!(
+            !np::units_match_body(&bad_units, bad_body, 0, "Qref"),
+            "불가능한 Cv 전이가 통과됨: {bad_units:?}"
+        );
+    }
+}
+
+#[test]
+fn store_prefilters_oversized_sql_rows_and_degrades_on_corrupt_non_text_without_materializing() {
+    let dir = tmpdir("sql_prefilter");
+    let db = dir.join("knp.sqlite");
+    let model = "test-model-issue11-sql-prefilter";
+    let (ns_m, _) = klaw_knp::store::namespaces(model);
+    let mut st = Store::open(&db, model).unwrap();
+
+    // 양성 대조: 정상 행 저장·조회 적중
+    st.put_morph(
+        "정상승인",
+        0,
+        "Qref",
+        &Some(vec![(K::N, "정상승인".into())]),
+    );
+    st.flush().unwrap();
+    assert!(st.get_morph("정상승인", 0, "Qref").is_some());
+
+    // 음성 대조 1: SQLite 내부에서 4 MiB(> 256 KiB) 텍스트 행과 300 KiB 다바이트(UTF-8 바이트만 상한 초과,
+    // 글자 수는 100,000 <= 262,144) 텍스트 행을 직접 만들어 넣어도 Rust String 물질화 없이 캐시 미스이며
+    // 캐시 자체는 degraded 되지 않는다.
+    let raw_conn = rusqlite::Connection::open(&db).unwrap();
+    let k_ascii = serde_json::to_string(&("거대영문", 0usize, "Qref")).unwrap();
+    raw_conn
+        .execute(
+            "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, zeroblob(0) || replace(hex(zeroblob(2097152)), '00', '78'))",
+            rusqlite::params![ns_m, k_ascii],
+        )
+        .unwrap();
+    let k_utf8 = serde_json::to_string(&("거대한글", 0usize, "Qref")).unwrap();
+    let hangul_over = "가".repeat(100_000); // 100,000 chars <= 262,144, but 300,000 bytes > 262,144
+    raw_conn
+        .execute(
+            "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+            rusqlite::params![ns_m, k_utf8, hangul_over],
+        )
+        .unwrap();
+
+    assert!(st.get_morph("거대영문", 0, "Qref").is_none());
+    assert!(st.get_morph("거대한글", 0, "Qref").is_none());
+    assert!(
+        !st.degraded(),
+        "크기 초과 텍스트 행은 캐시 미스로만 걸러야 하며 캐시 전체를 끊으면 안 됨"
+    );
+    assert!(
+        st.get_morph("정상승인", 0, "Qref").is_some(),
+        "정상 행 적중이 유지되어야 함"
+    );
+
+    // 음성 대조 2: 텍스트가 아닌 거대 손상 BLOB(8 MiB zeroblob)은 8 MiB 를 적재하지 않고 즉시 degrade 된다.
+    let k_blob = serde_json::to_string(&("손상블롭", 0usize, "Qref")).unwrap();
+    raw_conn
+        .execute(
+            "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, zeroblob(8388608))",
+            rusqlite::params![ns_m, k_blob],
+        )
+        .unwrap();
+    assert!(st.get_morph("손상블롭", 0, "Qref").is_none());
+    assert!(
+        st.degraded(),
+        "비텍스트 손상 행 조회 시 조회 오류를 드러내고 캐시를 끊어야 함"
+    );
+
+    drop(raw_conn);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
