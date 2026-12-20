@@ -18,7 +18,7 @@
 ## 공개 필드 및 불변식 계약
 
 - `Grammar`와 `Chart`는 다운스트림 직렬화·GPU 커널 업로드(`ksem-front`, `klaw-gpu`)의 무복사 읽기를 위해 메타데이터 필드(`num_syms`, `nonterm`, `nullable`, `rules`, `by_lhs`, `items` 등)를 공개하되, 내부 색인(`dot_off`, `dots`, `slots`, `bp`)은 비공개로 봉인해 검증되지 않은 외부 리터럴 생성을 차단합니다.
-- 생성 이후 가변 참조로 공개 필드를 직접 수정하면 파싱·인증 건전성은 보장되지 않으나, 모든 공개 질의·인증·검증 함수(`slot`, `bps`, `extract_dag`, `certificate`, `check_certificate`, `check_closed_with`, `lean_closed_tables`)는 변조된 좌표에서도 패닉하지 않고 경계를 방어합니다.
+- 생성 이후 가변 참조로 공개 필드를 직접 수정하면 파싱·인증 건전성은 보장되지 않으나, 모든 공개 질의·인증·검증 함수(`slot`, `bps`, `best_prefix`, `extract_dag`, `certificate`, `check_certificate`, `check_closed_with`, `lean_cert`, `lean_closed_tables`, `sym_req`, `lean_req`)는 변조된 좌표·스칼라에서도 패닉하거나 변조값에 비례해 무한 점유·할당하지 않고 경계를 방어합니다. `recognize`/`recognize_with`는 내용이 어긋난 `by_lhs`·`rules` 변조를 진입부에서 `Err`로 거부합니다.
 
 ## 상한 및 자원 경계
 

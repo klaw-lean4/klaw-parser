@@ -400,7 +400,12 @@ impl<'g> Chart<'g> {
 
     /// 파싱되지 않았을 때 C판이 돌려주는 값: `Elems`나 `Args`가 `[0, k)`를 덮는 가장 큰 `k`.
     pub fn best_prefix(&self) -> usize {
-        for k in (0..=self.n).rev() {
+        // 변조된 `Chart.n`(또는 `limits.max_len`)에 비례해 훑으면 종료가 보장되지 않는다.
+        // 정상 차트는 `n <= max_len`이고, 생성 시 `(max_len + 1)^2 * dots <= MAX_TABLE_CELLS`
+        // (`dots >= 1`)라 `max_len < 2^13`이므로, 스캔 상한을 그 범위 안으로 자른다.
+        // 상한을 넘는 변조 차트는 과잉 무효화 방향으로 0에 가깝게 떨어질 뿐 패닉·무한 점유는 없다.
+        let cap = self.n.min(self.g.limits.max_len).min(1 << 13);
+        for k in (0..=cap).rev() {
             if self.g.elems_sym.is_some_and(|s| self.complete_at(s, 0, k))
                 || self.g.args_sym.is_some_and(|s| self.complete_at(s, 0, k))
             {
@@ -481,6 +486,59 @@ pub fn recognize_with<'g>(
         return Err(Error::StartSym);
     }
     if g.num_syms == 0 || g.num_syms > MAX_SYMS || g.by_lhs.len() != g.num_syms || g.dot_off.len() != g.rules.len() {
+        return Err(Error::Mask);
+    }
+    // 공개 필드 사후 변조 방어: 형상만 맞고 내용이 어긋난 `by_lhs`·`rules`는 아래
+    // `g.rules[ri]`·`pos[k] >> sym`·`waits[org][lhs]`에서 패닉하거나, 어긋난 `dot_off`와
+    // 결합해 슬롯 코드가 겹쳐 항목이 중복·폭증할 수 있다. `Grammar::new`의 검증 중
+    // 패닉·자원 경계에 닿는 항목을 진입부에서 다시 확인해 `Err`로 거부한다.
+    // (인식 건전성 자체는 변조 시 보장되지 않는다는 계약은 그대로다.)
+    let valid_mask: u64 = if g.num_syms == MAX_SYMS { u64::MAX } else { (1u64 << g.num_syms) - 1 };
+    if (g.nonterm & !valid_mask) != 0 || (g.nullable & !valid_mask) != 0 || (g.nullable & !g.nonterm) != 0 {
+        return Err(Error::Mask);
+    }
+    if g.elems_sym.is_some_and(|s| !g.is_nonterm(s))
+        || g.args_sym.is_some_and(|s| !g.is_nonterm(s))
+        || (g.elems_sym.is_some() && g.elems_sym == g.args_sym)
+    {
+        return Err(Error::SpecialSym);
+    }
+    if g.rules.is_empty() || g.rules.len() > g.limits.max_rules {
+        return Err(Error::Rules);
+    }
+    let term_mask = valid_mask & !g.nonterm;
+    let mut expected_dot_off = 0usize;
+    for (ri, r) in g.rules.iter().enumerate() {
+        if r.lhs >= g.num_syms || r.rhs.len() > g.limits.max_rhs {
+            return Err(Error::RuleShape(ri));
+        }
+        if !g.is_nonterm(r.lhs) {
+            return Err(Error::LhsTerm(ri));
+        }
+        if r.rhs.iter().any(|&s| s >= g.num_syms) {
+            return Err(Error::RhsSym(ri));
+        }
+        if (r.req & !term_mask) != 0 {
+            return Err(Error::RuleReq(ri));
+        }
+        if g.dot_off[ri] != expected_dot_off {
+            return Err(Error::Mask);
+        }
+        expected_dot_off = expected_dot_off.checked_add(r.rhs.len() + 1).ok_or(Error::Limits)?;
+    }
+    if expected_dot_off != g.dots {
+        return Err(Error::Mask);
+    }
+    let mut seen_rule = vec![false; g.rules.len()];
+    for (lhs, rlist) in g.by_lhs.iter().enumerate() {
+        for &ri in rlist {
+            if ri >= g.rules.len() || g.rules[ri].lhs != lhs || seen_rule[ri] {
+                return Err(Error::Mask);
+            }
+            seen_rule[ri] = true;
+        }
+    }
+    if seen_rule.iter().any(|&seen| !seen) {
         return Err(Error::Mask);
     }
     let mut pos = vec![0u64; n + 1];
@@ -937,7 +995,9 @@ pub fn lean_cert(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> 
         write!(gs, "⟨{}, {:?}⟩", r.lhs, r.rhs).unwrap();
     }
     gs.push_str("], nonterm := [");
-    for s in 0..g.num_syms {
+    // 변조된 `num_syms`에 비례한 무한 할당을 막는다. 정상 문법은 `num_syms <= MAX_SYMS`라
+    // 출력이 바뀌지 않고, 64를 넘는 기호는 마스크로 표현할 수 없어 항상 `false`다.
+    for s in 0..g.num_syms.min(MAX_SYMS) {
         if s > 0 {
             gs.push_str(", ");
         }

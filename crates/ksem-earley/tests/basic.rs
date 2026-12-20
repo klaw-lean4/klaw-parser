@@ -675,3 +675,52 @@ fn tampered_public_fields_never_panic_in_certificate_sym_req_and_closed_check() 
     assert!(missing >= 1, "변조된 앞 항목에 기대던 항목은 missing 이어야 함: {missing}");
     assert_eq!(check_certificate(&g, &lat, &cert), Ok(()));
 }
+
+#[test]
+fn tampered_scalars_and_rule_index_never_hang_or_panic() {
+    // 양성 대조: 변조 없는 문법·차트는 그대로 동작한다.
+    let g = g();
+    let lat = [vec![1usize], vec![2]];
+    let c = recognize(&g, &lat, 0).unwrap();
+    assert_eq!(c.best_prefix(), 1);
+    let (gs, _, _) = lean_cert(&g, &lat, &[]);
+    assert!(gs.contains("nonterm := [true, false, false]"), "{gs}");
+
+    // 음성 대조 1: `Chart.n = usize::MAX` 변조에서도 best_prefix가 변조값에 비례해
+    // 훑지 않고 즉시 반환한다(과잉 무효화 방향, 패닉·무한 점유 없음).
+    let mut c_bad = recognize(&g, &lat, 0).unwrap();
+    c_bad.n = usize::MAX;
+    assert!(c_bad.best_prefix() <= g.limits.max_len);
+
+    // 음성 대조 2: `Grammar.num_syms = usize::MAX` 변조에서도 lean_cert의 nonterm
+    // 목록이 MAX_SYMS로 잘린다.
+    let mut g_bad = g.clone();
+    g_bad.num_syms = usize::MAX;
+    let (gs_bad, _, _) = lean_cert(&g_bad, &lat, &[]);
+    let nonterm_list = gs_bad.split("nonterm := [").nth(1).and_then(|rest| rest.split(']').next()).expect("nonterm 목록 없음");
+    assert_eq!(nonterm_list.split(", ").count(), MAX_SYMS, "{gs_bad}");
+
+    // 음성 대조 3: 내용이 어긋난 by_lhs·rules 변조는 recognize 진입부에서 Err로
+    // 거부된다(인덱스·시프트 패닉 없음).
+    let mut g_by_lhs = g.clone();
+    g_by_lhs.by_lhs[0] = vec![999];
+    assert_eq!(recognize(&g_by_lhs, &lat, 0).err(), Some(Error::Mask));
+
+    let mut g_rhs = g.clone();
+    g_rhs.rules[0].rhs = vec![100];
+    assert_eq!(recognize(&g_rhs, &lat, 0).err(), Some(Error::RhsSym(0)));
+
+    let mut g_lhs = g.clone();
+    g_lhs.rules[0].lhs = 100;
+    assert_eq!(recognize(&g_lhs, &lat, 0).err(), Some(Error::RuleShape(0)));
+
+    // 규칙이 by_lhs에서 빠진 변조(예측 누락으로 건전성이 깨지는 형태)도 거부한다.
+    let mut g_missing = g.clone();
+    g_missing.by_lhs[0].pop();
+    assert_eq!(recognize(&g_missing, &lat, 0).err(), Some(Error::Mask));
+
+    // 우변 길이를 늘려 dot_off와 어긋난 변조(슬롯 코드 겹침)도 거부한다.
+    let mut g_dot = g.clone();
+    g_dot.rules[1].rhs = vec![1, 1];
+    assert_eq!(recognize(&g_dot, &lat, 0).err(), Some(Error::Mask));
+}
