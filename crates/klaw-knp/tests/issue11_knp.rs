@@ -223,8 +223,8 @@ fn store_rejects_oversized_body_and_trims_rows_and_bytes_during_runtime_flush() 
     assert_eq!(st.pending_len(), 0, "상한 초과 본문이 pending 에 적재됨");
     assert!(st.get_morph(&huge_body, 0, "Qref").is_none());
 
-    // 2) 오염된 CASE/ADV 단위 열은 put_morph 도 저장하지 않고, 외부 도구가 유효한 서명과 함께
-    //    SQLite 에 직접 주입해도 get_morph 가 무효로 거른다.
+    // 2) 오염된 CASE/ADV 단위 열은 put_morph 쓰기 단계에서 pending 적재 자체가 차단된다
+    //    (외부 직접 SQLite 주입 시의 get_morph 거부는 store::fix815_tests 단위 시험에서 함께 검증).
     st.put_morph(
         "국세청장의 승인",
         0,

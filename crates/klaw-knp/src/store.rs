@@ -1696,12 +1696,8 @@ mod fix755_tests {
         }
         let mut st = Store::open(&db, "test-model-755-schema").unwrap();
         for i in 0..2000 {
-            st.put_morph(
-                &format!("본문{i}"),
-                0,
-                "Qref",
-                &Some(vec![(K::N, "본문".to_string())]),
-            );
+            let b = format!("본문{i}");
+            st.put_morph(&b, 0, "Qref", &Some(vec![(K::N, b.clone())]));
         }
         assert!(
             st.degraded(),
@@ -2333,6 +2329,26 @@ mod fix815_tests {
         assert!(
             st.get_morph(body2, 0, "Qref").is_none(),
             "MAX_UNITS 를 넘는 단위 배열이 통과했습니다"
+        );
+
+        // 2b) 외부 도구가 유효한 서명과 함께 불가능한 CASE/ADV 단위 열을 SQLite 에 직접 주입해도 get_morph 가 거부한다.
+        let body_poison = "국세청장의 승인";
+        let k_poison = serde_json::to_string(&(body_poison, 0usize, "Qref")).unwrap();
+        let v_poison = Store::signed(
+            &ns_m,
+            &k_poison,
+            serde_json::json!({"u": [["CASE", "국세청장의"], ["ADV", "승인"]]}),
+        )
+        .unwrap();
+        st.conn
+            .execute(
+                "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                params![ns_m, k_poison, v_poison],
+            )
+            .unwrap();
+        assert!(
+            st.get_morph(body_poison, 0, "Qref").is_none(),
+            "직접 주입된 오염 CASE/ADV 단위 열이 get_morph 를 통과했습니다"
         );
 
         // 3) 실행 중 flush 마다 행 수(max_rows=5)·바이트(max_bytes=1200) 상한을 적용(set_limits 는 #[cfg(test)] 전용)
