@@ -653,6 +653,10 @@ fn main() {
 #[cfg(test)]
 #[path = "../../buildsig.rs"]
 mod buildsig_for_test;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../subhash_specs.rs"]
+mod subhash_specs_for_test;
 
 #[cfg(test)]
 mod tests {
@@ -1024,11 +1028,44 @@ mod tests {
 
     #[test]
     fn inv10_knp_subhash_dependency_closure_issue26() {
+        let calc = |base: &Path| {
+            let np = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::NP_GRAMMAR_FILES,
+                subhash_specs_for_test::NP_GRAMMAR_PREFIX,
+            );
+            let st = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::STORE_FILES,
+                subhash_specs_for_test::STORE_PREFIX,
+            );
+            (np, st)
+        };
+
+        // 실제 컴파일 시 `build.rs`가 구운 `cache_sig_json()`의 서브해시가 `subhash_specs.rs` 계산값과 정확히 일치해야 함
+        let real_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let real_sigs = calc(real_manifest);
+        let live_json: serde_json::Value =
+            serde_json::from_str(&cache_sig_json()).expect("valid knp cache_sig_json");
+        assert_eq!(
+            live_json["sub_hashes"]["np_grammar"].as_str().unwrap(),
+            real_sigs.0
+        );
+        assert_eq!(
+            live_json["sub_hashes"]["store"].as_str().unwrap(),
+            real_sigs.1
+        );
+
         let dir = std::env::temp_dir().join(format!("klaw_knp_subhash_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let knp = dir.join("crates").join("klaw-knp");
         std::fs::create_dir_all(knp.join("src")).unwrap();
         std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(
+            dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join("crates").join("buildsig.rs"),
             include_bytes!("../../buildsig.rs"),
@@ -1036,6 +1073,11 @@ mod tests {
         .unwrap();
         std::fs::write(knp.join("Cargo.toml"), "[package]\nname = \"klaw-knp\"\n").unwrap();
         std::fs::write(knp.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            knp.join("subhash_specs.rs"),
+            include_bytes!("../subhash_specs.rs"),
+        )
+        .unwrap();
         for f in ["kiwi.rs", "lib.rs", "main.rs", "np.rs", "store.rs"] {
             std::fs::write(
                 knp.join("src").join(f),
@@ -1043,35 +1085,6 @@ mod tests {
             )
             .unwrap();
         }
-        let calc = |base: &Path| {
-            let np = buildsig_for_test::hash_files(
-                base,
-                &[
-                    "src/np.rs",
-                    "src/kiwi.rs",
-                    "Cargo.toml",
-                    "../../Cargo.lock",
-                    "../buildsig.rs",
-                    "build.rs",
-                ],
-                "KLW_KNP_NP",
-            );
-            let st = buildsig_for_test::hash_files(
-                base,
-                &[
-                    "src/store.rs",
-                    "src/kiwi.rs",
-                    "src/np.rs",
-                    "src/lib.rs",
-                    "Cargo.toml",
-                    "../../Cargo.lock",
-                    "../buildsig.rs",
-                    "build.rs",
-                ],
-                "KLW_KNP_STORE",
-            );
-            (np, st)
-        };
         let s0 = calc(&knp);
         // 양성: np.rs 토큰 변경 시 np_grammar 와 store 둘 다 무효화되어야 함 (`store.rs`가 `np.rs` 검증 함수 및 소스를 사용)
         std::fs::write(knp.join("src/np.rs"), "pub fn f() -> usize { 999 }\n").unwrap();

@@ -51,7 +51,8 @@ target/release/ksem-front --cache-sig
 | `sub_hashes.norm_rules` | `KSEM_DATA_NORM_` | `norm_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 1차 폴백 규칙표(`rules_ver` 축) |
 | `sub_hashes.builtin_kb_terms` | `KSEM_DATA_KB_` | `data/kb_term_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 내장 지식베이스 용어 규칙표(`rules_ver` 축; 외부 `KLAW_KB_TERMS` 사용 시 소비자가 활성 파일 바이트를 함께 결합) |
 
-- **부분 재사용 규칙**: 다운스트림(`klaw-sem` `UnitCas` 등)이 코드 변경 시 층별 캐시를 건너뛰려면 해당 층과 그 선행 층(`L1 -> L2 -> L3`)의 서브해시를 함께 대조해야 하며, `norm_rules`·`builtin_kb_terms`만 변경된 경우에는 1차 파싱 직접 성공(`UnitProvenanceSummary::is_primary_invariant() == true`) 유닛을 재사용하고 비불변 유닛은 `DeltaRuleFilter::may_affect` (`0-FN`, 선행 치환 전상 및 `clause_end_fix` 포함)로 필터링합니다.
+- **부분 재사용 규칙**: 다운스트림(`klaw-sem` `UnitCas` 등)이 코드 변경 시 층별 캐시를 건너뛰려면 해당 층과 그 선행 층(`L1 -> L2 -> L3`)의 서브해시를 함께 대조해야 하며, `norm_rules`·`builtin_kb_terms`만 변경된 경우에는 1차 파싱 직접 성공(`UnitProvenanceSummary::is_primary_invariant() == true`) 유닛을 재사용하고 비불변 유닛은 `DeltaRuleFilter::may_affect` (`0-FN`, 선행 치환 전상·복문 `clauses`·무쉼표 장문 `clauses_long`·세미콜론/쉼표 균형 분할 `split_comma_chunks` 파생 표면 포함)로 필터링합니다.
+- **워크스페이스 빌드 전제**: 의존성·매니페스트 변경이 캐시 서명에서 절대 누락되지 않도록 `build.rs`는 워크스페이스 루트 `Cargo.lock`, 형제 `crates/ksem-earley/Cargo.toml`, `crates/buildsig.rs`, `subhash_specs.rs` 존재를 강제(부재 시 fail-loud 빌드 패닉)합니다.
 
 `run` 모드의 요청은 한 줄에 하나(JSONL)입니다. 결과는 입력과 같은 순서로 한 줄씩 나옵니다(2048줄 창 단위로 rayon 병렬 처리,
 전체를 들고 있지 않음). 결과 줄은 구 파이썬 `json.dumps(…, ensure_ascii=False)` 와 바이트까지 같은 꼴입니다.

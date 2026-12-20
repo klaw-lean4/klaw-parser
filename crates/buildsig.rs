@@ -155,9 +155,10 @@ fn rel_posix(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// TOML/Cargo.lock 주석 및 비의미 공백 정규화기 (#26).
+/// TOML/Cargo.lock 주석 및 줄 단위 외곽 공백 정규화기 (#26).
 /// 단일·다중 줄 문자열(`"..."`, `'...'`, `"""..."""`, `'''...'''`) 내부 공백·개행·`#` 문자는
-/// 무손실 보존하고, 문자열 바깥의 `#` 주석(인라인 포함)과 줄 앞뒤 공백만 제거한다.
+/// 무손실 보존하고, 문자열 바깥의 `#` 주석(인라인 포함)·`CRLF -> LF`·빈 줄·줄 앞뒤 공백을 제거한다.
+/// (줄 내부 토큰 간 공백 `a = 1` vs `a=1` 은 보수적으로 유지하여 과소 무효화 0건을 보장한다.)
 #[allow(dead_code)]
 pub fn strip_toml_comments(src: &str) -> String {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
@@ -812,6 +813,7 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
     let mut paren = 0i32;
     let mut bracket = 0i32;
     let mut brace = 0i32;
+    let mut angle = 0i32;
     let mut k = j;
     while k < tokens.len() {
         match tokens[k] {
@@ -829,7 +831,12 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                     return Err(());
                 }
             }
-            Tok::Punct("{") => brace += 1,
+            Tok::Punct("{") => {
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    angle = 0;
+                }
+                brace += 1;
+            }
             Tok::Punct("}") => {
                 if brace == 0 && paren == 0 && bracket == 0 && !must_end_with_semi && !is_item_kw {
                     // 후행 쉼표 없이 닫는 중괄호 직전에 끝나는 구조체 필드·열거형 변형·매치 암:
@@ -850,7 +857,21 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                     return Ok(k + 1);
                 }
             }
-            Tok::Punct(",") if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 => {
+            Tok::Punct("<") if paren == 0 && bracket == 0 && brace == 0 => {
+                angle += 1;
+            }
+            Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
+                angle -= 1;
+            }
+            Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
+                angle = (angle - 2).max(0);
+            }
+            Tok::Punct("=") | Tok::Punct("=>") if paren == 0 && bracket == 0 && brace == 0 => {
+                angle = 0;
+            }
+            Tok::Punct(",")
+                if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+            {
                 return Ok(k + 1);
             }
             Tok::Punct(";") if paren == 0 && bracket == 0 && brace == 0 => {

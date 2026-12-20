@@ -1249,6 +1249,63 @@ fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) 
     retry_long_clause_inner(cl, si, role, table, 0)
 }
 
+/// `retry_long_clause_inner` 가 `retry_with_table`(`knorm`/`kterm`)로 넘길 수 있는 모든 파생 절 표면을
+/// 동일 분할 규칙(`INLINE_ITEM_MARK_RX`, `clauses_long`, `split_comma_chunks(..., 55)`, `depth <= 2`)으로
+/// 순회하며 `pred` 가 참인 표면이 하나라도 있으면 즉시 `true` 를 돌려준다 (`DeltaRuleFilter` 0-FN, #26).
+pub(crate) fn any_long_retry_surface(
+    cl: &str,
+    depth: u8,
+    pred: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    let cl = strip(cl);
+    if cl.is_empty() {
+        return false;
+    }
+    if pred(cl) {
+        return true;
+    }
+    if depth > 2 {
+        return false;
+    }
+    let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX
+        .find_iter(cl)
+        .filter_map(|m| m.ok().map(|m| (m.start(), m.end())))
+        .collect();
+    if marks.len() >= 2 {
+        if marks[0].0 > 0 && any_long_retry_surface(&cl[0..marks[0].0], depth + 1, pred) {
+            return true;
+        }
+        for idx in 0..marks.len() {
+            let start = marks[idx].1;
+            let end = if idx + 1 < marks.len() { marks[idx + 1].0 } else { cl.len() };
+            if any_long_retry_surface(&cl[start..end], depth + 1, pred) {
+                return true;
+            }
+        }
+    }
+    if cl.split_whitespace().nth(9).is_some() {
+        let parts = lexer::clauses_long(cl);
+        if parts.len() >= 2 {
+            for p in &parts {
+                if any_long_retry_surface(p, depth + 1, pred) {
+                    return true;
+                }
+            }
+        }
+    }
+    if cl.contains(',') || cl.contains(';') {
+        let chunks = split_comma_chunks(cl, 55);
+        if chunks.len() >= 2 {
+            for ch in &chunks {
+                if any_long_retry_surface(ch, depth + 1, pred) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn retry_long_clause_inner(cl: &str, si: usize, role: &str, table: &kterm::TermTable, depth: u8) -> Option<Vec<V>> {
     // 1. 인라인 번호 목록(1) ... 2) ..., 가. ... 나. ..., (1) ... (2) ...)으로 분할 시도
     let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX

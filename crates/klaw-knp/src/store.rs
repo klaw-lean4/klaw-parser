@@ -167,20 +167,29 @@ fn collect_model_entries(
             return;
         }
     };
+    let mut raw_entries = Vec::new();
     let mut n_ent = 0usize;
     for ent_res in rd {
         n_ent += 1;
-        let e = match ent_res {
-            Ok(e) => e,
+        match ent_res {
+            Ok(e) => raw_entries.push(e),
             Err(err) => {
                 out.push((
                     format!("{rel}/__entry_err_{n_ent}"),
                     0,
                     unique_fp_err_tag("entry_err", err.kind()),
                 ));
-                continue;
             }
-        };
+        }
+    }
+    // 파일시스템 `read_dir` 반환 순서에 따라 형제 심볼릭 링크 별칭의 `seen` 선점 여부가 흔들리지 않도록
+    // 파일명 원시 바이트 기준으로 결정론적 정렬 후 재귀 순회한다 (`INV-06`, #26).
+    raw_entries.sort_by(|a, b| {
+        a.file_name()
+            .as_encoded_bytes()
+            .cmp(b.file_name().as_encoded_bytes())
+    });
+    for e in raw_entries {
         let p = e.path();
         let erel = e_ref_join(&rel, &p);
         let lm = match std::fs::symlink_metadata(&p) {
@@ -275,11 +284,12 @@ fn path_key(p: &Path) -> String {
 
 /// 모델 지문은 절대 경로·mtime·심볼릭 링크 대상 경로 문자열을 배제하고
 /// 상대 구조·바이트 길이·내용 SHA-256 만 반영한다 (#20, #26).
-/// 폴더 이동이나 `touch` 만으로 SQLite 형태소 캐시 이름공간(`rm`)이 깨지지 않게 한다.
-fn model_fingerprint(model_path: &str) -> String {
-    let p = Path::new(model_path);
+/// 비UTF-8 `Path` 도 손실 변환(`to_string_lossy`) 없이 원시 바이트 인코딩(`path_key`)으로 처리한다.
+fn model_fingerprint(model_path: &Path) -> String {
+    let p = model_path;
+    let pkey = path_key(p);
     let Ok(md) = std::fs::metadata(p) else {
-        return format!("missing_model:{}", sha_full(&["missing_model", model_path]));
+        return format!("missing_model:{}", sha_full(&["missing_model", &pkey]));
     };
     if md.is_file() {
         let digest = digest_or_unique_err(p);
@@ -292,7 +302,7 @@ fn model_fingerprint(model_path: &str) -> String {
     }
     collect_model_entries(p, p, 0, &mut entries, &mut seen);
     if entries.is_empty() {
-        return format!("empty_model:{}", sha_full(&["empty_model", model_path]));
+        return format!("empty_model:{}", sha_full(&["empty_model", &pkey]));
     }
     entries.sort_by(|a, b| (&a.0, a.1, &a.2).cmp(&(&b.0, b.1, &b.2)));
     let mut fp = String::from("d");
@@ -303,14 +313,14 @@ fn model_fingerprint(model_path: &str) -> String {
 }
 
 /// `libkiwi` 바이너리 해시를 생략(`None`)하고 모델·소스 정규화 해시만으로 이름공간을 계산한다.
-/// 주의: 실제 `libkiwi`를 동적 적재하는 프로덕션 경로에서는 반드시 [`namespaces_with_lib`] 또는
+/// 주의: 실제 `libkiwi`를 동적 적재하는 프로덕션 경로에서는 반드시 [`try_namespaces_with_lib`] 또는
 /// [`Store::open_with_lib`] / [`Store::open_default_with_lib`]을 사용해야 한다 (#26).
-pub fn namespaces(model_path: &str) -> (String, String) {
+pub fn namespaces(model_path: impl AsRef<Path>) -> (String, String) {
     namespaces_with_lib(model_path, None)
 }
 
 /// 경로 구분자(`/`, `\`)나 루트가 없는 단독 라이브러리 파일명(`libkiwi.so`, `libkiwi.dylib` 등)인지 판정한다.
-fn is_bare_library_name(p: &Path) -> bool {
+pub(crate) fn is_bare_library_name(p: &Path) -> bool {
     if p.is_absolute() {
         return false;
     }
@@ -318,194 +328,45 @@ fn is_bare_library_name(p: &Path) -> bool {
     !bytes.is_empty() && !bytes.contains(&b'/') && !bytes.contains(&b'\\')
 }
 
-/// Linux `/etc/ld.so.conf` 및 `include` 글롭(`/etc/ld.so.conf.d/*.conf` 등)을 재귀적으로 읽어
-/// 동적 링커 라이브러리 탐색 디렉터리 목록을 순서대로 수집한다 (#26).
-#[cfg(any(target_os = "linux", test))]
-fn collect_ld_so_conf_dirs(
-    conf_path: &Path,
-    depth: usize,
-    seen_files: &mut std::collections::HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    if depth > 8 {
-        return;
-    }
-    let canon = std::fs::canonicalize(conf_path).unwrap_or_else(|_| conf_path.to_path_buf());
-    if !seen_files.insert(canon) {
-        return;
-    }
-    let Ok(raw) = std::fs::read_to_string(conf_path) else {
-        return;
-    };
-    let base_dir = conf_path.parent().unwrap_or_else(|| Path::new("/etc"));
-    for line in raw.lines() {
-        let no_comment = line.split('#').next().unwrap_or("").trim();
-        if no_comment.is_empty() {
-            continue;
+/// 단독 라이브러리 파일명을 OS 동적 로더(`dlopen`/`LoadLibraryW`)로 실제 적재한 뒤
+/// 매핑된 심볼 주소(`dladdr`/`GetModuleHandleExW`)에서 확정된 디스크 파일 경로를 얻는다 (#26).
+/// 사용자 공간 디렉터리 추측(`/etc/ld.so.cache`·`DT_RPATH`/`DT_RUNPATH`·아키텍처 불일치 위험)을
+/// 전혀 하지 않으며, 실제 적재 경로를 확정할 수 없으면 즉시 `Err`를 반환한다 (`INV-05`, `INV-06`).
+fn resolve_bare_library_via_os_loader(
+    bare_lib: &Path,
+    symbol_nul: &[u8],
+) -> Result<PathBuf, String> {
+    unsafe {
+        let lib = libloading::Library::new(bare_lib).map_err(|e| {
+            format!(
+                "단독 파일명 라이브러리를 OS 동적 로더로 적재할 수 없어 실제 경로를 확정하지 못함 ({}): {e}",
+                bare_lib.display()
+            )
+        })?;
+        let sym: libloading::Symbol<*const std::ffi::c_void> = lib.get(symbol_nul).map_err(|e| {
+            format!(
+                "적재된 라이브러리에서 심볼을 찾을 수 없어 경로를 확정하지 못함 ({}): {e}",
+                bare_lib.display()
+            )
+        })?;
+        let resolved = crate::kiwi::loaded_library_path_from_sym(*sym).ok_or_else(|| {
+            format!(
+                "OS 동적 로더가 적재한 바이너리의 파일 경로를 심볼 주소에서 확정하지 못함 ({})",
+                bare_lib.display()
+            )
+        })?;
+        if is_bare_library_name(&resolved) || !resolved.is_file() {
+            return Err(format!(
+                "확정된 적재 경로가 유효한 디스크 파일이 아님 ({} -> {})",
+                bare_lib.display(),
+                resolved.display()
+            ));
         }
-        if let Some(rest) = no_comment.strip_prefix("include") {
-            if rest.starts_with(char::is_whitespace) {
-                for pat in rest.split_whitespace() {
-                    let pat_path = if Path::new(pat).is_absolute() {
-                        PathBuf::from(pat)
-                    } else {
-                        base_dir.join(pat)
-                    };
-                    for inc_file in expand_simple_glob(&pat_path) {
-                        collect_ld_so_conf_dirs(&inc_file, depth + 1, seen_files, out);
-                    }
-                }
-                continue;
-            }
-        }
-        if no_comment.contains(char::is_whitespace) {
-            continue;
-        }
-        out.push(PathBuf::from(no_comment));
+        Ok(resolved)
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn expand_simple_glob(pat_path: &Path) -> Vec<PathBuf> {
-    let Some(fname) = pat_path.file_name().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    if !fname.contains('*') {
-        return if pat_path.is_file() {
-            vec![pat_path.to_path_buf()]
-        } else {
-            Vec::new()
-        };
-    }
-    let Some(parent) = pat_path.parent() else {
-        return Vec::new();
-    };
-    let Ok(rd) = std::fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let parts: Vec<&str> = fname.split('*').collect();
-    let mut matched: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| wildcard_matches(&parts, n))
-        })
-        .collect();
-    matched.sort();
-    matched
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn wildcard_matches(parts: &[&str], name: &str) -> bool {
-    if parts.is_empty() {
-        return true;
-    }
-    if !name.starts_with(parts[0]) {
-        return false;
-    }
-    let last = parts[parts.len() - 1];
-    if !name.ends_with(last) {
-        return false;
-    }
-    let mut rem = &name[parts[0].len()..];
-    if parts.len() == 1 {
-        return rem.is_empty();
-    }
-    if rem.len() < last.len() {
-        return false;
-    }
-    rem = &rem[..rem.len() - last.len()];
-    for mid in &parts[1..parts.len() - 1] {
-        let Some(pos) = rem.find(mid) else {
-            return false;
-        };
-        rem = &rem[pos + mid.len()..];
-    }
-    true
-}
-
-/// OS 동적 로더의 실제 단독 파일명 탐색 규칙과 일치하는 `(환경변수 경로, 시스템 기본 경로)`를 반환한다 (#26).
-/// - Linux/macOS 등 Unix 에서는 동적 로더가 절대 `PATH` 를 보지 않으므로 `PATH` 를 배제해 미끼 파일 오염을 차단한다.
-/// - Windows(`LoadLibraryW`)에서만 실행 파일 폴더와 `PATH` 를 탐색한다.
-fn platform_loader_search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
-    #[cfg(target_os = "linux")]
-    {
-        let env_dirs = std::env::var_os("LD_LIBRARY_PATH")
-            .map(|v| std::env::split_paths(&v).collect())
-            .unwrap_or_default();
-        let mut sys_dirs = Vec::new();
-        let mut seen_conf = std::collections::HashSet::new();
-        collect_ld_so_conf_dirs(
-            Path::new("/etc/ld.so.conf"),
-            0,
-            &mut seen_conf,
-            &mut sys_dirs,
-        );
-        for std_dir in [
-            "/lib/x86_64-linux-gnu",
-            "/usr/lib/x86_64-linux-gnu",
-            "/lib/aarch64-linux-gnu",
-            "/usr/lib/aarch64-linux-gnu",
-            "/lib64",
-            "/usr/lib64",
-            "/usr/local/lib",
-            "/usr/local/lib64",
-            "/lib",
-            "/usr/lib",
-        ] {
-            sys_dirs.push(PathBuf::from(std_dir));
-        }
-        return (env_dirs, sys_dirs);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let env_dirs = std::env::var_os("DYLD_LIBRARY_PATH")
-            .map(|v| std::env::split_paths(&v).collect())
-            .unwrap_or_default();
-        let sys_dirs = match std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH") {
-            Some(v) if !v.is_empty() => std::env::split_paths(&v).collect(),
-            _ => vec![
-                PathBuf::from("/usr/local/lib"),
-                PathBuf::from("/opt/homebrew/lib"),
-                PathBuf::from("/usr/lib"),
-            ],
-        };
-        return (env_dirs, sys_dirs);
-    }
-    #[cfg(windows)]
-    {
-        let mut env_dirs = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                env_dirs.push(dir.to_path_buf());
-            }
-        }
-        let sys_dirs = std::env::var_os("PATH")
-            .map(|v| std::env::split_paths(&v).collect())
-            .unwrap_or_default();
-        (env_dirs, sys_dirs)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let env_dirs = std::env::var_os("LD_LIBRARY_PATH")
-            .map(|v| std::env::split_paths(&v).collect())
-            .unwrap_or_default();
-        let sys_dirs = vec![
-            PathBuf::from("/usr/local/lib"),
-            PathBuf::from("/usr/lib"),
-            PathBuf::from("/lib"),
-        ];
-        (env_dirs, sys_dirs)
-    }
-}
-
-fn try_resolve_and_hash_libkiwi_with_dirs(
-    lib_path: &Path,
-    env_dirs: &[PathBuf],
-    sys_dirs: &[PathBuf],
-) -> Result<String, String> {
+fn try_resolve_and_hash_libkiwi(lib_path: &Path) -> Result<String, String> {
     if !is_bare_library_name(lib_path) {
         return hash_file_sha256(lib_path).map_err(|e| {
             format!(
@@ -514,36 +375,22 @@ fn try_resolve_and_hash_libkiwi_with_dirs(
             )
         });
     }
-    for dir in env_dirs.iter().chain(sys_dirs.iter()) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let cand = dir.join(lib_path);
-        if cand.is_file() {
-            return hash_file_sha256(&cand).map_err(|e| {
-                format!(
-                    "탐색된 libkiwi 바이너리를 읽을 수 없습니다 ({}): {e}",
-                    cand.display()
-                )
-            });
-        }
-    }
-    Err(format!(
-        "단독 파일명 libkiwi 의 실제 적재 바이너리 경로를 확정할 수 없습니다 ({})",
-        lib_path.display()
-    ))
+    let resolved = resolve_bare_library_via_os_loader(lib_path, b"kiwi_version\0")?;
+    hash_file_sha256(&resolved).map_err(|e| {
+        format!(
+            "적재 확정된 libkiwi 바이너리를 해싱할 수 없습니다 ({}): {e}",
+            resolved.display()
+        )
+    })
 }
 
-fn try_resolve_and_hash_libkiwi(lib_path: &Path) -> Result<String, String> {
-    let (env_dirs, sys_dirs) = platform_loader_search_dirs();
-    try_resolve_and_hash_libkiwi_with_dirs(lib_path, &env_dirs, &sys_dirs)
-}
-
-fn try_namespaces_with_lib(
-    model_path: &str,
+/// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산하며,
+/// 지정된 `libkiwi_path` 의 실제 적재 바이너리 경로를 확정하거나 읽을 수 없으면 `Err`를 반환한다 (#26).
+pub fn try_namespaces_with_lib(
+    model_path: impl AsRef<Path>,
     libkiwi_path: Option<&Path>,
 ) -> Result<(String, String), String> {
-    let fp = model_fingerprint(model_path);
+    let fp = model_fingerprint(model_path.as_ref());
     let lib_sha = match libkiwi_path {
         Some(p) => try_resolve_and_hash_libkiwi(p)?,
         None => String::new(),
@@ -556,11 +403,16 @@ fn try_namespaces_with_lib(
     ))
 }
 
-/// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산한다 (#20, #26).
-/// 지정된 라이브러리 해싱이 실패하면 상수 센티널 대신 호출마다 고유한 오류 태그를 넣어
-/// 미지정(`None`) 및 다른 실행의 캐시와 절대 충돌하지 않게 한다.
-pub fn namespaces_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> (String, String) {
-    let fp = model_fingerprint(model_path);
+/// `libkiwi` 동적 라이브러리 바이너리 내용 SHA-256 을 `rm` 에 포함해 이름공간을 계산하는 비실패 래퍼 (#20, #26).
+/// 주의: `libkiwi_path` 해싱 실패 시 상수 센티널 대신 호출마다 고유한 격리 태그를 섞어 미지정(`None`) 및
+/// 타 실행 캐시와의 충돌(과소 무효화)을 막으므로, 읽기 실패 상태에서 반복 호출하면 격리 이름공간이
+/// 행/용량 정리 상한 전까지 누적된다. 실패를 즉시 오류로 처리하려면 [`try_namespaces_with_lib`] 또는
+/// [`Store::open_with_lib`]을 사용한다.
+pub fn namespaces_with_lib(
+    model_path: impl AsRef<Path>,
+    libkiwi_path: Option<&Path>,
+) -> (String, String) {
+    let fp = model_fingerprint(model_path.as_ref());
     let lib_sha = match libkiwi_path {
         Some(p) => try_resolve_and_hash_libkiwi(p)
             .unwrap_or_else(|_| unique_fp_err_tag("unreadable_lib", std::io::ErrorKind::NotFound)),
@@ -646,7 +498,7 @@ pub struct Store {
 impl Store {
     /// `libkiwi` 바이너리 해시를 생략(`None`)하고 공유 캐시를 연다.
     /// 주의: 실제 `libkiwi`를 적재하는 경로에서는 과소 무효화 방지를 위해 반드시 [`Store::open_with_lib`]을 사용한다 (#26).
-    pub fn open(path: &Path, model_path: &str) -> Result<Store, String> {
+    pub fn open(path: &Path, model_path: impl AsRef<Path>) -> Result<Store, String> {
         Self::open_with_lib(path, model_path, None)
     }
 
@@ -654,7 +506,7 @@ impl Store {
     /// 상수 센티널로 캐시를 여는 대신 즉시 `Err`를 반환해 과소 무효화를 원천 차단한다 (`INV-06`, #26).
     pub fn open_with_lib(
         path: &Path,
-        model_path: &str,
+        model_path: impl AsRef<Path>,
         libkiwi_path: Option<&Path>,
     ) -> Result<Store, String> {
         let (ns_morph, ns_gram) = try_namespaces_with_lib(model_path, libkiwi_path)?;
@@ -693,11 +545,14 @@ impl Store {
     }
 
     /// `libkiwi` 해시를 생략(`None`)한 기본 경로 캐시 열기. 동적 적재 경로에서는 [`Store::open_default_with_lib`]을 사용한다 (#26).
-    pub fn open_default(model_path: &str) -> Option<Store> {
+    pub fn open_default(model_path: impl AsRef<Path>) -> Option<Store> {
         Self::open_default_with_lib(model_path, None)
     }
 
-    pub fn open_default_with_lib(model_path: &str, libkiwi_path: Option<&Path>) -> Option<Store> {
+    pub fn open_default_with_lib(
+        model_path: impl AsRef<Path>,
+        libkiwi_path: Option<&Path>,
+    ) -> Option<Store> {
         let path = default_store_path()?;
         match Store::open_with_lib(&path, model_path, libkiwi_path) {
             Ok(s) => Some(s),
@@ -1818,74 +1673,47 @@ mod fix815_tests {
     }
 
     #[test]
-    fn inv10_bare_libkiwi_system_dir_vs_path_decoy_and_fail_loud_issue26() {
+    fn inv10_bare_libkiwi_os_loader_resolution_and_hardening_issue26() {
         let dir = tmpdir("issue26_bare_lib");
         let db = dir.join("knp.sqlite");
         let model = dir.join("model");
-        let env_dir = dir.join("ld_env");
-        let sys_dir = dir.join("sys_lib");
-        let path_decoy_dir = dir.join("path_only_decoy");
         std::fs::create_dir_all(&model).unwrap();
-        std::fs::create_dir_all(&env_dir).unwrap();
-        std::fs::create_dir_all(&sys_dir).unwrap();
-        std::fs::create_dir_all(&path_decoy_dir).unwrap();
         std::fs::write(model.join("dict.bin"), b"kiwi-model-v1").unwrap();
 
-        let sys_lib = sys_dir.join("libkiwi.so");
-        let decoy_lib = path_decoy_dir.join("libkiwi.so");
-        std::fs::write(&sys_lib, b"system-libkiwi-v1").unwrap();
-        std::fs::write(&decoy_lib, b"decoy-in-path-v1").unwrap();
+        let sys_lib = dir.join("libkiwi.so");
+        std::fs::write(&sys_lib, b"explicit-libkiwi-v1").unwrap();
 
-        let bare = Path::new("libkiwi.so");
-        let env_slice = std::slice::from_ref(&env_dir);
-        let sys_slice = std::slice::from_ref(&sys_dir);
-        let h_sys_v1 = try_resolve_and_hash_libkiwi_with_dirs(bare, env_slice, sys_slice)
-            .expect("bare libkiwi must resolve from system lib dir");
-        std::fs::write(&decoy_lib, b"decoy-in-path-v2-mutated").unwrap();
-        let h_after_decoy =
-            try_resolve_and_hash_libkiwi_with_dirs(bare, env_slice, sys_slice).unwrap();
-        assert_eq!(
-            h_sys_v1, h_after_decoy,
-            "mutating a PATH-only decoy file outside loader dirs must not change libkiwi hash"
-        );
+        // 1) 양성(OS 로더 직접 적재 확정): 플랫폼 기본 공유 라이브러리를 단독 파일명으로 적재할 때
+        //    사용자 공간 경로 추측 없이 실제 매핑된 디스크 파일 경로를 확정·해싱해야 함
+        #[cfg(target_os = "linux")]
+        let (os_bare, os_sym): (&str, &[u8]) = ("libc.so.6", b"strlen\0");
+        #[cfg(target_os = "macos")]
+        let (os_bare, os_sym): (&str, &[u8]) = ("libSystem.B.dylib", b"strlen\0");
+        #[cfg(windows)]
+        let (os_bare, os_sym): (&str, &[u8]) = ("kernel32.dll", b"GetCurrentProcessId\0");
 
-        std::fs::write(&sys_lib, b"system-libkiwi-v2-upgraded").unwrap();
-        let h_sys_v2 = try_resolve_and_hash_libkiwi_with_dirs(bare, env_slice, sys_slice).unwrap();
-        assert_ne!(
-            h_sys_v1, h_sys_v2,
-            "replacing system-installed libkiwi.so must change morph hash"
-        );
-
-        let env_lib = env_dir.join("libkiwi.so");
-        std::fs::write(&env_lib, b"ld-library-path-override-v1").unwrap();
-        let h_env = try_resolve_and_hash_libkiwi_with_dirs(bare, env_slice, sys_slice).unwrap();
-        assert_ne!(
-            h_env, h_sys_v2,
-            "env loader dir must take precedence over system dir"
-        );
-
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            let prev_path = std::env::var_os("PATH");
-            let mut new_path = std::ffi::OsString::from(&path_decoy_dir);
-            if let Some(ref p) = prev_path {
-                new_path.push(":");
-                new_path.push(p);
-            }
-            std::env::set_var("PATH", &new_path);
-            let (u_env, u_sys) = platform_loader_search_dirs();
-            if let Some(p) = prev_path {
-                std::env::set_var("PATH", p);
-            }
+            let resolved =
+                resolve_bare_library_via_os_loader(Path::new(os_bare), os_sym)
+                    .expect("OS dynamic loader must resolve real mapped system library");
             assert!(
-                !u_env.contains(&path_decoy_dir) && !u_sys.contains(&path_decoy_dir),
-                "Unix dynamic loader search dirs must never include PATH"
+                !is_bare_library_name(&resolved) && resolved.is_file(),
+                "resolved OS library path must be a concrete file: {}",
+                resolved.display()
             );
+            assert!(hash_file_sha256(&resolved).is_ok());
         }
 
+        // 2) 음성(단독 파일명 fail-loud): 적재 불가능한 단독 파일명 및 비-ELF 미끼 파일은 전역 환경변수 변이 없이
+        //    즉시 Err 를 반환하며 SQLite 파일을 오염 생성하지 않아야 함
         let unresolvable = Path::new("libkiwi_nonexistent_issue26_probe.so");
         assert!(
-            Store::open_with_lib(&db, model.to_str().unwrap(), Some(unresolvable)).is_err(),
+            try_namespaces_with_lib(&model, Some(unresolvable)).is_err(),
+            "try_namespaces_with_lib must return Err on unloadable bare library name"
+        );
+        assert!(
+            Store::open_with_lib(&db, &model, Some(unresolvable)).is_err(),
             "Store::open_with_lib must propagate Err instead of opening with a constant sentinel"
         );
         assert!(
@@ -1893,29 +1721,8 @@ mod fix815_tests {
             "failed Store::open_with_lib must not create a poisoned sqlite file"
         );
 
-        let etc_dir = dir.join("etc");
-        let conf_d = etc_dir.join("ld.so.conf.d");
-        std::fs::create_dir_all(&conf_d).unwrap();
-        std::fs::write(
-            etc_dir.join("ld.so.conf"),
-            "# comment\ninclude ld.so.conf.d/*.conf\n/usr/local/custom-lib\n",
-        )
-        .unwrap();
-        std::fs::write(
-            conf_d.join("10-kiwi.conf"),
-            format!("# kiwi lib\n{}\n", sys_dir.display()),
-        )
-        .unwrap();
-        let mut parsed_dirs = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        collect_ld_so_conf_dirs(&etc_dir.join("ld.so.conf"), 0, &mut seen, &mut parsed_dirs);
-        assert_eq!(
-            parsed_dirs,
-            vec![sys_dir.clone(), PathBuf::from("/usr/local/custom-lib")]
-        );
-
         let dict_file = model.join("dict.bin");
-        let (m_before_touch, _) = namespaces_with_lib(model.to_str().unwrap(), Some(&sys_lib));
+        let (m_before_touch, _) = try_namespaces_with_lib(&model, Some(&sys_lib)).unwrap();
         let future = std::fs::FileTimes::new()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_900_000_000));
         std::fs::File::options()
@@ -1924,27 +1731,26 @@ mod fix815_tests {
             .unwrap()
             .set_times(future)
             .unwrap();
-        let (m_after_touch, _) = namespaces_with_lib(model.to_str().unwrap(), Some(&sys_lib));
+        let (m_after_touch, _) = try_namespaces_with_lib(&model, Some(&sys_lib)).unwrap();
         assert_eq!(
             m_before_touch, m_after_touch,
             "touching model mtime without content change must preserve morph namespace"
         );
 
-        let field_cfg_a =
-            "pub struct S { pub a: u32, #[cfg(test)] pub t: u32 }\npub fn f() -> u32 { 1 }";
-        let field_cfg_b = "pub struct S { pub a: u32, /* comment */ #[cfg(test)] pub t: u64 }\n#[derive(Debug)]\n#[cfg(test)]\nstruct Helper { x: usize }\npub fn f() -> u32 { 1 }";
-        let field_cfg_c =
-            "pub struct S { pub a: u32, #[cfg(test)] pub t: u32 }\npub fn f() -> u32 { 2 }";
+        // 3) 제네릭 다중 인자 쉼표(`HashMap<String, u32>`, 중첩 `Vec<u64>>`)가 든 `#[cfg(test)]` 구조체 필드 제거 검증
+        let field_cfg_a = "pub struct S { pub a: u32, #[cfg(test)] pub t: std::collections::HashMap<String, u32>, pub b: u8 }\npub fn f() -> u32 { 1 }";
+        let field_cfg_b = "pub struct S { pub a: u32, /* comment */ #[cfg(test)] pub t: std::collections::HashMap<String, Vec<u64>>, pub b: u8 }\n#[derive(Debug)]\n#[cfg(test)]\nstruct Helper { x: usize }\npub fn f() -> u32 { 1 }";
+        let field_cfg_c = "pub struct S { pub a: u32, #[cfg(test)] pub t: std::collections::HashMap<String, u32>, pub b: u8 }\npub fn f() -> u32 { 2 }";
         assert!(!strip_rust_for_hash(field_cfg_a).starts_with("RAW\0"));
         assert_eq!(
             strip_rust_for_hash(field_cfg_a),
             strip_rust_for_hash(field_cfg_b),
-            "#[cfg(test)] struct field and preceding #[derive] on test struct must not trigger RAW fallback or leak tokens"
+            "#[cfg(test)] generic struct field (HashMap<String, u32> vs Vec<u64>>) must strip completely without leaking tokens after generic comma"
         );
         assert_ne!(
             strip_rust_for_hash(field_cfg_a),
             strip_rust_for_hash(field_cfg_c),
-            "production change after #[cfg(test)] struct field must change normalized tokens"
+            "production change after #[cfg(test)] generic struct field must change normalized tokens"
         );
 
         let err1 = digest_or_unique_err(&dir.join("missing_a.bin"));
@@ -1995,11 +1801,41 @@ mod fix815_tests {
         );
 
         std::fs::write(dir.join("abs_loc_b").join("single.bin"), b"CHANGED_WEIGHT").unwrap();
-        let (mb_changed, _) = namespaces(model_b.to_str().unwrap());
+        let (mb_changed, _) = namespaces(&model_b);
         assert_ne!(
             ma, mb_changed,
             "changing symlinked file contents must invalidate morph namespace"
         );
+
+        // 형제 심볼릭 링크 별칭 생성 순서를 반대로 해도 정렬 순회 덕분에 모델 지문이 100% 결정론적이어야 함 (`INV-06`)
+        let order_1 = dir.join("order_1");
+        let order_2 = dir.join("order_2");
+        std::fs::create_dir_all(order_1.join("z_real")).unwrap();
+        std::fs::write(order_1.join("z_real/w.bin"), b"SAME_W").unwrap();
+        std::os::unix::fs::symlink(order_1.join("z_real"), order_1.join("a_alias")).unwrap();
+
+        std::fs::create_dir_all(&order_2).unwrap();
+        let tmp_real = order_2.join("z_real");
+        std::os::unix::fs::symlink(&tmp_real, order_2.join("a_alias")).unwrap();
+        std::fs::create_dir_all(&tmp_real).unwrap();
+        std::fs::write(tmp_real.join("w.bin"), b"SAME_W").unwrap();
+
+        assert_eq!(
+            namespaces(&order_1).0,
+            namespaces(&order_2).0,
+            "sibling symlink alias traversal order must be deterministic across creation orders"
+        );
+
+        // 비UTF-8 모델 경로도 손실 변환(`U+FFFD` 병합) 없이 서로 다른 경로/내용을 구분해야 함 (`INV-06`)
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_1 = dir.join(std::ffi::OsStr::from_bytes(b"missing_model_\xff_1"));
+        let non_utf8_2 = dir.join(std::ffi::OsStr::from_bytes(b"missing_model_\xfe_1"));
+        assert_ne!(
+            namespaces(&non_utf8_1).0,
+            namespaces(&non_utf8_2).0,
+            "distinct non-UTF-8 model paths must not merge via lossy replacement"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

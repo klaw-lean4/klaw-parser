@@ -223,7 +223,9 @@ impl Kiwi {
             let version: FnVersion = sym(&l, b"kiwi_version\0")?;
             let loaded_path = loaded_library_path_from_sym(version as *const c_void)
                 .or_else(|| {
-                    if lib.is_file() {
+                    // 단독 파일명(`libkiwi.so`)에서 `dladdr`가 실패했을 때 현재 작업 디렉터리의 동명 미끼 파일을
+                    // 오인하지 않도록 명시적 경로가 주어진 경우에만 파일 존재 폴백을 허용한다 (#26).
+                    if !crate::store::is_bare_library_name(lib) && lib.is_file() {
                         Some(std::fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf()))
                     } else {
                         None
@@ -465,12 +467,20 @@ mod tests {
             "널 심볼 포인터는 None 이어야 함"
         );
         let sym_ptr = loaded_library_path_from_sym as *const () as *const c_void;
-        if let Some(p) = loaded_library_path_from_sym(sym_ptr) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let p = loaded_library_path_from_sym(sym_ptr).expect(
+                "지원 플랫폼(Linux/macOS/Windows)에서는 매핑된 현재 바이너리 심볼 경로가 반드시 Some 이어야 함",
+            );
             assert!(
                 p.is_file(),
                 "해석된 적재 바이너리 경로는 실제 파일이어야 함: {}",
                 p.display()
             );
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        if let Some(p) = loaded_library_path_from_sym(sym_ptr) {
+            assert!(p.is_file());
         }
     }
 }

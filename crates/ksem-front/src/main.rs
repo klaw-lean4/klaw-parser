@@ -603,6 +603,10 @@ fn main() {
 #[cfg(test)]
 #[path = "../../buildsig.rs"]
 mod buildsig_for_test;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../subhash_specs.rs"]
+mod subhash_specs_for_test;
 
 #[cfg(test)]
 mod cache_sig_tests {
@@ -692,9 +696,53 @@ mod cache_sig_tests {
             "whitespace changes inside TOML multi-line strings must change normalized output"
         );
 
-        // 3) 서브해시 전이 의존 폐쇄 검증 (#26 차단 3):
-        //    `pytables.rs` 변경 시 `lex_pred`·`tagger`·`earley_cfg`·`eval_ir` 가 모두 변해야 하며,
-        //    `eval.rs` 전용 변경 시 `lex_pred`·`tagger`·`earley_cfg` 는 불변이고 `eval_ir` 만 변해야 한다.
+        // 3) 서브해시 전이 의존 폐쇄 및 `build.rs` 공유 명세(`subhash_specs.rs`) + `--cache-sig` 산출 일치 검증 (#26):
+        let calc = |base: &std::path::Path| {
+            let lex = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::LEX_PRED_FILES,
+                subhash_specs_for_test::LEX_PRED_PREFIX,
+            );
+            let tag = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::TAGGER_FILES,
+                subhash_specs_for_test::TAGGER_PREFIX,
+            );
+            let cfg = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::EARLEY_CFG_FILES,
+                subhash_specs_for_test::EARLEY_CFG_PREFIX,
+            );
+            let ev = buildsig_for_test::hash_files(
+                base,
+                subhash_specs_for_test::EVAL_IR_FILES,
+                subhash_specs_for_test::EVAL_IR_PREFIX,
+            );
+            (lex, tag, cfg, ev)
+        };
+
+        // 실제 컴파일 시 `build.rs`가 구운 `cache_sig_json()`의 서브해시가 `subhash_specs.rs` 계산값과 정확히 일치해야 함
+        let real_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let real_sigs = calc(real_manifest);
+        let live_json: serde_json::Value =
+            serde_json::from_str(&cache_sig_json()).expect("valid cache_sig_json");
+        assert_eq!(
+            live_json["sub_hashes"]["lex_pred"].as_str().unwrap(),
+            real_sigs.0
+        );
+        assert_eq!(
+            live_json["sub_hashes"]["tagger"].as_str().unwrap(),
+            real_sigs.1
+        );
+        assert_eq!(
+            live_json["sub_hashes"]["earley_cfg"].as_str().unwrap(),
+            real_sigs.2
+        );
+        assert_eq!(
+            live_json["sub_hashes"]["eval_ir"].as_str().unwrap(),
+            real_sigs.3
+        );
+
         let dir = std::env::temp_dir().join(format!("ksem_front_subhash_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let front = dir.join("crates").join("ksem-front");
@@ -702,6 +750,11 @@ mod cache_sig_tests {
         std::fs::create_dir_all(front.join("src")).unwrap();
         std::fs::create_dir_all(earley.join("src")).unwrap();
         std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(
+            dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("crates").join("buildsig.rs"), buildsig_bytes).unwrap();
         std::fs::write(
             front.join("Cargo.toml"),
@@ -709,6 +762,11 @@ mod cache_sig_tests {
         )
         .unwrap();
         std::fs::write(front.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            front.join("subhash_specs.rs"),
+            include_bytes!("../subhash_specs.rs"),
+        )
+        .unwrap();
         std::fs::write(
             earley.join("Cargo.toml"),
             "[package]\nname = \"ksem-earley\"\n",
@@ -736,78 +794,6 @@ mod cache_sig_tests {
             )
             .unwrap();
         }
-        let calc = |base: &std::path::Path| {
-            let lex = buildsig_for_test::hash_files(
-                base,
-                &[
-                    "src/lexer.rs",
-                    "src/karith.rs",
-                    "src/py.rs",
-                    "src/pytables.rs",
-                    "Cargo.toml",
-                    "../../Cargo.lock",
-                    "../buildsig.rs",
-                    "build.rs",
-                ],
-                "KSEM_L1_LEX",
-            );
-            let tag = buildsig_for_test::hash_files(
-                base,
-                &[
-                    "src/grammar.rs",
-                    "src/py.rs",
-                    "src/pytables.rs",
-                    "../ksem-earley/src/lib.rs",
-                    "Cargo.toml",
-                    "../ksem-earley/Cargo.toml",
-                    "../../Cargo.lock",
-                    "../buildsig.rs",
-                    "build.rs",
-                ],
-                "KSEM_L2_TAG",
-            );
-            let cfg = buildsig_for_test::hash_files(
-                base,
-                &[
-                    "src/grammar.rs",
-                    "src/py.rs",
-                    "src/pytables.rs",
-                    "../ksem-earley/src/lib.rs",
-                    "../ksem-earley/src/text.rs",
-                    "Cargo.toml",
-                    "../ksem-earley/Cargo.toml",
-                    "../../Cargo.lock",
-                    "../buildsig.rs",
-                    "build.rs",
-                ],
-                "KSEM_L2_CFG",
-            );
-            let ev = buildsig_for_test::hash_files(
-                base,
-                &[
-                    "src/analyze.rs",
-                    "src/eval.rs",
-                    "src/sentence_ir.rs",
-                    "src/prov.rs",
-                    "src/knorm.rs",
-                    "src/kterm.rs",
-                    "src/gpu_client.rs",
-                    "src/grammar.rs",
-                    "src/lexer.rs",
-                    "src/karith.rs",
-                    "src/py.rs",
-                    "src/pytables.rs",
-                    "../ksem-earley/src/lib.rs",
-                    "Cargo.toml",
-                    "../ksem-earley/Cargo.toml",
-                    "../../Cargo.lock",
-                    "../buildsig.rs",
-                    "build.rs",
-                ],
-                "KSEM_L3_EVAL",
-            );
-            (lex, tag, cfg, ev)
-        };
 
         let base_sigs = calc(&front);
         // 양성: pytables.rs 토큰 변경 시 4개 계층 서브해시 모두 변경되어야 함

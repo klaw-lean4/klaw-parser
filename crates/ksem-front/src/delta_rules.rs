@@ -304,8 +304,8 @@ impl DeltaRuleFilter {
         &self.stems
     }
 
-    /// 원문·`clean(..., false/true)` 정규화 텍스트·절 종결 정규화(`clauses` / `clause_end_fix`) 표면 중
-    /// 어디에든 `ΔR`(전상 포함) 어간이 등장하면 `true`를 반환한다 (`0-FN`, #26).
+    /// 원문·`clean(..., false)` 정규화 텍스트·복문/장문 복구 파생 표면(`clauses`, `clauses_long`,
+    /// `split_comma_chunks`) 중 어디에든 `ΔR`(전상 포함) 어간이 등장하면 `true`를 반환한다 (`0-FN`, #26).
     pub fn may_affect(&self, text: &str) -> bool {
         if self.stems.is_empty() || text.is_empty() {
             return false;
@@ -317,22 +317,35 @@ impl DeltaRuleFilter {
         if cleaned != text && self.scan_bytes(cleaned.as_bytes()) {
             return true;
         }
-        let cleaned_art = lexer::clean(text, true);
-        if cleaned_art != cleaned && cleaned_art != text && self.scan_bytes(cleaned_art.as_bytes())
-        {
+        if self.scan_derived_clause_surfaces(&cleaned) {
             return true;
         }
-        // 쉼표가 있는 복문은 `clauses` 의 `clause_end_fix` 가 연결 어미(`~하며,` -> `~한다`)를
-        // 종결형으로 바꾸므로 변환된 절 표면까지 검사해 0-FN 을 보장한다.
-        if cleaned.contains(',') {
-            for sent in lexer::sentences(&cleaned) {
-                let body = lexer::strip_proviso(&sent).unwrap_or(sent.as_str());
-                if body.contains(',') {
-                    for cl in lexer::clauses(body) {
-                        if self.scan_bytes(cl.as_bytes()) {
-                            return true;
-                        }
-                    }
+        // `clean(text, true)` 는 선두 `제N조(...)` 제목 제거만 추가하므로 단순 부분문자열은 `cleaned` 의
+        // 접미사로 이미 덮인다. 다만 선두 조문 제목이 실제로 제거된 장문/복문에서는 어절 수(`wc`) 이동으로
+        // `clauses_long` / `split_comma_chunks` 분할 경계가 달라질 수 있어 그 경우에만 파생 표면을 추가 주사한다.
+        if cleaned.starts_with('제') {
+            let cleaned_art = lexer::clean(text, true);
+            if cleaned_art != cleaned && self.scan_derived_clause_surfaces(&cleaned_art) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn scan_derived_clause_surfaces(&self, cleaned: &str) -> bool {
+        for sent in lexer::sentences(cleaned) {
+            let body = lexer::strip_proviso(&sent).unwrap_or(sent.as_str());
+            if !body.contains(',')
+                && !body.contains(';')
+                && body.split_whitespace().nth(9).is_none()
+            {
+                continue;
+            }
+            for cl in lexer::clauses(body) {
+                if crate::analyze::any_long_retry_surface(&cl, 0, &mut |surf| {
+                    self.scan_bytes(surf.as_bytes())
+                }) {
+                    return true;
                 }
             }
         }
@@ -474,6 +487,64 @@ mod tests {
             f_clause.may_affect("사업자는 지체 없이 신고하며, 장관은 이를 공고한다."),
             "clauses()의 clause_end_fix 변환 후 매칭되는 어간도 0-FN 이어야 함"
         );
+
+        // 3b) 양성·음성(INV-10, Round 2 차단 1): 쉼표가 전혀 없는 장문(`clauses_long` `clause_end_fix`)과
+        //     세미콜론 균형 분할(`split_comma_chunks` `, ` 재결합) 복구 표면에서도 0-FN 보장
+        let filler_48 = (0..24)
+            .map(|i| format!("제{}항의 요건", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let tail_48 = (0..24)
+            .map(|i| format!("제{}호의 서류", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_nocomma = format!(
+            "사업자는 {filler_48} 관할청에 지체 없이 신고하며 장관은 {tail_48} 이를 검토하여 공고한다."
+        );
+        assert!(
+            !long_nocomma.contains(',') && !long_nocomma.contains("신고한다"),
+            "원문에는 쉼표와 종결형 `신고한다`가 없어야 함"
+        );
+        let long_parts = lexer::clauses_long(long_nocomma.trim_end_matches('.'));
+        assert!(
+            long_parts.len() >= 2 && long_parts.iter().any(|p| p.contains("신고한다")),
+            "clauses_long 이 무쉼표 장문의 `신고하며` 를 `신고한다` 조각으로 실제로 변환해야 함: {long_parts:?}"
+        );
+        assert!(
+            f_clause.may_affect(&long_nocomma),
+            "무쉼표 장문의 clauses_long(clause_end_fix) 파생 표면 어간도 may_affect==true 여야 함 (0-FN)"
+        );
+        let long_art_header = format!("제12조(특례) {long_nocomma}");
+        assert!(
+            f_clause.may_affect(&long_art_header),
+            "조문 제목이 붙은 무쉼표 장문도 may_affect==true 여야 함"
+        );
+        let norm_unrelated =
+            RuleTableSnapshot::from_json_pair(Some(r#"{"nouns":[],"rules":[{"find":"폐지한다","to":"취소한다"}]}"#), None)
+                .unwrap();
+        let f_unrelated = DeltaRuleFilter::between(&scl1, &norm_unrelated);
+        assert!(
+            !f_unrelated.may_affect(&long_nocomma),
+            "무쉼표 장문에 어떤 파생 표면으로도 나타나지 않는 무관 규칙은 false 여야 함"
+        );
+
+        // `split_comma_chunks(..., 55)` 세미콜론 -> `, ` 재결합 표면 대조
+        let semi_seg_a = format!("사업자는 {filler_48} 갑");
+        let semi_seg_b = "을의 기준";
+        let semi_seg_c = format!("장관은 {tail_48} 이를 승인한다");
+        let long_semicolon = format!("{semi_seg_a};   {semi_seg_b}; {semi_seg_c}.");
+        assert!(!long_semicolon.contains("갑, 을"));
+        let norm_rejoin = RuleTableSnapshot::from_json_pair(
+            Some(r#"{"nouns":[],"rules":[{"find":"갑, 을","to":"갑과 을"}]}"#),
+            None,
+        )
+        .unwrap();
+        let f_rejoin = DeltaRuleFilter::between(&scl1, &norm_rejoin);
+        assert!(
+            f_rejoin.may_affect(&long_semicolon),
+            "split_comma_chunks 의 `;` -> `, ` 재결합 표면에서 적중하는 규칙도 0-FN 이어야 함"
+        );
+        assert!(!f_unrelated.may_affect(&long_semicolon));
 
         // 4) 음성/오류 대조(INV-10): 스냅샷 파서는 런타임 로더와 동일하게 스키마·버전·중복 오류를 거부해야 함
         for bad_kb in [
