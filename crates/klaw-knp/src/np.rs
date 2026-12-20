@@ -13,6 +13,10 @@ pub const MAX_UNITS: usize = 512;
 /// 한 줄이 가리킬 수 있는 인용의 수 상한. 자리표시자 문자열을 개수만큼 먼저 만들므로, 거대한
 /// `n_refs` 한 줄이 분석 전에 메모리 할당으로 죽지 않게 막는다(#815).
 pub const MAX_REFS: usize = 10_000;
+/// 입력 원문 한 줄의 바이트 상한(#11).
+pub const MAX_TEXT_BYTES: usize = 524_288;
+/// 템플릿 치환 뒤 형태소 분석·캐시 열쇠에 들어갈 수 있는 본문 바이트 상한(#11).
+pub const MAX_BODY_BYTES: usize = 131_072;
 const CONTEXT: &str = "에 관한 규정";
 
 mod klaw_py {
@@ -498,6 +502,18 @@ pub fn units_from_body(
     if !is_valid_pfx(pfx) {
         return Err(format!("잘못된 pfx 값입니다: {pfx:?}"));
     }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(format!(
+            "본문 길이가 상한({MAX_BODY_BYTES} 바이트)을 넘었습니다: {}",
+            body.len()
+        ));
+    }
+    if refs.len() > MAX_REFS {
+        return Err(format!(
+            "인용 개수가 상한({MAX_REFS})을 넘었습니다: {}",
+            refs.len()
+        ));
+    }
     let blen = body.chars().count();
     let toks: Vec<(String, String, usize, usize)> = kiwi
         .tokenize(&format!("{body}{CONTEXT}"))?
@@ -521,8 +537,167 @@ fn is_word_char(c: char) -> bool {
     !is_space(c)
         && ((c.is_alphabetic() && !('\u{2160}'..='\u{2188}').contains(&c))
             || is_decimal(c)
+            || matches!(
+                c,
+                '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{00BC}'..='\u{00BE}'
+            )
             || c == '·'
             || c == 'ㆍ')
+}
+
+/// 유니코드 16.0 결합 표시(General_Category = Mark: Mn·Mc·Me, 변이 선택자 포함) 전체 정렬 구간 표.
+/// - 생성 출처: Unicode 16.0.0 UCD `GeneralCategory=Mark` (`ucd-generate general-category ucd-16.0.0 --chars --exclude surrogate`, `regex-syntax 0.8.12` `MARK` 동치)
+/// - 전수 고정: 321개 비중첩·비인접 정렬 구간, 총 2,501 코드포인트, LE u32 SHA-256 `e78963d9a6f9a1237a2f8d0aa7d8fa641ad82f744aaffac70b28e6db8f287e9c` (`combining_mark_table_matches_unicode_16_mark_digest` 단위 시험으로 고정).
+#[rustfmt::skip]
+const COMBINING_MARK_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C7), (0x0610, 0x061A),
+    (0x064B, 0x065F), (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8), (0x06EA, 0x06ED), (0x0711, 0x0711), (0x0730, 0x074A),
+    (0x07A6, 0x07B0), (0x07EB, 0x07F3), (0x07FD, 0x07FD), (0x0816, 0x0819),
+    (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082D), (0x0859, 0x085B),
+    (0x0897, 0x089F), (0x08CA, 0x08E1), (0x08E3, 0x0903), (0x093A, 0x093C),
+    (0x093E, 0x094F), (0x0951, 0x0957), (0x0962, 0x0963), (0x0981, 0x0983),
+    (0x09BC, 0x09BC), (0x09BE, 0x09C4), (0x09C7, 0x09C8), (0x09CB, 0x09CD),
+    (0x09D7, 0x09D7), (0x09E2, 0x09E3), (0x09FE, 0x09FE), (0x0A01, 0x0A03),
+    (0x0A3C, 0x0A3C), (0x0A3E, 0x0A42), (0x0A47, 0x0A48), (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83),
+    (0x0ABC, 0x0ABC), (0x0ABE, 0x0AC5), (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACD),
+    (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFF), (0x0B01, 0x0B03), (0x0B3C, 0x0B3C),
+    (0x0B3E, 0x0B44), (0x0B47, 0x0B48), (0x0B4B, 0x0B4D), (0x0B55, 0x0B57),
+    (0x0B62, 0x0B63), (0x0B82, 0x0B82), (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8),
+    (0x0BCA, 0x0BCD), (0x0BD7, 0x0BD7), (0x0C00, 0x0C04), (0x0C3C, 0x0C3C),
+    (0x0C3E, 0x0C44), (0x0C46, 0x0C48), (0x0C4A, 0x0C4D), (0x0C55, 0x0C56),
+    (0x0C62, 0x0C63), (0x0C81, 0x0C83), (0x0CBC, 0x0CBC), (0x0CBE, 0x0CC4),
+    (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCD), (0x0CD5, 0x0CD6), (0x0CE2, 0x0CE3),
+    (0x0CF3, 0x0CF3), (0x0D00, 0x0D03), (0x0D3B, 0x0D3C), (0x0D3E, 0x0D44),
+    (0x0D46, 0x0D48), (0x0D4A, 0x0D4D), (0x0D57, 0x0D57), (0x0D62, 0x0D63),
+    (0x0D81, 0x0D83), (0x0DCA, 0x0DCA), (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6),
+    (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31), (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EBC), (0x0EC8, 0x0ECE),
+    (0x0F18, 0x0F19), (0x0F35, 0x0F35), (0x0F37, 0x0F37), (0x0F39, 0x0F39),
+    (0x0F3E, 0x0F3F), (0x0F71, 0x0F84), (0x0F86, 0x0F87), (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC), (0x0FC6, 0x0FC6), (0x102B, 0x103E), (0x1056, 0x1059),
+    (0x105E, 0x1060), (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074),
+    (0x1082, 0x108D), (0x108F, 0x108F), (0x109A, 0x109D), (0x135D, 0x135F),
+    (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753), (0x1772, 0x1773),
+    (0x17B4, 0x17D3), (0x17DD, 0x17DD), (0x180B, 0x180D), (0x180F, 0x180F),
+    (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x193B),
+    (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A60, 0x1A7C), (0x1A7F, 0x1A7F),
+    (0x1AB0, 0x1ACE), (0x1B00, 0x1B04), (0x1B34, 0x1B44), (0x1B6B, 0x1B73),
+    (0x1B80, 0x1B82), (0x1BA1, 0x1BAD), (0x1BE6, 0x1BF3), (0x1C24, 0x1C37),
+    (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4),
+    (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF), (0x20D0, 0x20F0), (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F), (0x2DE0, 0x2DFF), (0x302A, 0x302F), (0x3099, 0x309A),
+    (0xA66F, 0xA672), (0xA674, 0xA67D), (0xA69E, 0xA69F), (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B), (0xA823, 0xA827),
+    (0xA82C, 0xA82C), (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1),
+    (0xA8FF, 0xA8FF), (0xA926, 0xA92D), (0xA947, 0xA953), (0xA980, 0xA983),
+    (0xA9B3, 0xA9C0), (0xA9E5, 0xA9E5), (0xAA29, 0xAA36), (0xAA43, 0xAA43),
+    (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1), (0xAAEB, 0xAAEF),
+    (0xAAF5, 0xAAF6), (0xABE3, 0xABEA), (0xABEC, 0xABED), (0xFB1E, 0xFB1E),
+    (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0x101FD, 0x101FD), (0x102E0, 0x102E0),
+    (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F),
+    (0x10A38, 0x10A3A), (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27),
+    (0x10D69, 0x10D6D), (0x10EAB, 0x10EAC), (0x10EFC, 0x10EFF), (0x10F46, 0x10F50),
+    (0x10F82, 0x10F85), (0x11000, 0x11002), (0x11038, 0x11046), (0x11070, 0x11070),
+    (0x11073, 0x11074), (0x1107F, 0x11082), (0x110B0, 0x110BA), (0x110C2, 0x110C2),
+    (0x11100, 0x11102), (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173),
+    (0x11180, 0x11182), (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF),
+    (0x1122C, 0x11237), (0x1123E, 0x1123E), (0x11241, 0x11241), (0x112DF, 0x112EA),
+    (0x11300, 0x11303), (0x1133B, 0x1133C), (0x1133E, 0x11344), (0x11347, 0x11348),
+    (0x1134B, 0x1134D), (0x11357, 0x11357), (0x11362, 0x11363), (0x11366, 0x1136C),
+    (0x11370, 0x11374), (0x113B8, 0x113C0), (0x113C2, 0x113C2), (0x113C5, 0x113C5),
+    (0x113C7, 0x113CA), (0x113CC, 0x113D0), (0x113D2, 0x113D2), (0x113E1, 0x113E2),
+    (0x11435, 0x11446), (0x1145E, 0x1145E), (0x114B0, 0x114C3), (0x115AF, 0x115B5),
+    (0x115B8, 0x115C0), (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7),
+    (0x1171D, 0x1172B), (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938),
+    (0x1193B, 0x1193E), (0x11940, 0x11940), (0x11942, 0x11943), (0x119D1, 0x119D7),
+    (0x119DA, 0x119E0), (0x119E4, 0x119E4), (0x11A01, 0x11A0A), (0x11A33, 0x11A39),
+    (0x11A3B, 0x11A3E), (0x11A47, 0x11A47), (0x11A51, 0x11A5B), (0x11A8A, 0x11A99),
+    (0x11C2F, 0x11C36), (0x11C38, 0x11C3F), (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6),
+    (0x11D31, 0x11D36), (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45),
+    (0x11D47, 0x11D47), (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D97),
+    (0x11EF3, 0x11EF6), (0x11F00, 0x11F01), (0x11F03, 0x11F03), (0x11F34, 0x11F3A),
+    (0x11F3E, 0x11F42), (0x11F5A, 0x11F5A), (0x13440, 0x13440), (0x13447, 0x13455),
+    (0x1611E, 0x1612F), (0x16AF0, 0x16AF4), (0x16B30, 0x16B36), (0x16F4F, 0x16F4F),
+    (0x16F51, 0x16F87), (0x16F8F, 0x16F92), (0x16FE4, 0x16FE4), (0x16FF0, 0x16FF1),
+    (0x1BC9D, 0x1BC9E), (0x1CF00, 0x1CF2D), (0x1CF30, 0x1CF46), (0x1D165, 0x1D169),
+    (0x1D16D, 0x1D172), (0x1D17B, 0x1D182), (0x1D185, 0x1D18B), (0x1D1AA, 0x1D1AD),
+    (0x1D242, 0x1D244), (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C), (0x1DA75, 0x1DA75),
+    (0x1DA84, 0x1DA84), (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006),
+    (0x1E008, 0x1E018), (0x1E01B, 0x1E021), (0x1E023, 0x1E024), (0x1E026, 0x1E02A),
+    (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE), (0x1E2EC, 0x1E2EF),
+    (0x1E4EC, 0x1E4EF), (0x1E5EE, 0x1E5EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A),
+    (0xE0100, 0xE01EF),
+];
+
+/// 결합 표시(유니코드 16.0 General_Category `M` = `Mn`·`Mc`·`Me`, 변이 선택자 포함) 판별.
+/// kiwi 가 토큰 표기에 남기지 않는 결합 표시를 토큰 덮음 검사와 캐시 단위 대조가 같은 술어로
+/// 요구하도록 부분 블록 나열 대신 전체 `Mark` 범주를 이진 탐색한다(INV-02·INV-05).
+fn is_combining_mark(c: char) -> bool {
+    let u = c as u32;
+    COMBINING_MARK_RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if hi < u {
+                std::cmp::Ordering::Less
+            } else if lo > u {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+#[cfg(test)]
+mod combining_mark_table_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn combining_mark_table_matches_unicode_16_mark_digest() {
+        assert_eq!(COMBINING_MARK_RANGES.len(), 321);
+        for (idx, &(lo, hi)) in COMBINING_MARK_RANGES.iter().enumerate() {
+            assert!(lo <= hi, "역전된 구간 [{idx}]: ({lo:#X}, {hi:#X})");
+            assert!(
+                !(0xD800..=0xDFFF).contains(&lo) && !(0xD800..=0xDFFF).contains(&hi),
+                "서로게이트 포함 구간 [{idx}]"
+            );
+            if idx > 0 {
+                let prev_hi = COMBINING_MARK_RANGES[idx - 1].1;
+                assert!(
+                    prev_hi + 1 < lo,
+                    "정렬·비중첩·비인접 위반 [{idx}]: prev_hi={prev_hi:#X}, lo={lo:#X}"
+                );
+            }
+        }
+        let mut count = 0usize;
+        let mut hasher = Sha256::new();
+        for cp in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            if is_combining_mark(ch) {
+                count += 1;
+                hasher.update(cp.to_le_bytes());
+            }
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        assert_eq!(count, 2501);
+        assert_eq!(
+            digest,
+            "e78963d9a6f9a1237a2f8d0aa7d8fa641ad82f744aaffac70b28e6db8f287e9c"
+        );
+    }
+}
+
+fn needs_token_cover(c: char) -> bool {
+    is_word_char(c)
+        || c == '_'
+        || matches!(c, '\u{2070}'..='\u{209F}' | '\u{2150}'..='\u{215F}' | '\u{2189}')
+        || is_combining_mark(c)
 }
 
 /// 받침 없는 한글 음절(LV, U+AC00..=U+D7A3) 뒤에 결합 종성 자모(U+11A8..=U+11C2, `ᆫ`·`ᆯ`·`ᆷ`·`ᆸ` 등)가
@@ -553,8 +728,9 @@ fn push_composed(dst: &mut String, s: &str) {
 /// 반드시 담아야 하는 글자가 어떤 토큰에도 덮이지 않으면 오류다(빠진 토큰이 조용히 단위 열에서
 /// 사라지는 경로, #815).
 ///
-/// 덮임을 요구하는 글자는 단위 표기 대조가 보는 글자와 같다(글자·십진 숫자, `·`·`ㆍ`). 공백과 기호는
-/// 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
+/// 덮임을 요구하는 글자는 `needs_token_cover`(글자·십진 숫자·`·`·`ㆍ`, 위첨자·아래첨자·분수,
+/// `_`, 결합 표시·변이 선택자)로, 캐시 단위 대조 `units_match_body` 가 거르는 글자와 같은 술어를
+/// 쓴다. 공백과 기호는 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
 fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Result<(), String> {
     let cs: Vec<char> = body.chars().collect();
     let blen = cs.len();
@@ -575,6 +751,9 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
         if form.is_empty() {
             return Err(format!("kiwi 토큰의 표기가 비어 있습니다(시작 {start})"));
         }
+        if *len == 0 {
+            return Err(format!("kiwi 토큰의 길이가 0 입니다(시작 {start})"));
+        }
         for c in covered
             .iter_mut()
             .take(start.saturating_add(*len).min(blen))
@@ -583,7 +762,7 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
             *c = true;
         }
     }
-    if let Some(i) = (0..blen).find(|&i| !covered[i] && is_word_char(cs[i])) {
+    if let Some(i) = (0..blen).find(|&i| !covered[i] && needs_token_cover(cs[i])) {
         return Err(format!(
             "kiwi 토큰이 본문 {i}번째 글자({:?})를 덮지 않습니다",
             cs[i]
@@ -1429,16 +1608,107 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
 
 /// 형태소 층 캐시 값을 본문·자리표시자 개수와 대조한다.
 /// 단위를 차례대로 이어 붙인 글자열(자리표시자는 뺐)이 본문의 글자열(자리표시자는 뺐)과 같아야 한다.
-/// 공백과 kiwi 가 버리는 기호(글자·숫자가 아닌 문자)는 빼고 본다.
+/// 공백과 kiwi 가 버리는 기호(글자·숫자가 아닌 문자)는 빼고 보되, 토큰 덮음 검사와 같은
+/// `needs_token_cover`(글자·숫자, `_`, 위/아래첨자·분수, 결합 표시·변이 선택자) 글자는 남긴다.
 /// 함께 보는 것(#815):
 /// - 이 층이 만들 수 없는 단위(빈 표기·동사 V)는 거부한다.
+/// - 단위 종류 열이 생성기가 만들 수 없는 순서(첫 단위 Gen·Cj·Case·Cv, 전부 Case/Adv, 마지막이 N 이
+///   아닌 열, Gen·Case 의 표면 불일치, Gen/Cj/Det/Vetm 뒤에 관형격·조사·접속·연결어미가 오는 열,
+///   뒤에 Vetm 이 없는 Cv)이면 거부한다.
+///   반대로 생성기가 실제로 만들 수 있는 종류 열과 모양이 같은 어휘 오염(예: 관형사 꼴 표기를 Adv 로
+///   적은 열이나, `승인하고 심의하여`처럼 어간+EC 단위가 연달아 `Cv, Cv`가 되는 정상 연쇄와 종류 열이
+///   같은 `승인`+`하고`+`하고` 표면 오염)은 형태소 재분석 없이는 구분하지 못하며, 이 대조로 막는 범위는
+///   그 경계까지다.
 /// - 자리표시자 번호는 인용 개수 안에 있어야 하고, 본문에 있는 번호와 단위에 있는 번호의 개수가
 ///   같아야 한다. 범위 밖 번호는 `finish` 가 되돌리지 못해 제어 문자가 든 표기가 결과에 남는다.
-pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &str) -> bool {
-    if !is_valid_pfx(pfx) {
+fn valid_unit_kind_sequence(units: &[(K, String)], stripped: &[(String, bool)]) -> bool {
+    if units.is_empty() {
+        return true;
+    }
+    if units.len() > MAX_UNITS {
         return false;
     }
-    if units.iter().any(|(k, s)| s.is_empty() || *k == K::V) {
+    if !units.iter().any(|(k, _)| *k == K::N) || units.last().map(|(k, _)| *k) != Some(K::N) {
+        return false;
+    }
+    if matches!(units[0].0, K::Gen | K::Cj | K::Case | K::Cv) {
+        return false;
+    }
+    for (i, (k, _)) in units.iter().enumerate() {
+        let k = *k;
+        let (ref text, has_ph) = stripped[i];
+        let prev = if i > 0 { Some(units[i - 1].0) } else { None };
+        let next = units.get(i + 1).map(|(nk, _)| *nk);
+        let has_later_vetm = units[i + 1..].iter().any(|(uk, _)| *uk == K::Vetm);
+        match k {
+            K::V => return false,
+            K::N => {}
+            K::Gen => {
+                if has_ph
+                    || !matches!(prev, Some(K::N | K::Case))
+                    || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None)
+                    || !matches!(text.as_str(), "의" | "ㅅ")
+                {
+                    return false;
+                }
+            }
+            K::Cj => {
+                // 생성기는 명사·조사 뒤 접속 표지(JC·CJ·MAG 접속어·쉼표)를 Cj 단위로 낸다.
+                if has_ph
+                    || !matches!(prev, Some(K::N | K::Case | K::Gen))
+                    || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None)
+                {
+                    return false;
+                }
+            }
+            K::Case => {
+                // CASE 태그(JKS·JKB 등)는 뒤에 관형형(Vetm)이 없어도 조사로 붙는다(`위원회에서 승인`).
+                // 다만 관형격 `의`·`ㅅ`은 생성 경로가 언제나 Gen 으로 낸다.
+                if has_ph
+                    || !matches!(prev, Some(K::N | K::Case))
+                    || matches!(text.as_str(), "의" | "ㅅ")
+                    || text
+                        .chars()
+                        .any(|c| is_decimal(c) || c.is_ascii_alphabetic() || c == '·' || c == 'ㆍ')
+                {
+                    return false;
+                }
+            }
+            K::Adv => {
+                // MAG/MAJ 는 관형형 없이도 부사어로 선다(`직접 승인`). 다만 관형격 조사 `의`로 끝나는
+                // 표기는 부사가 아니라 명사+조사이므로 거부한다(`국세청장의`).
+                if has_ph || text.ends_with('의') {
+                    return false;
+                }
+            }
+            K::Cv => {
+                // 연결 어미 단위(`어간+EC`)는 앞에 N·Case·Adv·Cv 만 올 수 있고(`위원장이 승인하고
+                // 심의하여 지명한 사항`처럼 어간+EC 가 연쇄되면 `Cv -> Cv` 가 되며 CYK `Args + Cv -> Arg`
+                // 도 이를 중첩 부사절로 파싱한다), 뒤에 관형형(`Vetm`)이 이어지는 활용 단위만 남긴다.
+                if !matches!(prev, Some(K::N | K::Case | K::Adv | K::Cv)) || !has_later_vetm {
+                    return false;
+                }
+            }
+            K::Det => {
+                if has_ph || matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None) {
+                    return false;
+                }
+            }
+            K::Vetm => {
+                if matches!(next, Some(K::Gen | K::Cj | K::Case | K::Cv) | None) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &str) -> bool {
+    if !is_valid_pfx(pfx) || body.len() > MAX_BODY_BYTES || n_refs > MAX_REFS {
+        return false;
+    }
+    if units.len() > MAX_UNITS || units.iter().any(|(k, s)| s.is_empty() || *k == K::V) {
         return false;
     }
     // 인용이 없으면 자리표시자도 없다. 본문에 제어 문자가 있어도 표지를 요구하지 않는다.
@@ -1506,11 +1776,13 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
         push_composed(&mut want_raw, cs[i].encode_utf8(&mut buf));
         i += 1;
     }
-    let want: String = want_raw.chars().filter(|c| is_word_char(*c)).collect();
+    // 덮음 요구 술어(needs_token_cover)를 그대로 쓴다. is_word_char 로만 거르면 `_`·결합 표시·
+    // 기타 위/아래첨자·분수가 본문과 단위 양쪽에서 지워져 조용히 대조가 통과한다(INV-02·INV-05).
+    let want: String = want_raw.chars().filter(|c| needs_token_cover(*c)).collect();
     let mut got_raw = String::new();
     let mut got_ph = vec![0usize; n_refs];
+    let mut stripped_units: Vec<(String, bool)> = Vec::with_capacity(units.len());
     for (_, s) in units {
-        // 자리표시자는 앞 명사와 합쳐질 수 있다(`승인` + 인용 → `승인각 호`). 표기 부분만 빼고 본다.
         let stripped = match marker {
             Some(m) => strip_placeholder_text(m, s, n_refs),
             None => Some((s.clone(), Vec::new())),
@@ -1518,12 +1790,17 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
         let Some((text, counts)) = stripped else {
             return false;
         };
+        let has_ph = counts.iter().any(|&c| c > 0);
         for (i, c) in counts.iter().enumerate() {
             got_ph[i] += c;
         }
         push_composed(&mut got_raw, &text);
+        stripped_units.push((text, has_ph));
     }
-    let got: String = got_raw.chars().filter(|c| is_word_char(*c)).collect();
+    if !valid_unit_kind_sequence(units, &stripped_units) {
+        return false;
+    }
+    let got: String = got_raw.chars().filter(|c| needs_token_cover(*c)).collect();
     want == got && want_ph == got_ph
 }
 
@@ -1572,6 +1849,15 @@ fn strip_placeholder_text(marker: char, s: &str, n_refs: usize) -> Option<(Strin
 
 /// `_analyze_body(body, n_refs, pfx)` (캐시 없이)
 pub fn analyze_body(kiwi: &Kiwi, body: &str, n_refs: usize, pfx: &str) -> Result<Res, String> {
+    if body.len() > MAX_BODY_BYTES || n_refs > MAX_REFS {
+        return Ok(Res {
+            ok: false,
+            why: Some("grammar"),
+            readings: vec![],
+            heads: vec![],
+            truncated: true,
+        });
+    }
     let (_marker, phs) = placeholders(body, n_refs)?;
     let us = units_from_body(kiwi, body, &phs, pfx)?;
     let us = match us {
@@ -2486,7 +2772,10 @@ mod fix815_tests {
         let units = vec![(K::N, "갑".into()), (K::N, "을".into())];
         let dup_extra = Ir::D(vec![
             ("head".into(), Ir::S("갑".into())),
-            ("gen".into(), Ir::L(vec![Ir::S("을".into()), Ir::S("을".into())])),
+            (
+                "gen".into(),
+                Ir::L(vec![Ir::S("을".into()), Ir::S("을".into())]),
+            ),
         ]);
         assert!(
             !readings_match_units(&units, &[dup_extra]),
@@ -2527,10 +2816,10 @@ mod fix815_tests {
         );
         let good_nested = Ir::D(vec![
             ("head".into(), Ir::S("갑".into())),
-            ("gen".into(), Ir::L(vec![Ir::D(vec![(
-                "head".into(),
-                Ir::S("을".into()),
-            )])])),
+            (
+                "gen".into(),
+                Ir::L(vec![Ir::D(vec![("head".into(), Ir::S("을".into()))])]),
+            ),
         ]);
         assert!(
             readings_match_units(&units, &[good_nested]),
@@ -2557,5 +2846,49 @@ mod fix815_tests {
             "arena 노드 수가 너무 큽니다: {}",
             ar.nodes.len()
         );
+    }
+
+    #[test]
+    fn token_layout_rejects_zero_len_and_uncovered_superscript_fraction_underscore_combining() {
+        // 1) 길이 0 토큰 거부(음성) vs 길이 1 정상 토큰 허용(양성)
+        assert!(check_token_layout(&[tok("가", "NNG", 0, 0)], "가").is_err());
+        assert!(check_token_layout(&[tok("가", "NNG", 0, 1)], "가").is_ok());
+
+        // 2) 위첨자(²), 분수(½), 밑줄(_), 결합 표시(\u{0301}) 미덮음 거부(음성) vs 덮음 허용(양성)
+        for (body, missing_toks, covered_toks) in [
+            (
+                "m²",
+                vec![tok("m", "SL", 0, 1)],
+                vec![tok("m²", "SL", 0, 2)],
+            ),
+            (
+                "1½",
+                vec![tok("1", "SN", 0, 1)],
+                vec![tok("1", "SN", 0, 1), tok("½", "SL", 1, 1)],
+            ),
+            (
+                "a_b",
+                vec![tok("a", "SL", 0, 1), tok("b", "SL", 2, 1)],
+                vec![
+                    tok("a", "SL", 0, 1),
+                    tok("_", "SW", 1, 1),
+                    tok("b", "SL", 2, 1),
+                ],
+            ),
+            (
+                "가\u{0301}",
+                vec![tok("가", "NNG", 0, 1)],
+                vec![tok("가", "NNG", 0, 1), tok("\u{0301}", "SW", 1, 1)],
+            ),
+        ] {
+            assert!(
+                check_token_layout(&missing_toks, body).is_err(),
+                "미덮음 글자가 통과됨: {body:?}"
+            );
+            assert!(
+                check_token_layout(&covered_toks, body).is_ok(),
+                "정상 덮음 토큰이 거부됨: {body:?}"
+            );
+        }
     }
 }
