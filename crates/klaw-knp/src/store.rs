@@ -898,10 +898,9 @@ impl Store {
         Ok(st)
     }
 
-    /// 시험용 상한 조정. 통합 시험(`tests/issue11_knp.rs`)이 작은 상한으로 실행 중 `flush` 정리를
-    /// 검증할 때 쓴다(일부러 공개한다).
-    #[doc(hidden)]
-    pub fn set_limits(&mut self, max_rows: i64, max_bytes: i64) -> Result<(), String> {
+    /// 시험 전용 상한 조정(운영 공개 API 비노출). 작은 상한으로 실행 중 `flush` 행·바이트 정리를 검증한다.
+    #[cfg(test)]
+    fn set_limits(&mut self, max_rows: i64, max_bytes: i64) -> Result<(), String> {
         self.max_rows = max_rows.max(1);
         self.max_bytes = max_bytes.max(1);
         self.trim_limits_to(self.max_rows, self.max_bytes)
@@ -1053,11 +1052,13 @@ impl Store {
         {
             return;
         }
-        if units
-            .as_ref()
-            .is_some_and(|us| us.len() > crate::np::MAX_UNITS)
-        {
-            return;
+        if let Some(us) = units.as_ref() {
+            // 읽기 경로(`get_morph`)가 거부할 단위 열은 쓰기 단계에서 미리 걸러 불필요한 SQLite 저장·재거부를 막는다.
+            if us.len() > crate::np::MAX_UNITS
+                || !crate::np::units_match_body(us, body, n_refs, pfx)
+            {
+                return;
+            }
         }
         let Ok(k) = serde_json::to_string(&(body, n_refs, pfx)) else {
             return;
@@ -2333,6 +2334,36 @@ mod fix815_tests {
             st.get_morph(body2, 0, "Qref").is_none(),
             "MAX_UNITS 를 넘는 단위 배열이 통과했습니다"
         );
+
+        // 3) 실행 중 flush 마다 행 수(max_rows=5)·바이트(max_bytes=1200) 상한을 적용(set_limits 는 #[cfg(test)] 전용)
+        let db_rows = dir.join("knp_rows.sqlite");
+        let mut st_r = Store::open(&db_rows, "test-model-11-row-cap").unwrap();
+        st_r.set_limits(5, 1024 * 1024).unwrap();
+        for i in 0..12 {
+            let b = format!("항목{i:02}");
+            st_r.put_morph(&b, 0, "Qref", &Some(vec![(K::N, b.clone())]));
+        }
+        st_r.flush().unwrap();
+        let hits_r = (0..12)
+            .filter(|i| st_r.get_morph(&format!("항목{i:02}"), 0, "Qref").is_some())
+            .count();
+        assert!((4..=5).contains(&hits_r), "hits_r={hits_r}");
+
+        let db_bytes = dir.join("knp_bytes.sqlite");
+        let mut st_b = Store::open(&db_bytes, "test-model-11-byte-cap").unwrap();
+        st_b.set_limits(100, 1200).unwrap();
+        for i in 0..10 {
+            let b = format!("바이트상한시험명사{i:02}");
+            st_b.put_morph(&b, 0, "Qref", &Some(vec![(K::N, b.clone())]));
+        }
+        st_b.flush().unwrap();
+        let hits_b = (0..10)
+            .filter(|i| {
+                st_b.get_morph(&format!("바이트상한시험명사{i:02}"), 0, "Qref")
+                    .is_some()
+            })
+            .count();
+        assert!((2..8).contains(&hits_b), "hits_b={hits_b}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

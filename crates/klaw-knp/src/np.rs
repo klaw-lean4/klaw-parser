@@ -546,6 +546,8 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// 유니코드 16.0 결합 표시(General_Category = Mark: Mn·Mc·Me, 변이 선택자 포함) 전체 정렬 구간 표.
+/// - 생성 출처: Unicode 16.0.0 UCD `GeneralCategory=Mark` (`ucd-generate general-category ucd-16.0.0 --chars --exclude surrogate`, `regex-syntax 0.8.12` `MARK` 동치)
+/// - 전수 고정: 321개 비중첩·비인접 정렬 구간, 총 2,501 코드포인트, LE u32 SHA-256 `e78963d9a6f9a1237a2f8d0aa7d8fa641ad82f744aaffac70b28e6db8f287e9c` (`combining_mark_table_matches_unicode_16_mark_digest` 단위 시험으로 고정).
 #[rustfmt::skip]
 const COMBINING_MARK_RANGES: &[(u32, u32)] = &[
     (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF),
@@ -647,6 +649,48 @@ fn is_combining_mark(c: char) -> bool {
             }
         })
         .is_ok()
+}
+
+#[cfg(test)]
+mod combining_mark_table_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn combining_mark_table_matches_unicode_16_mark_digest() {
+        assert_eq!(COMBINING_MARK_RANGES.len(), 321);
+        for (idx, &(lo, hi)) in COMBINING_MARK_RANGES.iter().enumerate() {
+            assert!(lo <= hi, "역전된 구간 [{idx}]: ({lo:#X}, {hi:#X})");
+            assert!(
+                !(0xD800..=0xDFFF).contains(&lo) && !(0xD800..=0xDFFF).contains(&hi),
+                "서로게이트 포함 구간 [{idx}]"
+            );
+            if idx > 0 {
+                let prev_hi = COMBINING_MARK_RANGES[idx - 1].1;
+                assert!(
+                    prev_hi + 1 < lo,
+                    "정렬·비중첩·비인접 위반 [{idx}]: prev_hi={prev_hi:#X}, lo={lo:#X}"
+                );
+            }
+        }
+        let mut count = 0usize;
+        let mut hasher = Sha256::new();
+        for cp in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            if is_combining_mark(ch) {
+                count += 1;
+                hasher.update(cp.to_le_bytes());
+            }
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        assert_eq!(count, 2501);
+        assert_eq!(
+            digest,
+            "e78963d9a6f9a1237a2f8d0aa7d8fa641ad82f744aaffac70b28e6db8f287e9c"
+        );
+    }
 }
 
 fn needs_token_cover(c: char) -> bool {
