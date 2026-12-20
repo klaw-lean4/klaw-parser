@@ -814,6 +814,11 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
     let mut bracket = 0i32;
     let mut brace = 0i32;
     let mut angle = 0i32;
+    // 최상위(angle == 0) 제어문/가드(`if`/`while`/`match`/`loop`/`return`/`break`),
+    // 초기화식·판별자(`=`; 단 `type` 별칭의 우변은 타입이므로 제외), 매치 암(`=>`)에 진입한 뒤에는
+    // 맨 `<` / `<<` 가 제네릭이 아니라 비교·시프트 연산자이므로 터보피시(`::<...>`)만 제네릭으로 센다.
+    let is_type_alias = tokens[j] == Tok::Ident("type");
+    let mut in_expr = false;
     let mut k = j;
     while k < tokens.len() {
         match tokens[k] {
@@ -837,7 +842,13 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                 brace += 1;
             }
             Tok::Punct("}") => {
-                if brace == 0 && paren == 0 && bracket == 0 && !must_end_with_semi && !is_item_kw {
+                if brace == 0
+                    && paren == 0
+                    && bracket == 0
+                    && angle == 0
+                    && !must_end_with_semi
+                    && !is_item_kw
+                {
                     // 후행 쉼표 없이 닫는 중괄호 직전에 끝나는 구조체 필드·열거형 변형·매치 암:
                     // 바깥 컨테이너의 `}` 는 소비하지 않고 반환한다.
                     return Ok(k);
@@ -856,8 +867,41 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                     return Ok(k + 1);
                 }
             }
-            Tok::Punct("<") if paren == 0 && bracket == 0 && brace == 0 => {
+            Tok::Ident("if" | "while" | "match" | "loop" | "return" | "break")
+                if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+            {
+                in_expr = true;
+            }
+            Tok::Punct("=>") if paren == 0 && bracket == 0 && brace == 0 => {
+                angle = 0;
+                in_expr = true;
+            }
+            // `=`는 `angle > 0` 인 연관 타입 바인딩(`Foo<A = u8, B = u16>`)에서는 그대로 통과하고,
+            // 최상위(`angle == 0`) 초기화식·열거형 판별자에서만 표현식 모드로 전환한다.
+            Tok::Punct("=")
+                if !is_type_alias && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+            {
+                in_expr = true;
+            }
+            Tok::Punct("<")
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && (!in_expr
+                        || angle > 0
+                        || (k > j && tokens.get(k - 1) == Some(&Tok::Punct("::")))) =>
+            {
                 angle += 1;
+            }
+            Tok::Punct("<<")
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && (!in_expr
+                        || angle > 0
+                        || (k > j && tokens.get(k - 1) == Some(&Tok::Punct("::")))) =>
+            {
+                angle += 2;
             }
             Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
                 angle -= 1;
@@ -865,8 +909,6 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
             Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
                 angle = (angle - 2).max(0);
             }
-            // `=`는 연관 타입 바인딩·기본 제네릭 인자(`Foo<A = u8, B = u16>`) 안에서도
-            // 나오므로 각도 추적을 초기화하지 않는다.
             Tok::Punct(",")
                 if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
             {
@@ -1049,5 +1091,36 @@ mod tests {
             "#[cfg(test)] const-generic field must strip without leaking tokens after its brace argument"
         );
         assert!(!strip_rust_for_hash(const_a).contains("u99"));
+
+        // 매치 암 가드·본문 비교(`<`)와 `#[cfg(test)] if a < b { ... }` 문이 뒤따르는 프로덕션 토큰을 삼키면 안 된다(INV-05/06/10).
+        let arm_t1 = "pub fn f(x: u8) -> u8 { match x { #[cfg(test)] y if y < 10 => 1, _ => 2 } }";
+        let arm_t2 = "pub fn f(x: u8) -> u8 { match x { #[cfg(test)] y if y < 99 => 77, _ => 2 } }";
+        let arm_p2 = "pub fn f(x: u8) -> u8 { match x { #[cfg(test)] y if y < 10 => 1, _ => 3 } }";
+        let arm_clean = "pub fn f(x: u8) -> u8 { match x { _ => 2 } }";
+        assert_eq!(strip_rust_for_hash(arm_t1), strip_rust_for_hash(arm_clean));
+        assert_eq!(strip_rust_for_hash(arm_t1), strip_rust_for_hash(arm_t2));
+        assert_ne!(
+            strip_rust_for_hash(arm_t1),
+            strip_rust_for_hash(arm_p2),
+            "production match arm after #[cfg(test)] guard `<` must never be swallowed"
+        );
+
+        let rhs_cmp_a = "pub fn g(x: u8) -> bool { match x { #[cfg(test)] y => y < 10, _ => false } }";
+        let rhs_cmp_b = "pub fn g(x: u8) -> bool { match x { #[cfg(test)] y => y < 10, _ => true } }";
+        assert_ne!(strip_rust_for_hash(rhs_cmp_a), strip_rust_for_hash(rhs_cmp_b));
+
+        let if_stmt_a = "pub fn h() -> u8 { #[cfg(test)] if 1 < 2 { side(); } 2 }";
+        let if_stmt_b = "pub fn h() -> u8 { #[cfg(test)] if 1 < 2 { side(); } 3 }";
+        let if_stmt_clean = "pub fn h() -> u8 { 2 }";
+        assert_eq!(strip_rust_for_hash(if_stmt_a), strip_rust_for_hash(if_stmt_clean));
+        assert_ne!(
+            strip_rust_for_hash(if_stmt_a),
+            strip_rust_for_hash(if_stmt_b),
+            "trailing production expression after #[cfg(test)] `if 1 < 2 {{ ... }}` must remain hashed"
+        );
+
+        let disc_a = "#[repr(isize)] pub enum E { #[cfg(test)] A = (1 < 2) as isize, B = 2 }";
+        let disc_b = "#[repr(isize)] pub enum E { #[cfg(test)] A = (1 < 2) as isize, B = 3 }";
+        assert_ne!(strip_rust_for_hash(disc_a), strip_rust_for_hash(disc_b));
     }
 }

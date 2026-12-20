@@ -1257,6 +1257,43 @@ fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) 
 /// `unknownPredicate`), 어절 수 90 이하인 노드는 `pred` 확인 후 더 분할하지 않는다.
 /// 이 게이트로 일반 90어절 이하 절의 파생 표면 주사 비용을 없애고, 재귀 비용은
 /// 90어절 초과 장문(`depth <= 2`, `clauses_long`/`split_comma_chunks` 분할)에만 한정된다.
+/// 런타임이 `retry_long_clause_inner` 분할로 진입할 수 있는 절인지 판정한다 (`0-FN`, #26).
+/// - 장문 `unknownPredicate` 경로(`analyze.rs:1475`): `cl.split_whitespace().count() > 90`
+/// - `tooLong` 경로(`analyze.rs:712`, `:1231`): `lex_refs`가 인용·산술 치환 시 앞 공백(`" ⟦Rk⟧"`, `" ⟦Ek⟧"`)을
+///   삽입해 원문 90어절 이하 절도 렉싱 후 `pred_coord(split_ws(&p.pre))` 어절 수가 90을 넘을 수 있으므로,
+///   인용·괄호 표지(`제`·`「`·`목`·`(`)가 있으면 실제 `lex_refs` + `lex_pred` + `pred_coord` 셈법까지 대조한다.
+pub(crate) fn can_enter_long_retry(cl: &str) -> bool {
+    if cl
+        .split(crate::py::is_space)
+        .filter(|x| !x.is_empty())
+        .nth(90)
+        .is_some()
+    {
+        return true;
+    }
+    if !cl.contains('제') && !cl.contains('「') && !cl.contains('목') && !cl.contains('(') {
+        return false;
+    }
+    let mut arith = Vec::new();
+    let lx = crate::lexer::lex_refs(cl, Some(&mut arith));
+    if lx
+        .s
+        .split(crate::py::is_space)
+        .filter(|x| !x.is_empty())
+        .nth(90)
+        .is_none()
+    {
+        return false;
+    }
+    match crate::lexer::lex_pred(&lx.s) {
+        Some(p) => {
+            let (words, _) = pred_coord(split_ws(&p.pre), &p.verb);
+            words.len() > 90
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn any_long_retry_surface(
     cl: &str,
     depth: u8,
@@ -1269,11 +1306,8 @@ pub(crate) fn any_long_retry_surface(
     if pred(cl) {
         return true;
     }
-    // 런타임 장문 복구는 90어절 초과에서만 진입한다.
-    if cl.split_whitespace().count() <= 90 {
-        return false;
-    }
-    if depth > 2 {
+    // 런타임 장문 복구는 `can_enter_long_retry(cl)`(`tooLong` 또는 >90어절) 및 `depth < 2` 에서만 분할한다.
+    if depth >= 2 || !can_enter_long_retry(cl) {
         return false;
     }
     let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX

@@ -346,9 +346,9 @@ impl DeltaRuleFilter {
                 if self.scan_bytes(cl.as_bytes()) {
                     return true;
                 }
-                // 장문 복구(`clauses_long`/`split_comma_chunks`)는 런타임
-                // `retry_long_clause`가 90어절 초과 절에서만 진입하므로 그때만 주사한다.
-                if cl.split_whitespace().count() > 90
+                // 장문 복구(`clauses_long`/`split_comma_chunks`)는 런타임 진입 조건과 동일한
+                // `can_enter_long_retry`(`lex_refs` 인용 공백 확장 포함)일 때 주사한다.
+                if crate::analyze::can_enter_long_retry(&cl)
                     && crate::analyze::any_long_retry_surface(&cl, 0, &mut |surf| {
                         self.scan_bytes(surf.as_bytes())
                     })
@@ -419,6 +419,31 @@ mod tests {
         assert!(
             f.may_affect(&long_long),
             "90어절 초과 절은 clauses_long 표면을 주사해야 한다"
+        );
+
+        // 인용 부착 경계 대조(원문 <= 90어절, `lex_refs` `" ⟦Rk⟧"` 공백 확장 후 `tooLong` > 90어절):
+        // 원문 어절 수는 85(<= 90)이지만 `요건제1조` 등이 `요건 ⟦Rk⟧` 2어절로 늘어나 런타임이 `tooLong` 장문 복구에 진입하므로 0-FN 주사 대상이어야 한다.
+        let glued_cites = (1..=15)
+            .map(|i| format!("요건제{i}조"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cite_boundary = format!(
+            "사업자는 {glued_cites} {}감사를 신고하며 {}시장은 확인한다.",
+            "매우 ".repeat(50),
+            "또한 ".repeat(14)
+        );
+        let raw_wc = cite_boundary.split_whitespace().count();
+        assert!(
+            raw_wc <= 90,
+            "원문 어절 수는 90 이하(실측 {raw_wc})여야 경계 테스트가 성립함"
+        );
+        assert!(
+            crate::analyze::can_enter_long_retry(cite_boundary.trim_end_matches('.')),
+            "인용 부착으로 lex_refs 후 어절 수가 90을 넘으면 can_enter_long_retry==true 여야 함"
+        );
+        assert!(
+            f.may_affect(&cite_boundary),
+            "원문 <=90어절이어도 lex_refs 후 tooLong(>90)에 진입하는 절은 0-FN 주사해야 함"
         );
     }
 

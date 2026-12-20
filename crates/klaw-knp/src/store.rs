@@ -151,10 +151,10 @@ fn hash_file_sha256(p: &Path) -> Result<String, std::io::Error> {
     Ok(s)
 }
 
-fn digest_or_fp_err(p: &Path) -> String {
+fn digest_or_fp_err(p: &Path, rel_loc: &str) -> String {
     match hash_file_sha256(p) {
         Ok(d) => d,
-        Err(e) => fp_err_tag("io_err", &path_key(p), e.kind()),
+        Err(e) => fp_err_tag("io_err", rel_loc, e.kind()),
     }
 }
 
@@ -181,19 +181,21 @@ fn collect_model_entries(
         }
     };
     let mut raw_entries = Vec::new();
+    let mut entry_errs = Vec::new();
     let mut n_ent = 0usize;
     for ent_res in rd {
         n_ent += 1;
         match ent_res {
             Ok(e) => raw_entries.push(e),
-            Err(err) => {
-                out.push((
-                    format!("{rel}/__entry_err_{n_ent}"),
-                    0,
-                    fp_err_tag("entry_err", &format!("{rel}/__entry_err_{n_ent}"), err.kind()),
-                ));
-            }
+            Err(err) => entry_errs.push(err.kind()),
         }
+    }
+    // `read_dir` 오류 항목도 오류 종류 문자열 기준으로 정렬한 뒤 순번을 부여해 파일시스템 반환 순서 의존을 없앤다.
+    entry_errs.sort_by_key(|k| format!("{k:?}"));
+    for (idx, kind) in entry_errs.into_iter().enumerate() {
+        let loc = format!("{rel}/__entry_err_{idx}");
+        let tag = fp_err_tag("entry_err", &loc, kind);
+        out.push((loc, 0, tag));
     }
     // 파일시스템 `read_dir` 반환 순서에 따라 형제 심볼릭 링크 별칭의 `seen` 선점 여부가 흔들리지 않도록
     // 파일명 원시 바이트 기준으로 결정론적 정렬 후 재귀 순회한다 (`INV-06`, #26).
@@ -234,7 +236,7 @@ fn collect_model_entries(
                     )),
                 },
                 Ok(emd) if emd.is_file() => {
-                    let digest = digest_or_fp_err(&p);
+                    let digest = digest_or_fp_err(&p, &erel);
                     out.push((erel, emd.len(), digest));
                 }
                 _ => {
@@ -255,7 +257,7 @@ fn collect_model_entries(
                 _ => collect_model_entries(base, &p, depth + 1, out, seen),
             },
             Ok(emd) if emd.is_file() => {
-                let digest = digest_or_fp_err(&p);
+                let digest = digest_or_fp_err(&p, &erel);
                 out.push((erel, emd.len(), digest));
             }
             _ => out.push((erel, 0, "broken".to_string())),
@@ -312,7 +314,7 @@ fn model_fingerprint(model_path: &Path) -> String {
         return format!("missing_model:{}", sha_full(&["missing_model", &pkey]));
     };
     if md.is_file() {
-        let digest = digest_or_fp_err(p);
+        let digest = digest_or_fp_err(p, "");
         return format!("f:{}:{digest}", md.len());
     }
     let mut entries = Vec::new();
@@ -1773,15 +1775,15 @@ mod fix815_tests {
             "production change after #[cfg(test)] generic struct field must change normalized tokens"
         );
 
-        let err1 = digest_or_fp_err(&dir.join("missing_a.bin"));
-        let err2 = digest_or_fp_err(&dir.join("missing_b.bin"));
+        let err1 = digest_or_fp_err(&dir.join("missing_a.bin"), "missing_a.bin");
+        let err2 = digest_or_fp_err(&dir.join("missing_b.bin"), "missing_b.bin");
         assert_ne!(
             err1, err2,
             "distinct unreadable model files must not share identical io_err digest"
         );
         assert_eq!(
             err1,
-            digest_or_fp_err(&dir.join("missing_a.bin")),
+            digest_or_fp_err(&dir.join("missing_a.bin"), "missing_a.bin"),
             "model fingerprint error tags must be deterministic across calls (INV-06)"
         );
 
@@ -1860,6 +1862,39 @@ mod fix815_tests {
             namespaces(&non_utf8_2).0,
             "distinct non-UTF-8 model paths must not merge via lossy replacement"
         );
+
+        // 읽기 불가 파일이 있는 모델도 상대 경로 기반 오류 표식을 써서 배치 절대 경로 이동에 불변이어야 함 (`INV-06`)
+        use std::os::unix::fs::PermissionsExt;
+        let err_dir_a = dir.join("reloc_err_a").join("m");
+        let err_dir_b = dir.join("reloc_err_b").join("m");
+        let err_dir_c = dir.join("reloc_err_c").join("m");
+        std::fs::create_dir_all(err_dir_a.join("sub")).unwrap();
+        std::fs::create_dir_all(err_dir_b.join("sub")).unwrap();
+        std::fs::create_dir_all(err_dir_c.join("sub")).unwrap();
+        let fa = err_dir_a.join("sub/locked.bin");
+        let fb = err_dir_b.join("sub/locked.bin");
+        let fc = err_dir_c.join("sub/other_locked.bin");
+        std::fs::write(&fa, b"1234").unwrap();
+        std::fs::write(&fb, b"5678").unwrap();
+        std::fs::write(&fc, b"1234").unwrap();
+        std::fs::set_permissions(&fa, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&fb, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&fc, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&fa).is_err() {
+            assert_eq!(
+                namespaces(&err_dir_a).0,
+                namespaces(&err_dir_b).0,
+                "unreadable file error tag must depend on relative path, not absolute model root"
+            );
+            assert_ne!(
+                namespaces(&err_dir_a).0,
+                namespaces(&err_dir_c).0,
+                "different unreadable relative paths must still produce distinct fingerprints"
+            );
+        }
+        let _ = std::fs::set_permissions(&fa, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&fb, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&fc, std::fs::Permissions::from_mode(0o600));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
