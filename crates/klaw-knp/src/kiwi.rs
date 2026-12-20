@@ -79,6 +79,13 @@ pub struct Token {
 
 pub struct Kiwi {
     _lib: Library,
+    /// 적재한 `libkiwi` 파일 경로 (#26).
+    ///
+    /// `dladdr`/`GetModuleHandleExW`로 심볼 매핑 경로를 확정하면 그 정규화 경로다.
+    /// 확정할 수 없으면(또는 비지원 플랫폼이면) 요청 경로(`Kiwi::load(lib, ..)`의 `lib`)를
+    /// 그대로 담는다. 이 폴백은 "적재 확정 경로"가 아니므로 호출자는 해시 대상으로
+    /// 신뢰하지 말고 `Store::open_*_with_lib`에 그대로 넘겨 `Store` 층의 fail-closed
+    /// 검증(단독 파일명은 OS 로더로 재확정, 확정 불가 시 캐시 비활성/오류)을 거치게 해야 한다.
     loaded_path: PathBuf,
     handle: *mut c_void,
     analyze_w: FnAnalyzeW,
@@ -231,6 +238,9 @@ impl Kiwi {
                         None
                     }
                 })
+                // 미확정 폴백: 요청 경로를 그대로 둔다. 단독 파일명이면 `Store` 층이 OS 로더로
+                // 재확정하거나 캐시를 열지 않고 fail-closed 로 거절하고, 비지원 플랫폼에서는
+                // 심볼 경로 해석이 불가하므로 같은 경로로 캐시가 꺼진다(#26).
                 .unwrap_or_else(|| lib.to_path_buf());
             // 반환 포인터를 널 검사 없이 `CStr::from_ptr` 에 넘기면 라이브러리 오류 하나로 프로세스가 죽는다(#815).
             let vp = version();
@@ -311,7 +321,13 @@ impl Kiwi {
         }
     }
 
-    /// 동적 로더가 실제 프로세스에 적재한 `libkiwi` 바이너리 파일 경로를 반환한다 (#26).
+    /// 적재한 `libkiwi` 파일 경로를 반환한다 (#26).
+    ///
+    /// `dladdr`/`GetModuleHandleExW`로 실제 매핑 파일을 확정했을 때만 정규화된 적재 경로다.
+    /// 확정 불가·비지원 플랫폼(`not(unix/windows)`)에서는 요청 경로를 그대로 돌려주는
+    /// 미확정 폴백이며, `Store::open_with_lib`/`try_namespaces_with_lib`에 넘기면
+    /// 단독 파일명은 OS 로더 재확정 또는 오류(`Err`)로 처리되고 절대 상수 센티널 해시로
+    /// 바뀌지 않는다.
     pub fn loaded_lib_path(&self) -> &Path {
         &self.loaded_path
     }

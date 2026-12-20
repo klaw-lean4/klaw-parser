@@ -832,9 +832,8 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                 }
             }
             Tok::Punct("{") => {
-                if paren == 0 && bracket == 0 && brace == 0 {
-                    angle = 0;
-                }
+                // 각도 괄호 안의 const 제네릭 인자(`Foo<{1+2}, u8>`)일 수 있으므로
+                // `{`에서 각도 추적을 초기화하지 않는다.
                 brace += 1;
             }
             Tok::Punct("}") => {
@@ -847,7 +846,7 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                 if brace < 0 {
                     return Err(());
                 }
-                if !must_end_with_semi && brace == 0 && paren == 0 && bracket == 0 {
+                if !must_end_with_semi && brace == 0 && paren == 0 && bracket == 0 && angle == 0 {
                     if is_macro_rules && tokens.get(k + 1) == Some(&Tok::Punct(";")) {
                         return Ok(k + 2);
                     }
@@ -866,9 +865,8 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
             Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
                 angle = (angle - 2).max(0);
             }
-            Tok::Punct("=") | Tok::Punct("=>") if paren == 0 && bracket == 0 && brace == 0 => {
-                angle = 0;
-            }
+            // `=`는 연관 타입 바인딩·기본 제네릭 인자(`Foo<A = u8, B = u16>`) 안에서도
+            // 나오므로 각도 추적을 초기화하지 않는다.
             Tok::Punct(",")
                 if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
             {
@@ -1017,5 +1015,39 @@ impl Sha256State {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv10_cfg_test_generic_and_const_generic_fields_strip_completely() {
+        // 연관 타입 바인딩(`A = u8, B = u16`)의 쉼표에서 절단되지 않아야 한다.
+        let assoc_a = "pub struct S { pub a: u32, #[cfg(test)] pub t: Foo<A = u8, B = u16>, pub b: u8 }\npub fn f() -> u32 { 1 }";
+        let assoc_b = "pub struct S { pub a: u32, #[cfg(test)] pub t: Foo<A = u16, B = u99>, pub b: u8 }\npub fn f() -> u32 { 1 }";
+        let assoc_prod = "pub struct S { pub a: u32, #[cfg(test)] pub t: Foo<A = u8, B = u16>, pub b: u16 }\npub fn f() -> u32 { 1 }";
+        assert_eq!(
+            strip_rust_for_hash(assoc_a),
+            strip_rust_for_hash(assoc_b),
+            "#[cfg(test)] associated-type binding field must strip without leaking tokens after its comma"
+        );
+        assert!(!strip_rust_for_hash(assoc_a).contains("u99"));
+        assert_ne!(
+            strip_rust_for_hash(assoc_a),
+            strip_rust_for_hash(assoc_prod),
+            "production change after the stripped field must still change the normalized tokens"
+        );
+
+        // const 제네릭 인자(`Foo<{1+2}, u8>`)의 중괄호 뒤 쉼표에서 절단되지 않아야 한다.
+        let const_a = "pub struct S { pub a: u32, #[cfg(test)] pub t: Foo<{1+2}, u8>, pub b: u8 }\npub fn f() -> u32 { 1 }";
+        let const_b = "pub struct S { pub a: u32, #[cfg(test)] pub t: Foo<{3+4}, u99>, pub b: u8 }\npub fn f() -> u32 { 1 }";
+        assert_eq!(
+            strip_rust_for_hash(const_a),
+            strip_rust_for_hash(const_b),
+            "#[cfg(test)] const-generic field must strip without leaking tokens after its brace argument"
+        );
+        assert!(!strip_rust_for_hash(const_a).contains("u99"));
     }
 }

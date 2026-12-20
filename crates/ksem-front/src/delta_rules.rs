@@ -304,8 +304,9 @@ impl DeltaRuleFilter {
         &self.stems
     }
 
-    /// 원문·`clean(..., false)` 정규화 텍스트·복문/장문 복구 파생 표면(`clauses`, `clauses_long`,
-    /// `split_comma_chunks`) 중 어디에든 `ΔR`(전상 포함) 어간이 등장하면 `true`를 반환한다 (`0-FN`, #26).
+    /// 원문·`clean(..., false)` 정규화 텍스트·복문/장문 복구 파생 표면(`clauses`, 그리고
+    /// 절 어절 수가 90을 넘을 때만 `clauses_long`/`split_comma_chunks`) 중 어디에든
+    /// `ΔR`(전상 포함) 어간이 등장하면 `true`를 반환한다 (`0-FN`, #26).
     pub fn may_affect(&self, text: &str) -> bool {
         if self.stems.is_empty() || text.is_empty() {
             return false;
@@ -342,9 +343,16 @@ impl DeltaRuleFilter {
                 continue;
             }
             for cl in lexer::clauses(body) {
-                if crate::analyze::any_long_retry_surface(&cl, 0, &mut |surf| {
-                    self.scan_bytes(surf.as_bytes())
-                }) {
+                if self.scan_bytes(cl.as_bytes()) {
+                    return true;
+                }
+                // 장문 복구(`clauses_long`/`split_comma_chunks`)는 런타임
+                // `retry_long_clause`가 90어절 초과 절에서만 진입하므로 그때만 주사한다.
+                if cl.split_whitespace().count() > 90
+                    && crate::analyze::any_long_retry_surface(&cl, 0, &mut |surf| {
+                        self.scan_bytes(surf.as_bytes())
+                    })
+                {
                     return true;
                 }
             }
@@ -373,6 +381,46 @@ mod tests {
     use crate::analyze::analyze_text_with_table;
     use crate::kterm::TermTable;
     use crate::prov::analyze_text_with_prov_table;
+
+    #[test]
+    fn inv10_delta_rule_filter_long_surface_gated_by_90_words() {
+        // 런타임 `retry_long_clause`는 절 어절 수가 90을 넘을 때만 진입한다.
+        // 90어절 이하 절에서는 `clauses_long`/`split_comma_chunks` 파생 표면을 주사하지 않아야 한다(정밀도/비용).
+        let old = r#"{"nouns":[],"rules":[]}"#;
+        let new = r#"{"nouns":[],"rules":[{"find":"신고한다","to":"보고한다"}]}"#;
+        let f = DeltaRuleFilter::between(
+            &RuleTableSnapshot::from_json_pair(Some(old), None).unwrap(),
+            &RuleTableSnapshot::from_json_pair(Some(new), None).unwrap(),
+        );
+        // 60어절 무쉼표 문장: clauses_long 변환 표면에는 `신고한다`가 생기지만 90어절 이하라 런타임 미진입.
+        let short_long = format!(
+            "사업자는 {}감사를 신고하며 {}시장은 확인한다.",
+            "매우 ".repeat(45),
+            "또한 ".repeat(10)
+        );
+        assert!(short_long.split_whitespace().count() <= 90);
+        let short_parts = lexer::clauses_long(&lexer::clean(&short_long, false));
+        assert!(
+            short_parts.iter().any(|p| p.contains("신고한다")),
+            "양성 대조: clauses_long 표면에는 `신고한다`가 생겨야 함: {short_parts:?}"
+        );
+        assert!(
+            !f.may_affect(&short_long),
+            "90어절 이하 절은 장문 파생 표면을 주사하지 않아야 한다"
+        );
+
+        // 같은 문장이 90어절을 넘으면 런타임이 진입하므로 주사해야 한다(양성 대조).
+        let long_long = format!(
+            "사업자는 {}감사를 신고하며 {}시장은 확인한다.",
+            "매우 ".repeat(75),
+            "또한 ".repeat(15)
+        );
+        assert!(long_long.split_whitespace().count() > 90);
+        assert!(
+            f.may_affect(&long_long),
+            "90어절 초과 절은 clauses_long 표면을 주사해야 한다"
+        );
+    }
 
     #[test]
     fn inv10_delta_rule_filter_zero_fn_and_primary_invariance() {

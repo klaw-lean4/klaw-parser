@@ -20,6 +20,9 @@ mod buildsig;
 
 static FP_ERR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// `namespaces_with_lib` 비실패 래퍼가 libkiwi 읽기 실패를 격리할 때 쓰는 고유 표식.
+/// 호출마다 달라 미지정(`None`)·다른 실행의 캐시와의 충돌을 막지만, 반복 호출 시
+/// 격리 이름공간이 정리 상한까지 누적된다(문서화된 트레이드오프).
 fn unique_fp_err_tag(prefix: &str, kind: std::io::ErrorKind) -> String {
     let seq = FP_ERR_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -27,6 +30,15 @@ fn unique_fp_err_tag(prefix: &str, kind: std::io::ErrorKind) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{prefix}:{kind:?}:{}:{seq}:{nanos}", std::process::id())
+}
+
+/// 모델 지문 내부의 I/O 오류를 `(표식 종류, 위치, 오류 종류)` 기반의 결정론적 격리 표식으로 바꾼다 (#26).
+/// 같은 상태에서는 항상 같은 값이 나오고(INV-06), 성공한 64-hex SHA-256과는 접두사가 달라 충돌하지 않는다.
+fn fp_err_tag(prefix: &str, loc: &str, kind: std::io::ErrorKind) -> String {
+    format!(
+        "{prefix}:{kind:?}:{}",
+        sha_full(&[prefix, loc, &format!("{kind:?}")])
+    )
 }
 
 const FLUSH_BATCH: usize = 512;
@@ -139,10 +151,10 @@ fn hash_file_sha256(p: &Path) -> Result<String, std::io::Error> {
     Ok(s)
 }
 
-fn digest_or_unique_err(p: &Path) -> String {
+fn digest_or_fp_err(p: &Path) -> String {
     match hash_file_sha256(p) {
         Ok(d) => d,
-        Err(e) => unique_fp_err_tag("io_err", e.kind()),
+        Err(e) => fp_err_tag("io_err", &path_key(p), e.kind()),
     }
 }
 
@@ -163,7 +175,8 @@ fn collect_model_entries(
     let rd = match std::fs::read_dir(dir) {
         Ok(r) => r,
         Err(e) => {
-            out.push((rel, 0, unique_fp_err_tag("dir_err", e.kind())));
+            let tag = fp_err_tag("dir_err", &rel, e.kind());
+            out.push((rel, 0, tag));
             return;
         }
     };
@@ -177,7 +190,7 @@ fn collect_model_entries(
                 out.push((
                     format!("{rel}/__entry_err_{n_ent}"),
                     0,
-                    unique_fp_err_tag("entry_err", err.kind()),
+                    fp_err_tag("entry_err", &format!("{rel}/__entry_err_{n_ent}"), err.kind()),
                 ));
             }
         }
@@ -195,7 +208,8 @@ fn collect_model_entries(
         let lm = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(err) => {
-                out.push((erel, 0, unique_fp_err_tag("stat_err", err.kind())));
+                let tag = fp_err_tag("stat_err", &erel, err.kind());
+                out.push((erel, 0, tag));
                 continue;
             }
         };
@@ -213,10 +227,14 @@ fn collect_model_entries(
                             out.push((erel, 0, "dir_link_loop".to_string()));
                         }
                     }
-                    Err(err) => out.push((erel, 0, unique_fp_err_tag("dir_link_err", err.kind()))),
+                    Err(err) => out.push((
+                        erel.clone(),
+                        0,
+                        fp_err_tag("dir_link_err", &erel, err.kind()),
+                    )),
                 },
                 Ok(emd) if emd.is_file() => {
-                    let digest = digest_or_unique_err(&p);
+                    let digest = digest_or_fp_err(&p);
                     out.push((erel, emd.len(), digest));
                 }
                 _ => {
@@ -237,7 +255,7 @@ fn collect_model_entries(
                 _ => collect_model_entries(base, &p, depth + 1, out, seen),
             },
             Ok(emd) if emd.is_file() => {
-                let digest = digest_or_unique_err(&p);
+                let digest = digest_or_fp_err(&p);
                 out.push((erel, emd.len(), digest));
             }
             _ => out.push((erel, 0, "broken".to_string())),
@@ -285,6 +303,8 @@ fn path_key(p: &Path) -> String {
 /// 모델 지문은 절대 경로·mtime·심볼릭 링크 대상 경로 문자열을 배제하고
 /// 상대 구조·바이트 길이·내용 SHA-256 만 반영한다 (#20, #26).
 /// 비UTF-8 `Path` 도 손실 변환(`to_string_lossy`) 없이 원시 바이트 인코딩(`path_key`)으로 처리한다.
+/// 읽기 실패 같은 I/O 오류는 `(경로, 오류 종류)` 기반 결정론적 격리 표식(`fp_err_tag`)으로
+/// 반영해 같은 상태에서는 호출마다 같은 지문·이름공간이 나온다(INV-06).
 fn model_fingerprint(model_path: &Path) -> String {
     let p = model_path;
     let pkey = path_key(p);
@@ -292,7 +312,7 @@ fn model_fingerprint(model_path: &Path) -> String {
         return format!("missing_model:{}", sha_full(&["missing_model", &pkey]));
     };
     if md.is_file() {
-        let digest = digest_or_unique_err(p);
+        let digest = digest_or_fp_err(p);
         return format!("f:{}:{digest}", md.len());
     }
     let mut entries = Vec::new();
@@ -407,7 +427,7 @@ pub fn try_namespaces_with_lib(
 /// 주의: `libkiwi_path` 해싱 실패 시 상수 센티널 대신 호출마다 고유한 격리 태그를 섞어 미지정(`None`) 및
 /// 타 실행 캐시와의 충돌(과소 무효화)을 막으므로, 읽기 실패 상태에서 반복 호출하면 격리 이름공간이
 /// 행/용량 정리 상한 전까지 누적된다. 실패를 즉시 오류로 처리하려면 [`try_namespaces_with_lib`] 또는
-/// [`Store::open_with_lib`]을 사용한다.
+/// [`Store::open_with_lib`]을 사용한다. 모델 지문 내부의 I/O 오류 표식은 결정론적이라 호출마다 달라지지 않는다.
 pub fn namespaces_with_lib(
     model_path: impl AsRef<Path>,
     libkiwi_path: Option<&Path>,
@@ -1753,11 +1773,16 @@ mod fix815_tests {
             "production change after #[cfg(test)] generic struct field must change normalized tokens"
         );
 
-        let err1 = digest_or_unique_err(&dir.join("missing_a.bin"));
-        let err2 = digest_or_unique_err(&dir.join("missing_b.bin"));
+        let err1 = digest_or_fp_err(&dir.join("missing_a.bin"));
+        let err2 = digest_or_fp_err(&dir.join("missing_b.bin"));
         assert_ne!(
             err1, err2,
             "distinct unreadable model files must not share identical io_err digest"
+        );
+        assert_eq!(
+            err1,
+            digest_or_fp_err(&dir.join("missing_a.bin")),
+            "model fingerprint error tags must be deterministic across calls (INV-06)"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

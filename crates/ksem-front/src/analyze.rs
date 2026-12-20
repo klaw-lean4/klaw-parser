@@ -1252,6 +1252,11 @@ fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) 
 /// `retry_long_clause_inner` 가 `retry_with_table`(`knorm`/`kterm`)로 넘길 수 있는 모든 파생 절 표면을
 /// 동일 분할 규칙(`INLINE_ITEM_MARK_RX`, `clauses_long`, `split_comma_chunks(..., 55)`, `depth <= 2`)으로
 /// 순회하며 `pred` 가 참인 표면이 하나라도 있으면 즉시 `true` 를 돌려준다 (`DeltaRuleFilter` 0-FN, #26).
+///
+/// 런타임 `retry_long_clause` 진입은 절 어절 수가 90을 넘을 때뿐이므로(`tooLong`/장문
+/// `unknownPredicate`), 어절 수 90 이하인 노드는 `pred` 확인 후 더 분할하지 않는다.
+/// 이 게이트로 일반 90어절 이하 절의 파생 표면 주사 비용을 없애고, 재귀 비용은
+/// 90어절 초과 장문(`depth <= 2`, `clauses_long`/`split_comma_chunks` 분할)에만 한정된다.
 pub(crate) fn any_long_retry_surface(
     cl: &str,
     depth: u8,
@@ -1263,6 +1268,10 @@ pub(crate) fn any_long_retry_surface(
     }
     if pred(cl) {
         return true;
+    }
+    // 런타임 장문 복구는 90어절 초과에서만 진입한다.
+    if cl.split_whitespace().count() <= 90 {
+        return false;
     }
     if depth > 2 {
         return false;
@@ -1283,13 +1292,11 @@ pub(crate) fn any_long_retry_surface(
             }
         }
     }
-    if cl.split_whitespace().nth(9).is_some() {
-        let parts = lexer::clauses_long(cl);
-        if parts.len() >= 2 {
-            for p in &parts {
-                if any_long_retry_surface(p, depth + 1, pred) {
-                    return true;
-                }
+    let parts = lexer::clauses_long(cl);
+    if parts.len() >= 2 {
+        for p in &parts {
+            if any_long_retry_surface(p, depth + 1, pred) {
+                return true;
             }
         }
     }
