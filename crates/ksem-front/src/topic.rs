@@ -385,6 +385,26 @@ fn topic_of(r: &V) -> Option<Topic> {
     })
 }
 
+/// `-에는` 이 `-에`+`-는` 으로 쪼개져 생긴 주어인가.
+/// 격자(`grammar::compute_tags`)는 `에는` 어절에 `DAT` 와 함께 `TOP` 읽기(`…에`)를 내고,
+/// 파서는 `다음에는`·`이후에는`·`후에는` 같은 시간 부사어를 `…에`+`는` 주제어로 읽어
+/// `subj="…에"` 인 IR을 하나 더 만든다. 원문에 `…에는` 어절이 있고 주어의 끝 어절이 그 `…에`
+/// 꼴이면 시간·대상 부사어가 주어 자리에 들어간 분절이라 주체가 빈 절로 본다.
+fn is_eneun_split_subject(ir: &V, text: &str) -> bool {
+    let subj = str_of(ir, "subj");
+    let words = split_ws(subj);
+    let Some(last) = words.last() else {
+        return false;
+    };
+    if !last.ends_with('에') {
+        return false;
+    }
+    let surface = format!("{last}는");
+    split_ws(text)
+        .iter()
+        .any(|w| w.trim_matches(['(', ')', '[', ']', ',', '.', ';']) == surface)
+}
+
 /// 주체가 비었고 행위자를 주체로 받을 수 있는 규범 절인가.
 fn accepts(r: &V, topic: &Topic) -> bool {
     let list = irs(r);
@@ -442,9 +462,10 @@ fn accepts(r: &V, topic: &Topic) -> bool {
         str_of(r, "mod"),
         "OBL" | "PERM" | "PERM_NEG" | "PROH" | "NOPOWER"
     ) && !list.is_empty()
-        && list
-            .iter()
-            .all(|ir| str_of(ir, "subj").is_empty() && !has_other_subject(ir))
+        && list.iter().all(|ir| {
+            (str_of(ir, "subj").is_empty() || is_eneun_split_subject(ir, &text))
+                && !has_other_subject(ir)
+        })
         && !becomes_target
         && !disposition_by_other
         && !text.starts_with("다만")
@@ -465,10 +486,12 @@ pub(crate) fn inherit(recs: &mut [V]) {
             carry = None;
             continue;
         }
-        if irs(r)
-            .iter()
-            .any(|ir| !str_of(ir, "subj").is_empty() || has_other_subject(ir))
-        {
+        let text = lex_refs(str_of(r, "text"), None).s;
+        let own = irs(r).iter().any(|ir| {
+            (!str_of(ir, "subj").is_empty() && !is_eneun_split_subject(ir, &text))
+                || has_other_subject(ir)
+        });
+        if own {
             // 이 절에 제 주어가 있으면 그 뒤로는 앞의 주제가 이어진다고 볼 수 없다.
             carry = topic_of(r);
             continue;
