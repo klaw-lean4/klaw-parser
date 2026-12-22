@@ -114,3 +114,12 @@ fn paren_between_connective_and_comma_stays_with_clause() {
     );
     assert!(out[1].get("parens").is_none());
 }
+
+/// 겹쳐 쓴 목록 번호(`라목(1)(나)3)`)는 괄호로 싼 번호만 짝이 된다.
+#[test]
+fn stacked_list_numbers_pair_only_their_own() {
+    let r = one("시장은 별표 1 제2호라목(1)(나)3)에 따른 시설(별표 2 제1호가목1)부터 3)까지의 시설은 제외한다)을 신고하여야 한다.");
+    let got = parens(r["text"].as_str().unwrap(), &r);
+    let want = [("other", "1"), ("other", "나"), ("exclude", "별표 2 제1호가목1)부터 3)까지의 시설은 제외한다")];
+    assert_eq!(got, want.map(|(k, t)| (k.to_string(), t.to_string())));
+}

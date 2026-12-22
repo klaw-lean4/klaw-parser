@@ -544,7 +544,7 @@ pub fn clauses_long(sent: &str) -> Vec<String> {
             start = pn;
             prev_cut = None;
             let wc2 = sent[start..end].split_whitespace().count();
-            if wc2 >= 10 && wc2 <= 80 {
+            if (10..=80).contains(&wc2) {
                 prev_cut = Some((end, next));
             }
         } else {

@@ -18,26 +18,108 @@ pub(crate) struct Bracket {
     pub children: Vec<usize>,
 }
 
-/// `1)`·`가)`·`나목2)` 처럼 목록 번호에 붙은 `)` 인가. 여는 괄호의 짝으로 보지 않는다.
-fn is_list_mark_close(head: &str) -> bool {
-    let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
-    let before = match head.len() - before.len() {
+/// `)` 의 갈래. 목록 번호(`1)`·`가)`)에 붙은 것은 여는 괄호의 짝이 아니다.
+#[derive(Clone, Copy, PartialEq)]
+enum Close {
+    /// 여는 괄호의 짝
+    Pair,
+    /// 목록 번호: 글머리, 마침표나 쌍점 뒤, `나목2)`
+    Mark,
+    /// 번호 꼴이지만 `(별표 1)` 처럼 짝일 수도 있음. 뒤에 남는 닫는 괄호를 보고 정한다.
+    Maybe,
+}
+
+const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
+
+/// `s` 의 `at` 에 있는 `)` 의 갈래.
+fn close_kind(s: &str, at: usize) -> Close {
+    let head = &s[..at];
+    let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let before = match digits {
         0 => match head.chars().next_back() {
-            Some(c) if "가나다라마바사아자차카타파하".contains(c) => &head[..head.len() - c.len_utf8()],
-            _ => return false,
+            Some(c) if MOK.contains(c) => &head[..head.len() - c.len_utf8()],
+            _ => return Close::Pair,
         },
-        1 | 2 => {
-            // 제3호나목2)
-            let mut it = before.chars().rev();
-            if it.next() == Some('목') && it.next().is_some_and(|c| ('가'..='허').contains(&c)) {
-                return true;
-            }
-            before
-        }
-        _ => return false,
+        1..=3 => &head[..head.len() - digits],
+        _ => return Close::Pair,
     };
+    // 제3호나목2)
+    let mut it = before.chars().rev();
+    if digits > 0 && it.next() == Some('목') && it.next().is_some_and(|c| MOK.contains(c)) {
+        return Close::Mark;
+    }
     let lead = before.trim_end_matches(is_space);
-    lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':']))
+    if lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':'])) {
+        return Close::Mark;
+    }
+    if lead.len() == before.len() && lead.ends_with('(') {
+        // `(1) 구청장` 은 목록일 수 있고, `라목(1)(나)`·`(1)의`·`(1)·(2)` 는 괄호로 싼 번호다.
+        let spaced = s[at + 1..].starts_with(is_space);
+        return if spaced { Close::Maybe } else { Close::Pair };
+    }
+    if lead.len() < before.len() || lead.ends_with(['[', ',', ';', '·', ')']) {
+        return Close::Maybe;
+    }
+    Close::Pair
+}
+
+/// `Maybe` 인 `)` 마다, 그 뒤에서 짝을 못 찾고 남는 진짜 닫는 괄호의 수를 센다(위치 순).
+/// 이 수가 지금 열린 괄호의 수보다 적지 않으면 그 `)` 가 없어도 짝이 다 맞으므로 목록 번호다.
+fn orphans_after(events: &[(bool, Close)]) -> Vec<usize> {
+    // inner[k]: k 부터 읽을 때 같은 깊이에서 처음 만나는 `)` 의 번호. 오른쪽부터 채워 한 번에 끝낸다.
+    let n = events.len();
+    let mut inner = vec![n; n + 1];
+    let mut orphans = vec![0usize; n + 1];
+    for k in (0..n).rev() {
+        let (open, kind) = events[k];
+        if !open {
+            inner[k] = k;
+            orphans[k] = orphans[k + 1] + usize::from(kind == Close::Pair);
+        } else if inner[k + 1] < n {
+            let next = inner[k + 1] + 1;
+            inner[k] = inner[next];
+            orphans[k] = orphans[next];
+        } else {
+            orphans[k] = orphans[k + 1];
+        }
+    }
+    (0..n).filter(|&k| !events[k].0 && events[k].1 == Close::Maybe).map(|k| orphans[k + 1]).collect()
+}
+
+/// 목록 번호에 붙은 `)` 의 위치들.
+fn list_mark_closes(s: &str) -> Vec<usize> {
+    let mut events: Vec<(bool, Close)> = Vec::new();
+    let mut at: Vec<usize> = Vec::new();
+    let mut marks = Vec::new();
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => events.push((true, Close::Pair)),
+            b')' => match close_kind(s, i) {
+                Close::Mark => {
+                    marks.push(i);
+                    continue;
+                }
+                kind => events.push((false, kind)),
+            },
+            _ => continue,
+        }
+        at.push(i);
+    }
+    if events.iter().any(|e| e.1 == Close::Maybe) {
+        let mut orphans = orphans_after(&events).into_iter();
+        let mut opened = 0usize;
+        for (&(open, kind), &i) in events.iter().zip(&at) {
+            if open {
+                opened += 1;
+            } else if kind == Close::Maybe && orphans.next().is_some_and(|o| opened > 0 && o >= opened) {
+                marks.push(i);
+            } else {
+                opened = opened.saturating_sub(1);
+            }
+        }
+        marks.sort_unstable();
+    }
+    marks
 }
 
 /// 짝이 맞는 `( )`·`[ ]`·`「 」`·`『 』` 을 닫힌 차례(안쪽이 바깥보다 먼저)로 돌려준다.
@@ -48,6 +130,7 @@ pub(crate) fn scan(s: &str) -> Vec<Bracket> {
     if !s.contains(['(', '[', '「', '『']) {
         return out;
     }
+    let marks = list_mark_closes(s);
     let mut stack: Vec<(char, usize, Vec<usize>)> = Vec::new();
     let mut opened = [0usize; 4];
     for (i, c) in s.char_indices() {
@@ -55,7 +138,7 @@ pub(crate) fn scan(s: &str) -> Vec<Bracket> {
             stack.push((c, i, Vec::new()));
             opened[k] += 1;
         } else if let Some(k) = PAIRS.iter().position(|p| p.1 == c) {
-            if opened[k] == 0 || (c == ')' && is_list_mark_close(&s[..i])) {
+            if opened[k] == 0 || (c == ')' && marks.binary_search(&i).is_ok()) {
                 continue;
             }
             let mut inner: Vec<usize> = Vec::new();

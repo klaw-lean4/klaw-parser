@@ -90,3 +90,41 @@ fn long_clause_split_skips_brackets() {
     let outside = format!("시장은 {pad}허가를 하며 군수는 신고를 하여야 한다");
     assert_eq!(clauses_long(&outside).len(), 2);
 }
+
+/// 괄호 안 목록이 어떤 꼴이어도 바깥 괄호는 마지막 `)` 에서 닫힌다(#52 리뷰).
+#[test]
+fn list_inside_paren_keeps_outer_pair() {
+    for inside in [
+        "1) 구청장을 포함한다. 2) 군수를 포함한다",
+        "가) 구청장을 포함한다. 나) 군수를 포함한다",
+        "다음 각 호의 자 1) 구청장을 포함한다. 2) 군수를 포함한다",
+        "다음과 같다. 100) 구청장을 포함한다. 101) 군수를 포함한다",
+        "다음의 자를 말한다: 1) 구청장, 2) 군수를 포함한다. 이하 같다",
+        "다음의 자를 말한다: 가) 구청장; 나) 군수(그 대리인을 포함한다. 이하 같다)를 포함한다. 이하 같다",
+    ] {
+        let text = format!("시장({inside})은 시설의 사용을 허가하여야 한다.");
+        assert_eq!(norms(&text), vec![t("OBL", "시장", "시설의 사용")], "입력: {text}");
+    }
+}
+
+/// 음성 대조: 번호로 끝나는 진짜 괄호는 거기서 닫히고, 그 뒤 문장은 그대로 나뉜다.
+#[test]
+fn paren_ending_with_number_still_closes() {
+    for s in [
+        "시장(별표 1)은 허가를 한다. 군수는 신고를 한다.",
+        "시장(1)은 허가를 한다. 군수(별지 2)는 신고를 한다.",
+        "시장(군수(별표 1)를 포함한다. 이하 같다)은 허가를 한다. 군수(가)는 신고를 한다.",
+        "시장(구청장을 포함한다. 거) 군수는 신고를 한다.",
+    ] {
+        assert_eq!(sentences(s).len(), 2, "입력: {s}");
+    }
+}
+
+/// 번호 꼴 괄호가 많아도 글 길이에 비례해 끝난다.
+#[test]
+fn many_list_marks_are_linear() {
+    let s = format!("시장({}군수를 포함한다)은 허가를 한다", "( 1) 가를 포함한다. ".repeat(40_000));
+    let t = std::time::Instant::now();
+    assert!(!sentences(&s).is_empty());
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+}
