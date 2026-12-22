@@ -460,7 +460,8 @@ fn extract_boundary_tokens(lexed: &str) -> Vec<&'static str> {
 }
 
 fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
-    let verb_ok = verb.is_empty() || py::is_match(&PRED_STEM_RX, verb);
+    // `복사할 수 있`, `충돌하지 아니하` 처럼 여러 어절인 서술어(#49)도 앞의 `또는` 과 묶는다.
+    let verb_ok = verb.is_empty() || verb.contains(' ') || py::is_match(&PRED_STEM_RX, verb);
     if !verb_ok || words.is_empty() {
         return (words, verb.to_string());
     }
