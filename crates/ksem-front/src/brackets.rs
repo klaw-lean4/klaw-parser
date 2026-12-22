@@ -43,10 +43,38 @@ impl Close {
 }
 
 const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
+const RANGE_HEADS: [&str; 6] = ["별표", "별지", "첨부", "붙임", "서식", "부록"];
+
+fn ends_with_range_sep(s: &str) -> bool {
+    s.ends_with("부터") || s.ends_with("내지")
+}
+
+fn is_repeated_range_lead(lead: &str) -> bool {
+    let no_je = lead.strip_suffix('제').map_or(lead, |p| p.trim_end_matches(is_space));
+    let stem = RANGE_HEADS
+        .iter()
+        .find_map(|h| no_je.strip_suffix(h))
+        .map(|p| p.trim_end_matches(is_space));
+    stem.is_some_and(ends_with_range_sep) || (no_je.len() < lead.len() && ends_with_range_sep(no_je))
+}
 
 /// `s` 의 `at` 에 있는 `)` 의 갈래.
 fn close_kind(s: &str, at: usize) -> Close {
     let head = &s[..at];
+    let after_t = s[at + 1..].trim_start_matches(is_space);
+    if let Some(h_ho) = head.strip_suffix('호') {
+        let d_ho = h_ho.len() - h_ho.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        if (1..=3).contains(&d_ho) {
+            let lead_ho = h_ho[..h_ho.len() - d_ho].trim_end_matches(is_space);
+            if after_t.starts_with("부터")
+                || after_t.starts_with("내지")
+                || ends_with_range_sep(lead_ho)
+                || (after_t.starts_with("까지") && is_repeated_range_lead(lead_ho))
+            {
+                return Close::Range;
+            }
+        }
+    }
     let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     let before = match digits {
         0 => match head.chars().next_back() {
@@ -67,17 +95,13 @@ fn close_kind(s: &str, at: usize) -> Close {
     // 세어 가르면 목록 번호가 그 수를 깎아 뒤의 진짜 괄호를 목록으로 오인한다(`1) … 서류(첨부 2)부터`).
     // 그래서 양쪽 다 `Range` 로 두고 뒤에 남는 닫는 괄호 수로 가린다. 괄호 안 범위
     // (`시장(별표1)부터 3)까지 … 포함한다)`)도 바깥 닫는 괄호가 남아 목록으로 갈린다.
-    let after = &s[at + 1..];
-    let after_t = after.trim_start_matches(is_space);
-    // 범위 조사(`부터`·`내지`)가 앞뒤(공백 허용)에 붙거나, 범위 끝에서 머리명사가 반복되는 꼴
-    // (`별표1)부터 별표3)까지`, `별표1) 부터 3) 까지`)도 `Range` 로 분류한다.
-    let repeated_range_end = after_t.starts_with("까지")
-        && ["별표", "별지"].iter().any(|h| lead.ends_with(h))
-        && (lead.contains("부터") || lead.contains("내지"));
+    // 범위 조사(`부터`·`내지`)가 앞뒤(공백 허용)에 붙거나, 바로 앞 범위 조사 뒤에 부속서 머리명사가
+    // 반복되는 꼴(`별표1)부터 별표3)까지`, `첨부1)부터 첨부3)까지`, `별표1)부터 별표3호)까지`)도 `Range` 로 분류한다.
+    // 절 전체 접두사가 아니라 머리명사 바로 앞 구간만 보므로 앞선 범위 뒤의 진짜 괄호(`(별표3)까지`)는 건드리지 않는다.
+    let repeated_range_end = after_t.starts_with("까지") && is_repeated_range_lead(lead);
     if after_t.starts_with("부터")
         || after_t.starts_with("내지")
-        || lead.ends_with("부터")
-        || lead.ends_with("내지")
+        || ends_with_range_sep(lead)
         || repeated_range_end
     {
         return Close::Range;
