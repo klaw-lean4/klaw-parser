@@ -34,6 +34,8 @@ fn contracted_forms_yield_zero_len_tokens_and_still_parse() {
         ("(신고를 하려는 자)", ("하", "VX"), "자"),
         ("의사라는 자", ("이", "VCP"), "자"),
         ("𠀀라는 자", ("이", "VCP"), "자"),
+        ("신고지 않은 자", ("하", "XSV"), "자"),
+        ("깨끗지 않은 물", ("하", "XSA"), "물"),
     ] {
         let toks = kw.tokenize(&format!("{body}에 관한 규정")).unwrap();
         assert!(

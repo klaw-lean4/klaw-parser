@@ -723,10 +723,15 @@ fn push_composed(dst: &mut String, s: &str) {
     }
 }
 
-/// 줄어든 말에서 원문 글자 없이(길이 0) 복원될 수 있는 태그: 용언·지정사(`V*`), 파생 접미사(`XSV`·`XSA`),
-/// 어미(`E*`), 조사(`J*`).
+/// 줄어든 말에서 원문 글자 없이(길이 0) 복원되는 태그. 국가 법령 5,643건의 본문 277만 줄에서 길이 0 으로
+/// 나온 것은 `이/VCP`(`자라`), `하/VX`(`하려는`), `하/VV`(`있다고`), `하/XSV`(`신고지`), `하/XSA`(`깨끗지`)와
+/// 잘린 글(`어떠`)의 `으/EF` 2건뿐이었다. 조사(`J*`)·어미(`E*`)는 정상 준말의 근거가 없고, 받으면 본문에 없는
+/// `의/JKG` 같은 표기가 단위가 되므로 거절한다.
 fn can_be_contracted(tag: &str) -> bool {
-    tag.starts_with(['V', 'E', 'J']) || tag.starts_with("XSV") || tag.starts_with("XSA")
+    matches!(
+        tag.split('-').next(),
+        Some("VCP" | "VX" | "VV" | "XSV" | "XSA")
+    )
 }
 
 /// kiwi 토큰이 본문을 덮는지 본다. 겹침은 Z_CODA 처럼 받침을 가른 토큰이 같은 자리를 다시 쓰는
@@ -738,9 +743,9 @@ fn can_be_contracted(tag: &str) -> bool {
 /// `_`, 결합 표시·변이 선택자)로, 캐시 단위 대조 `units_match_body` 가 거르는 글자와 같은 술어를
 /// 쓴다. 공백과 기호는 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
 ///
-/// 길이 0 토큰은 줄어든 말에서 복원된 문법 형태소(`하려는` ← `하려고 하는` 의 `하/VX`)일 때만 받는다(#44).
-/// 이런 토큰은 아무 글자도 덮지 않으므로, 글자가 정말 빠졌으면 아래 덮음 검사에서 걸린다. 명사처럼
-/// 줄어 없어질 수 없는 태그가 길이 0 이면 본문에 없는 표기가 단위가 되므로 오류다(#11).
+/// 길이 0 토큰은 줄어든 말에서 복원된 태그(`can_be_contracted`)일 때만 받는다(#44).
+/// 이런 토큰은 아무 글자도 덮지 않으므로, 글자가 정말 빠졌으면 아래 덮음 검사에서 걸린다. 명사·조사처럼
+/// 준말의 근거가 없는 태그가 길이 0 이면 본문에 없는 표기가 단위가 되므로 오류다(#11).
 fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Result<(), String> {
     let cs: Vec<char> = body.chars().collect();
     let blen = cs.len();
@@ -2878,6 +2883,20 @@ mod fix815_tests {
             tok("라", "EC", 1, 1),
         ];
         assert_eq!(check_token_layout(&copula, "자라"), Ok(()));
+        // 양성: `신고지` ← `신고하지`(XSV), `깨끗지` ← `깨끗하지`(XSA), `있다고` ← `있다고 하고`(VV)
+        for (stem, stem_tag, tag, ending, body) in [
+            ("신고", "NNG", "XSV", "지", "신고지"),
+            ("깨끗", "XR", "XSA", "지", "깨끗지"),
+            ("있다", "VA", "VV", "고", "있다고"),
+        ] {
+            let toks = [
+                tok(stem, stem_tag, 0, 2),
+                tok("하", tag, 2, 0),
+                tok(ending, "EC", 2, 1),
+            ];
+            assert_eq!(check_token_layout(&toks, body), Ok(()), "{tag}");
+            assert!(check_token_layout(&toks[..2], body).is_err(), "{tag} 뒤 소실");
+        }
 
         // 음성: 같은 열에서 글자를 가진 토큰이 하나라도 빠지거나 길이를 잃으면 오류다(#11).
         for i in [0, 1, 3, 4] {
@@ -2888,10 +2907,22 @@ mod fix815_tests {
             zeroed[i].3 = 0;
             assert!(check_token_layout(&zeroed, body).is_err(), "{i}번 길이 소실");
         }
-        // 음성: 본문을 모두 덮어도 줄어들 수 없는 태그의 길이 0 토큰은 본문에 없는 명사다.
-        for tag in ["NNG", "NNP", "SL", "SN", "XSN", "MM"] {
+        // 음성: 본문을 모두 덮어도 준말의 근거가 없는 태그의 길이 0 토큰은 본문에 없는 표기다.
+        for (form, tag) in [
+            ("승인", "NNG"),
+            ("승인", "NNP"),
+            ("a", "SL"),
+            ("1", "SN"),
+            ("들", "XSN"),
+            ("그", "MM"),
+            ("의", "JKG"),
+            ("를", "JKO"),
+            ("으", "EF"),
+            ("고", "EC"),
+            ("는", "ETM"),
+        ] {
             let mut phantom = good.clone();
-            phantom[2] = tok("승인", tag, 2, 0);
+            phantom[2] = tok(form, tag, 2, 0);
             assert!(check_token_layout(&phantom, body).is_err(), "{tag}");
         }
     }
