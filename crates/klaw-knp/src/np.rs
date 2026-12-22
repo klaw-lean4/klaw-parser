@@ -2925,6 +2925,23 @@ mod fix815_tests {
             phantom[2] = tok(form, tag, 2, 0);
             assert!(check_token_layout(&phantom, body).is_err(), "{tag}");
         }
+
+        // 캐시 정합성(#44): 길이 0 복원 토큰(`하/VX`)이 합쳐진 단위 열(`하려고하는`)은 원문 글자열(`하려는`)보다 길어
+        // 원문 글자 보존을 지키는 `units_match_body`(`rm` 형태소 캐시)에서는 거부되고, 문법 분석과 `rg` 문법 캐시(`readings_match_units`)는 정상 통과한다.
+        let restored_units = units_from_tokens(&good, body.chars().count(), &[], "Qref")
+            .expect("준말 복원 토큰 열의 단위 변환");
+        assert_eq!(
+            restored_units,
+            vec![(K::Vetm, "하려고하는".into()), (K::N, "자".into())]
+        );
+        assert!(
+            !units_match_body(&restored_units, body, 0, "Qref"),
+            "원문에 없는 복원 글자가 든 단위 열은 rm 원문 대조를 우회하지 않아야 함"
+        );
+        let gram_res = gram_only(&restored_units);
+        assert!(gram_res.ok);
+        assert_eq!(gram_res.heads, vec![vec!["자".to_string()]]);
+        assert!(readings_match_units(&restored_units, &gram_res.readings));
     }
 
     #[test]
