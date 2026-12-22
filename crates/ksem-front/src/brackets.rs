@@ -25,8 +25,16 @@ enum Close {
     Pair,
     /// 목록 번호: 글머리, 마침표나 쌍점 뒤, `나목2)`
     Mark,
-    /// 번호 꼴이지만 `(별표 1)` 처럼 짝일 수도 있음. 뒤에 남는 닫는 괄호를 보고 정한다.
-    Maybe,
+    /// 뒤에 공백이 오는 번호 꼴(`1) 구청장`, `, 2) 군수`). 뒤에 남는 닫는 괄호가 있으면 목록 번호다.
+    MaybeMark,
+    /// 뒤에 공백이 오지 않는 번호 꼴(`별표 2)은`, `3)까지의`). 기본은 닫는 짝이되 뒤에 남는 닫는 괄호가 더 있으면 인라인 번호다.
+    MaybeClose,
+}
+
+impl Close {
+    fn is_maybe(self) -> bool {
+        matches!(self, Close::MaybeMark | Close::MaybeClose)
+    }
 }
 
 const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
@@ -52,18 +60,18 @@ fn close_kind(s: &str, at: usize) -> Close {
     if lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':'])) {
         return Close::Mark;
     }
+    let spaced = s[at + 1..].starts_with(is_space);
     if lead.len() == before.len() && lead.ends_with('(') {
         // `(1) 구청장` 은 목록일 수 있고, `라목(1)(나)`·`(1)의`·`(1)·(2)` 는 괄호로 싼 번호다.
-        let spaced = s[at + 1..].starts_with(is_space);
-        return if spaced { Close::Maybe } else { Close::Pair };
+        return if spaced { Close::MaybeMark } else { Close::Pair };
     }
     if lead.len() < before.len() || lead.ends_with(['[', ',', ';', '·', ')']) {
-        return Close::Maybe;
+        return if spaced { Close::MaybeMark } else { Close::MaybeClose };
     }
     Close::Pair
 }
 
-/// `Maybe` 인 `)` 마다, 그 뒤에서 짝을 못 찾고 남는 진짜 닫는 괄호의 수를 센다(위치 순).
+/// `is_maybe` 인 `)` 마다, 그 뒤에서 짝을 못 찾고 남는 닫는 괄호(`Pair` 또는 `MaybeClose`)의 수를 센다(위치 순).
 /// 이 수가 지금 열린 괄호의 수보다 적지 않으면 그 `)` 가 없어도 짝이 다 맞으므로 목록 번호다.
 fn orphans_after(events: &[(bool, Close)]) -> Vec<usize> {
     // inner[k]: k 부터 읽을 때 같은 깊이에서 처음 만나는 `)` 의 번호. 오른쪽부터 채워 한 번에 끝낸다.
@@ -74,7 +82,7 @@ fn orphans_after(events: &[(bool, Close)]) -> Vec<usize> {
         let (open, kind) = events[k];
         if !open {
             inner[k] = k;
-            orphans[k] = orphans[k + 1] + usize::from(kind == Close::Pair);
+            orphans[k] = orphans[k + 1] + usize::from(matches!(kind, Close::Pair | Close::MaybeClose));
         } else if inner[k + 1] < n {
             let next = inner[k + 1] + 1;
             inner[k] = inner[next];
@@ -83,7 +91,7 @@ fn orphans_after(events: &[(bool, Close)]) -> Vec<usize> {
             orphans[k] = orphans[k + 1];
         }
     }
-    (0..n).filter(|&k| !events[k].0 && events[k].1 == Close::Maybe).map(|k| orphans[k + 1]).collect()
+    (0..n).filter(|&k| !events[k].0 && events[k].1.is_maybe()).map(|k| orphans[k + 1]).collect()
 }
 
 /// 목록 번호에 붙은 `)` 의 위치들.
@@ -105,13 +113,13 @@ fn list_mark_closes(s: &str) -> Vec<usize> {
         }
         at.push(i);
     }
-    if events.iter().any(|e| e.1 == Close::Maybe) {
+    if events.iter().any(|e| e.1.is_maybe()) {
         let mut orphans = orphans_after(&events).into_iter();
         let mut opened = 0usize;
         for (&(open, kind), &i) in events.iter().zip(&at) {
             if open {
                 opened += 1;
-            } else if kind == Close::Maybe && orphans.next().is_some_and(|o| opened > 0 && o >= opened) {
+            } else if kind.is_maybe() && orphans.next().is_some_and(|o| opened > 0 && o >= opened) {
                 marks.push(i);
             } else {
                 opened = opened.saturating_sub(1);
