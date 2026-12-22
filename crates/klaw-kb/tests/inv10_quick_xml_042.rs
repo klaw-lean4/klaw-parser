@@ -87,3 +87,34 @@ fn inv10_nested_xml_entities_preserve_adjacent_text_without_spurious_spaces() {
     </LstrmRltJoService>"#;
     assert!(parse_article_relations(invalid_art_rel, "lstrmRltJo", "기본값").is_err());
 }
+
+#[test]
+fn inv10_nested_xml_mixed_content_preserves_field_text() {
+    // 양성 대조: 필드 안에 자식 요소가 섞인 혼합 콘텐츠에서도 바깥 필드 텍스트가
+    // 유실되지 않고 문서 순서대로 이어진다 (부모/자식/깊은 중첩/같은 이름 중첩).
+    let parent_mixed = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>가<내부>나</내부>다</법령용어명><연계용어><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    let page = parse_term_relations(parent_mixed, "lstrmRlt", "기본값").expect("parent mixed");
+    assert_eq!(page.items[0].legal_term, "가나다");
+    assert_eq!(page.items[0].daily_term, "일상");
+
+    let child_mixed = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>법령</법령용어명><연계용어><일상용어명>가&amp;<내부>나</내부>다</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    let page = parse_term_relations(child_mixed, "lstrmRlt", "기본값").expect("child mixed");
+    assert_eq!(page.items[0].daily_term, "가&나다");
+
+    let deep_mixed = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>가<내부>나<심층>다</심층>라</내부>마</법령용어명><연계용어><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    let page = parse_term_relations(deep_mixed, "lstrmRlt", "기본값").expect("deep mixed");
+    assert_eq!(page.items[0].legal_term, "가나다라마");
+
+    let same_name = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>가<법령용어명>나</법령용어명>다</법령용어명><연계용어><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    let page = parse_term_relations(same_name, "lstrmRlt", "기본값").expect("same-name mixed");
+    assert_eq!(page.items[0].legal_term, "가나다");
+
+    let article_mixed = r#"<LstrmRltJoService><검색결과개수>1</검색결과개수><법령용어><법령용어명>용어</법령용어명><연계조문><법령명>법</법령명><조문번호>2</조문번호><조문내용>가<내부>나</내부>다</조문내용></연계조문></법령용어></LstrmRltJoService>"#;
+    let page =
+        parse_article_relations(article_mixed, "lstrmRltJo", "기본값").expect("article mixed");
+    assert_eq!(page.items[0].content, "가나다");
+
+    // 음성 대조: 자식 요소 안의 알 수 없는 엔티티는 부분 채택하지 않고 Err 반환.
+    let invalid = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>가<내부>&bogusEntity;</내부>다</법령용어명><연계용어><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    assert!(parse_term_relations(invalid, "lstrmRlt", "기본값").is_err());
+}

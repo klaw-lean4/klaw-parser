@@ -1599,8 +1599,8 @@ fn parse_nested_xml_children(
     let mut out = Vec::new();
     let mut parent_rec: Option<BTreeMap<String, String>> = None;
     let mut child_rec: Option<BTreeMap<String, String>> = None;
-    let mut cur_tag = String::new();
-    let mut cur_buf = String::new();
+    // 필드 태그 스택: 혼합 콘텐츠(필드 안 자식 요소)에서도 바깥 필드 버퍼를 잃지 않는다.
+    let mut field_stack: Vec<(String, String)> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1610,17 +1610,14 @@ fn parse_nested_xml_children(
                     let mut rec = BTreeMap::new();
                     collect_attrs(&e, &mut rec);
                     child_rec = Some(rec);
-                    cur_tag.clear();
-                    cur_buf.clear();
+                    field_stack.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     let mut rec = BTreeMap::new();
                     collect_attrs(&e, &mut rec);
                     parent_rec = Some(rec);
-                    cur_tag.clear();
-                    cur_buf.clear();
+                    field_stack.clear();
                 } else {
-                    cur_tag = name;
-                    cur_buf.clear();
+                    field_stack.push((name, String::new()));
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -1641,20 +1638,20 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::Text(e)) => {
-                if !cur_tag.is_empty() {
-                    cur_buf.push_str(e.as_ref());
+                if let Some((_, buf)) = field_stack.last_mut() {
+                    buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(e)) => {
-                if !cur_tag.is_empty() {
+                if let Some((_, buf)) = field_stack.last_mut() {
                     if let Ok(resolved) = resolve_xml_reference(e.as_ref()) {
-                        cur_buf.push_str(&resolved);
+                        buf.push_str(&resolved);
                     }
                 }
             }
             Ok(Event::CData(e)) => {
-                if !cur_tag.is_empty() {
-                    cur_buf.push_str(e.as_ref());
+                if let Some((_, buf)) = field_stack.last_mut() {
+                    buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::End(e)) => {
@@ -1665,20 +1662,28 @@ fn parse_nested_xml_children(
                             out.push((parent_rec.clone().unwrap_or_default(), ch));
                         }
                     }
+                    field_stack.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     parent_rec = None;
-                } else if !cur_tag.is_empty() && cur_tag == name {
-                    let val = cur_buf.trim();
-                    if !val.is_empty() {
-                        if let Some(ch) = &mut child_rec {
-                            insert_field(ch, &cur_tag, val);
-                        } else if let Some(pr) = &mut parent_rec {
-                            insert_field(pr, &cur_tag, val);
+                    field_stack.clear();
+                } else if field_stack.last().is_some_and(|(tag, _)| tag == &name) {
+                    let (tag, buf) = field_stack.pop().unwrap();
+                    // 같은 이름의 바깥 필드가 있으면 그 값의 일부이므로 따로 기록하지 않는다.
+                    if !field_stack.iter().any(|(outer, _)| outer == &tag) {
+                        let val = buf.trim();
+                        if !val.is_empty() {
+                            if let Some(ch) = &mut child_rec {
+                                insert_field(ch, &tag, val);
+                            } else if let Some(pr) = &mut parent_rec {
+                                insert_field(pr, &tag, val);
+                            }
                         }
                     }
+                    // 혼합 콘텐츠: 자식 요소 텍스트도 바깥 필드 값에 문서 순서대로 잇는다.
+                    if let Some((_, outer_buf)) = field_stack.last_mut() {
+                        outer_buf.push_str(&buf);
+                    }
                 }
-                cur_tag.clear();
-                cur_buf.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
