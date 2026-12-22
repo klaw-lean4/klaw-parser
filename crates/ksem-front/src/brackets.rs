@@ -43,19 +43,50 @@ impl Close {
 }
 
 const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
-const RANGE_HEADS: [&str; 6] = ["별표", "별지", "첨부", "붙임", "서식", "부록"];
+const RANGE_HEADS: [&str; 7] = ["별표", "별지", "첨부", "붙임", "서식", "부록", "별첨"];
 
 fn ends_with_range_sep(s: &str) -> bool {
     s.ends_with("부터") || s.ends_with("내지")
 }
 
+/// 범위 시작 조사(`부터`·`내지`) 뒤에 범위 끝(`까지`)이나 문장 경계가 끼지 않은 같은 절 구간이 있는지.
+/// 괄호가 닫히지 않은 채 남아 있으면 지금 괄호 안이므로 범위 시작으로 보지 않는다.
+fn has_range_anchor(p: &str) -> bool {
+    let Some(pos) = ["부터", "내지"].iter().filter_map(|s| p.rfind(s)).max() else {
+        return false;
+    };
+    let tail = &p[pos..];
+    if tail.contains("까지") || tail.contains(['.', '!', '?', '\n']) {
+        return false;
+    }
+    match tail.rfind('(') {
+        Some(open) => tail[open..].contains(')'),
+        None => true,
+    }
+}
+
+/// 반복 부속서 머리명사(`별표1)부터 같은 조 별표3)까지`)나 `제3)까지` 꼴의 범위 끝인지.
 fn is_repeated_range_lead(lead: &str) -> bool {
     let no_je = lead.strip_suffix('제').map_or(lead, |p| p.trim_end_matches(is_space));
     let stem = RANGE_HEADS
         .iter()
         .find_map(|h| no_je.strip_suffix(h))
         .map(|p| p.trim_end_matches(is_space));
-    stem.is_some_and(ends_with_range_sep) || (no_je.len() < lead.len() && ends_with_range_sep(no_je))
+    stem.is_some_and(|p| ends_with_range_sep(p) || has_range_anchor(p))
+        || (no_je.len() < lead.len() && ends_with_range_sep(no_je))
+}
+
+/// `head`(현재 `)` 앞까지)가 아직 닫히지 않은 `(` 안인지.
+fn wrapped_in_paren(head: &str) -> bool {
+    head.rfind('(').is_some_and(|open| !head[open + 1..].contains(')'))
+}
+
+/// `)` 가 괄호 안 부속서 참조(`(별표 2)`, `(별표 3)까지`, `(첨부 3)`, `(다음부터 제3)`)의 닫는 짝인지.
+/// 이런 `)` 는 뒤에 남는 고아 닫는 괄호가 있어도 목록 번호로 보지 않는다.
+fn wrapped_head_close(lead: &str) -> bool {
+    let t = lead.trim_end_matches(is_space);
+    let no_je = t.strip_suffix('제').map_or(t, |p| p.trim_end_matches(is_space));
+    no_je.len() < t.len() || RANGE_HEADS.iter().any(|h| no_je.ends_with(h))
 }
 
 /// `s` 의 `at` 에 있는 `)` 의 갈래.
@@ -64,7 +95,8 @@ fn close_kind(s: &str, at: usize) -> Close {
     let after_t = s[at + 1..].trim_start_matches(is_space);
     if let Some(h_ho) = head.strip_suffix('호') {
         let d_ho = h_ho.len() - h_ho.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        if (1..=3).contains(&d_ho) {
+        // 진짜 괄호 안의 `N호`(`(별지 제3호)부터`, `(별표 3호)내지`)는 괄호의 닫는 짝이다.
+        if (1..=3).contains(&d_ho) && !wrapped_in_paren(head) {
             let lead_ho = h_ho[..h_ho.len() - d_ho].trim_end_matches(is_space);
             if after_t.starts_with("부터")
                 || after_t.starts_with("내지")
@@ -90,6 +122,14 @@ fn close_kind(s: &str, at: usize) -> Close {
         return Close::Mark;
     }
     let lead = before.trim_end_matches(is_space);
+    // 괄호 안 부속서 참조 끝(`(별표 3)까지`, `(별표 2)은`)은 뒤에 고아 닫는 괄호가 있어도 그 괄호의 닫는 짝이다.
+    if !after_t.starts_with("부터")
+        && !after_t.starts_with("내지")
+        && wrapped_in_paren(head)
+        && wrapped_head_close(lead)
+    {
+        return Close::Pair;
+    }
     // 범위 표기의 양끝(`별표1)부터 3)까지`, `가)부터 다)까지`, `1)내지 3)`)과 범위 조사에
     // 붙은 진짜 괄호(`(첨부 2)부터`, `(1부터 3)까지`)는 겉모습이 같다. 앞에 열린 괄호 수를
     // 세어 가르면 목록 번호가 그 수를 깎아 뒤의 진짜 괄호를 목록으로 오인한다(`1) … 서류(첨부 2)부터`).

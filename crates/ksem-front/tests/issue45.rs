@@ -226,6 +226,18 @@ fn appendix_range_start_does_not_push_true_paren() {
         "별표1)부터 별표3호)까지",
         "별표1호)부터 별표3호)까지",
         "별지 제1호)부터 별지 제3호)까지",
+        // BLK-1: `부터`와 반복 머리명사 사이에 말·괄호가 끼어도 범위 끝으로 읽는다.
+        "별표1)부터 제2장 별표3)까지",
+        "별표1)부터 같은 조 별표3)까지",
+        "별표1)부터 같은 항 별표3)까지",
+        "별표1)부터 같은 조 별지3)까지",
+        "별표1)부터 같은 조 첨부3)까지",
+        // validNB-3: 머리명사 없는 `제N)까지`·`제N호)까지` 꼴.
+        "별표1)부터 제3)까지",
+        "별표1)부터 제3호)까지",
+        "별표1호)부터 제3호)까지",
+        // muse validNB-1: 부속서 머리명사 `별첨`.
+        "별첨1)부터 별첨3)까지",
     ] {
         let text = format!("시장(별표 2)은 {range}의 시설의 사용을 허가하여야 한다.");
         let (parens, subj, _) = parens_args(&text);
@@ -255,6 +267,59 @@ fn appendix_range_start_does_not_push_true_paren() {
         assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
         assert_eq!(subj, "시장", "입력: {text}");
     }
+    // BLK-1: `부터`가 앞 괄호의 닫는 짝에 붙은 범위도 뒤 반복 머리명사 범위 끝을 Range로 읽는다.
+    for text in [
+        "시장은 서류(별표 2)부터 제출하고 별표 3)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)부터 제출하고 별표3)까지 보관하여야 한다.",
+    ] {
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec!["별표 2".to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+    // BLK-1: 범위 사이에 다른 진짜 괄호가 끼어도 각 괄호를 그대로 지킨다.
+    {
+        let text = "시장(별표 2)은 별표1)부터(별표2) 별표3)까지의 시설의 사용을 허가하여야 한다.";
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec!["별표 2".to_string(), "별표2".to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+    // validNB-2: 머리명사와 숫자 사이에 공백이 있는 진짜 괄호 `(별표 3)까지`도 뒤 고아와 병합되지 않는다.
+    for (text, want_paren) in [
+        (
+            "시장은 별표1)부터 3)까지의 서류(별표 3)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "별표 3",
+        ),
+        (
+            "시장은 별표1)부터 3)까지의 서류(첨부 3)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "첨부 3",
+        ),
+        (
+            "시장은 이날부터 (별표 3)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "별표 3",
+        ),
+    ] {
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+    // muse validNB-1 과잉: 괄호 안 `부터`가 머리명사 앞에 있어도 `)`는 그 괄호의 닫는 짝이다.
+    for (text, want_paren) in [
+        (
+            "시장(시행일부터 첨부3)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "시행일부터 첨부3",
+        ),
+        (
+            "시장(다음부터 별표3호)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "다음부터 별표3호",
+        ),
+        (
+            "시장(다음부터 제3)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "다음부터 제3",
+        ),
+    ] {
+        let (parens, _, _) = parens_args(text);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
+    }
     for paren in ["(별표 2)부터", "(별표2)부터", "(별지 2)부터"] {
         let text = format!("시장은 서류{paren} 제출하여야 한다.");
         let (parens, subj, args) = parens_args(&text);
@@ -278,4 +343,70 @@ fn many_list_marks_are_linear() {
     let t = std::time::Instant::now();
     assert!(!sentences(&s).is_empty());
     assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+/// 음성 대조: 진짜 괄호 `(…N호)부터`는 `Range`가 아니라 그 괄호의 닫는 짝이다(#52 재검증 validNB-1).
+/// 뒤 고아 닫는 괄호가 있어도 `parens`가 병합되지 않고, 문장 경계도 유지된다.
+#[test]
+fn paren_ending_with_ho_before_range_stays_its_paren() {
+    for (text, want_paren) in [
+        (
+            "시장은 서류(별지 제3호)부터 제출하고 별표 4)은 보관하여야 한다.",
+            "별지 제3호",
+        ),
+        (
+            "시장은 서류(별표 3호)부터 제출하고 별표 4)은 보관하여야 한다.",
+            "별표 3호",
+        ),
+        (
+            "시장은 서류(제3호)부터 제출하고 별표 4)은 보관하여야 한다.",
+            "제3호",
+        ),
+        (
+            "시장은 서류(가목 3호)부터 제출하고 별표 4)은 보관하여야 한다.",
+            "가목 3호",
+        ),
+        (
+            "시장은 서류(별표 3호)내지 별표 4)은 보관하여야 한다.",
+            "별표 3호",
+        ),
+        (
+            "시장은 서류(별표 4호)은 보관하여야 한다. 군수는 별표 5)은 사용한다.",
+            "별표 4호",
+        ),
+        (
+            "시장(별표 2)은 별표1호)부터 별표3호)까지의 시설과 별표 4)은 사용을 허가하여야 한다.",
+            "별표 2",
+        ),
+    ] {
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+    // 두 문장은 마침표를 건너 병합되지 않는다(INV-02).
+    let two = "시장은 서류(별표 3호)부터 제출하여야 한다. 군수는 별표 4)은 보관하여야 한다.";
+    assert_eq!(sentences(two).len(), 2, "입력: {two}");
+    let (parens, subj, _) = parens_args(two);
+    assert_eq!(parens, vec!["별표 3호".to_string()], "입력: {two}");
+    assert_eq!(subj, "시장", "입력: {two}");
+}
+
+/// validNB-3: 머리명사 없는 `제N)까지`·`제N호)까지`도 괄호 안에서 범위 끝으로 읽는다.
+/// 괄호 안 범위의 `)`를 목록 번호로 오인하면 바깥 괄호가 일찍 닫혀 `parens`가 잘린다.
+#[test]
+fn je_range_end_inside_paren_keeps_outer_pair() {
+    for (text, want_paren) in [
+        (
+            "시장(별표1)부터 제3)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "별표1)부터 제3)까지의 시설을 포함한다",
+        ),
+        (
+            "시장(별표1)부터 제3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "별표1)부터 제3호)까지의 시설을 포함한다",
+        ),
+    ] {
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
 }
