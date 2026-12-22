@@ -693,7 +693,7 @@ mod combining_mark_table_tests {
     }
 }
 
-fn needs_token_cover(c: char) -> bool {
+pub(crate) fn needs_token_cover(c: char) -> bool {
     is_word_char(c)
         || c == '_'
         || matches!(c, '\u{2070}'..='\u{209F}' | '\u{2150}'..='\u{215F}' | '\u{2189}')
@@ -723,6 +723,12 @@ fn push_composed(dst: &mut String, s: &str) {
     }
 }
 
+/// 줄어든 말에서 원문 글자 없이(길이 0) 복원될 수 있는 태그: 용언·지정사(`V*`), 파생 접미사(`XSV`·`XSA`),
+/// 어미(`E*`), 조사(`J*`).
+fn can_be_contracted(tag: &str) -> bool {
+    tag.starts_with(['V', 'E', 'J']) || tag.starts_with("XSV") || tag.starts_with("XSA")
+}
+
 /// kiwi 토큰이 본문을 덮는지 본다. 겹침은 Z_CODA 처럼 받침을 가른 토큰이 같은 자리를 다시 쓰는
 /// 경우가 있어 허용하되, 시작 위치가 뒤로 가면(순서가 깨지면) 오류다. 본문의 글자 가운데 단위가
 /// 반드시 담아야 하는 글자가 어떤 토큰에도 덮이지 않으면 오류다(빠진 토큰이 조용히 단위 열에서
@@ -731,12 +737,16 @@ fn push_composed(dst: &mut String, s: &str) {
 /// 덮임을 요구하는 글자는 `needs_token_cover`(글자·십진 숫자·`·`·`ㆍ`, 위첨자·아래첨자·분수,
 /// `_`, 결합 표시·변이 선택자)로, 캐시 단위 대조 `units_match_body` 가 거르는 글자와 같은 술어를
 /// 쓴다. 공백과 기호는 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
+///
+/// 길이 0 토큰은 줄어든 말에서 복원된 문법 형태소(`하려는` ← `하려고 하는` 의 `하/VX`)일 때만 받는다(#44).
+/// 이런 토큰은 아무 글자도 덮지 않으므로, 글자가 정말 빠졌으면 아래 덮음 검사에서 걸린다. 명사처럼
+/// 줄어 없어질 수 없는 태그가 길이 0 이면 본문에 없는 표기가 단위가 되므로 오류다(#11).
 fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Result<(), String> {
     let cs: Vec<char> = body.chars().collect();
     let blen = cs.len();
     let mut covered = vec![false; blen];
     let mut prev_start: Option<usize> = None;
-    for (form, _tag, start, len) in toks {
+    for (form, tag, start, len) in toks {
         if *start >= blen {
             continue;
         }
@@ -751,8 +761,10 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
         if form.is_empty() {
             return Err(format!("kiwi 토큰의 표기가 비어 있습니다(시작 {start})"));
         }
-        if *len == 0 {
-            return Err(format!("kiwi 토큰의 길이가 0 입니다(시작 {start})"));
+        if *len == 0 && !can_be_contracted(tag) {
+            return Err(format!(
+                "kiwi 토큰의 길이가 0 입니다(시작 {start}, 태그 {tag})"
+            ));
         }
         for c in covered
             .iter_mut()
@@ -2846,6 +2858,42 @@ mod fix815_tests {
             "arena 노드 수가 너무 큽니다: {}",
             ar.nodes.len()
         );
+    }
+
+    #[test]
+    fn token_layout_accepts_contracted_zero_len_but_rejects_lost_letters() {
+        // 양성: `하려는` ← `하려고 하는`, `자라` ← `자이라` 의 복원 토큰(#44)
+        let body = "하려는 자";
+        let good = vec![
+            tok("하", "VV", 0, 1),
+            tok("려고", "EC", 1, 1),
+            tok("하", "VX", 2, 0),
+            tok("는", "ETM", 2, 1),
+            tok("자", "NNB", 4, 1),
+        ];
+        assert_eq!(check_token_layout(&good, body), Ok(()));
+        let copula = vec![
+            tok("자", "NNB", 0, 1),
+            tok("이", "VCP", 1, 0),
+            tok("라", "EC", 1, 1),
+        ];
+        assert_eq!(check_token_layout(&copula, "자라"), Ok(()));
+
+        // 음성: 같은 열에서 글자를 가진 토큰이 하나라도 빠지거나 길이를 잃으면 오류다(#11).
+        for i in [0, 1, 3, 4] {
+            let mut lost = good.clone();
+            lost.remove(i);
+            assert!(check_token_layout(&lost, body).is_err(), "{i}번 토큰 소실");
+            let mut zeroed = good.clone();
+            zeroed[i].3 = 0;
+            assert!(check_token_layout(&zeroed, body).is_err(), "{i}번 길이 소실");
+        }
+        // 음성: 본문을 모두 덮어도 줄어들 수 없는 태그의 길이 0 토큰은 본문에 없는 명사다.
+        for tag in ["NNG", "NNP", "SL", "SN", "XSN", "MM"] {
+            let mut phantom = good.clone();
+            phantom[2] = tok("승인", tag, 2, 0);
+            assert!(check_token_layout(&phantom, body).is_err(), "{tag}");
+        }
     }
 
     #[test]
