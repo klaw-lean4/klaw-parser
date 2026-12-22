@@ -397,10 +397,6 @@ impl Kiwi {
                     (self.res_close)(res);
                     return Err("kiwi_res_* 실패".into());
                 }
-                if l == 0 {
-                    (self.res_close)(res);
-                    return Err(format!("kiwi 토큰의 길이가 0 입니다(위치 {p})"));
-                }
                 let (p, l) = (p as usize, l as usize);
                 let max = cp_floor.len() - 1;
                 // 범위 밖 위치는 오류다. 예전에는 끝으로 clamp 해 길이 0 토큰을 만들었다.
@@ -437,12 +433,13 @@ impl Kiwi {
                     (self.res_close)(res);
                     return Err(format!("kiwi 토큰의 태그가 비었습니다(위치 {p})"));
                 }
-                let b = cp_floor[p];
-                let e = cp_ceil[p + l];
-                if e <= b {
-                    (self.res_close)(res);
-                    return Err(format!("kiwi 토큰의 코드 포인트 길이가 0 입니다(위치 {p})"));
-                }
+                let (b, e) = match cp_span(&cp_floor, &cp_ceil, p, l) {
+                    Ok(x) => x,
+                    Err(why) => {
+                        (self.res_close)(res);
+                        return Err(why);
+                    }
+                };
                 out.push(Token {
                     form,
                     tag,
@@ -451,9 +448,63 @@ impl Kiwi {
                 });
             }
             (self.res_close)(res);
+            check_zero_len_neighbors(&out, text)?;
             Ok(out)
         }
     }
+}
+
+/// UTF-16 위치·길이를 코드 포인트 구간(시작 내림, 끝 올림)으로 바꾼다.
+///
+/// UTF-16 길이가 0 인 토큰은 그대로 빈 구간이 된다(줄어든 말의 복원 토큰, #44). 다만 서로게이트 쌍
+/// 가운데를 가리키는 빈 토큰은 내림·올림이 갈려 글자 하나를 덮은 것처럼 보이므로 오류다.
+/// 길이가 있는데 코드 포인트 구간이 비면 위치 표가 깨진 것이므로 역시 오류다.
+fn cp_span(
+    cp_floor: &[usize],
+    cp_ceil: &[usize],
+    p: usize,
+    l: usize,
+) -> Result<(usize, usize), String> {
+    let (b, e) = (cp_floor[p], cp_ceil[p + l]);
+    if l == 0 && e != b {
+        return Err(format!(
+            "길이 0 인 kiwi 토큰이 서로게이트 쌍 가운데를 가리킵니다(위치 {p})"
+        ));
+    }
+    if l > 0 && e <= b {
+        return Err(format!("kiwi 토큰의 코드 포인트 길이가 0 입니다(위치 {p})"));
+    }
+    Ok((b, e))
+}
+
+/// 길이 0 토큰이 줄어든 말에서 복원된 것인지, 글자를 잃은 것인지 가른다(#44, #11).
+///
+/// `하려는`(← `하려고 하는`)의 `하/VX` 나 `자라`(← `자이라`)의 `이/VCP` 는 원문에 글자가 없어 길이가
+/// 0 이지만, 앞뒤 토큰이 원문을 빈틈없이 덮는다. 길이 0 토큰에서 양쪽으로 가장 가까운 덮인 글자까지
+/// 가는 사이에 단위가 담아야 하는 글자(`needs_token_cover`)가 남아 있으면 그 글자가 사라진 것이므로 오류다.
+fn check_zero_len_neighbors(toks: &[Token], text: &str) -> Result<(), String> {
+    if toks.iter().all(|t| t.len > 0) {
+        return Ok(());
+    }
+    let cs: Vec<char> = text.chars().collect();
+    let mut covered = vec![false; cs.len()];
+    for t in toks {
+        covered[t.start..t.start + t.len].fill(true);
+    }
+    for t in toks.iter().filter(|t| t.len == 0) {
+        let before = (0..t.start).rev().take_while(|&i| !covered[i]);
+        let after = (t.start..cs.len()).take_while(|&i| !covered[i]);
+        if let Some(i) = before
+            .chain(after)
+            .find(|&i| crate::np::needs_token_cover(cs[i]))
+        {
+            return Err(format!(
+                "kiwi 토큰의 길이가 0 인데 옆 글자({:?}, 위치 {i})를 덮는 토큰이 없습니다(위치 {})",
+                cs[i], t.start
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// kiwipiepy `getTagStr`: 규칙 활용 표시 "-R" 을 C API(`tagRToString`)와 조금 다르게 붙인다.
@@ -483,6 +534,62 @@ impl Drop for Kiwi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tok(form: &str, tag: &str, start: usize, len: usize) -> Token {
+        Token {
+            form: form.into(),
+            tag: tag.into(),
+            start,
+            len,
+        }
+    }
+
+    #[test]
+    fn zero_len_token_is_kept_only_when_neighbors_cover_the_text() {
+        // 양성: `하려는` ← `하려고 하는`. 원문에 없는 `하/VX` 만 길이 0 이고 나머지가 원문을 덮는다(#44).
+        let ok = [
+            tok("하", "VV", 0, 1),
+            tok("려고", "EC", 1, 1),
+            tok("하", "VX", 2, 0),
+            tok("는", "ETM", 2, 1),
+        ];
+        assert_eq!(check_zero_len_neighbors(&ok, "하려는"), Ok(()));
+        // 양성: 공백·기호만 비어 있는 자리는 잃은 글자가 없다(`에 든`, `"라`).
+        let gap = [
+            tok("에", "JKB", 0, 1),
+            tok("이", "VCP", 2, 0),
+            tok("든", "EC", 2, 1),
+        ];
+        assert_eq!(check_zero_len_neighbors(&gap, "에 든"), Ok(()));
+        assert_eq!(check_zero_len_neighbors(&gap, "에\"든"), Ok(()));
+
+        // 음성: 길이 0 토큰의 뒤·앞 글자나 토큰 자신의 글자를 아무도 덮지 않으면 오류다(#11).
+        let lost_after = [tok("하", "VV", 0, 1), tok("려는", "ETM", 1, 0)];
+        assert!(check_zero_len_neighbors(&lost_after, "하려는").is_err());
+        let lost_before = [
+            tok("하", "VV", 0, 1),
+            tok("하", "VX", 2, 0),
+            tok("는", "ETM", 2, 1),
+        ];
+        assert!(check_zero_len_neighbors(&lost_before, "하려는").is_err());
+        assert!(check_zero_len_neighbors(&[tok("가", "NNG", 0, 0)], "가").is_err());
+        // 음성: 공백 건너 있는 글자와 단위가 담아야 하는 기호(`²`)도 놓치지 않는다.
+        assert!(check_zero_len_neighbors(&gap[..2], "에 든").is_err());
+        assert!(check_zero_len_neighbors(&gap, "에²든").is_err());
+    }
+
+    #[test]
+    fn cp_span_keeps_empty_spans_but_rejects_split_surrogates() {
+        // "𠀀가": UTF-16 위치 0·1 이 한 글자다.
+        let (floor, ceil) = ([0, 0, 1, 2], [0, 1, 1, 2]);
+        assert_eq!(cp_span(&floor, &ceil, 0, 2), Ok((0, 1)));
+        assert_eq!(cp_span(&floor, &ceil, 2, 1), Ok((1, 2)));
+        assert_eq!(cp_span(&floor, &ceil, 2, 0), Ok((1, 1)));
+        assert_eq!(cp_span(&floor, &ceil, 3, 0), Ok((2, 2)));
+        assert!(cp_span(&floor, &ceil, 1, 0).is_err());
+        // 깨진 위치 표: 길이가 있는데 구간이 빈다.
+        assert!(cp_span(&[1, 1], &[1, 1], 0, 1).is_err());
+    }
 
     #[test]
     fn inv10_loaded_library_path_from_sym_resolves_real_mapped_binary_and_rejects_null() {
