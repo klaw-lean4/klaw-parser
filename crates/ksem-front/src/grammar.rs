@@ -446,6 +446,11 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
             if suf == "은" && stem_b == 0 {
                 return one("ADNW", w);
             }
+            // '누구든지'는 '모든 사람'을 뜻하는 주제어다. '또는'(CONJNO) 읽기를 함께 내면 뒤 명사와 묶는 쪽이
+            // 더 싸서 주체가 사라진다. 나열('사람이든지 법인이든지')에는 두 읽기가 다 필요하다 (#43).
+            if suf == "든지" && stem == "누구" {
+                return one("TOP", stem);
+            }
             if suf == "이든지" || suf == "든지" {
                 return vec![("CONJNO", stem.to_string()), ("TOP", stem.to_string())];
             }
@@ -867,7 +872,7 @@ mod tests {
                     return one("ADNW", w);
                 }
                 out.insert((tag, stem.to_string()));
-                if suf == "이든지" || suf == "든지" {
+                if (suf == "이든지" || suf == "든지") && w != "누구든지" {
                     out.insert(("CONJNO", stem.to_string()));
                 }
                 if compound_top_alt(suf) {
@@ -1037,10 +1042,10 @@ mod tests {
             compute_tags("사람이든지"),
             vec![("CONJNO", "사람".to_string()), ("TOP", "사람".to_string())]
         );
-        assert_eq!(
-            compute_tags("누구든지"),
-            vec![("CONJNO", "누구".to_string()), ("TOP", "누구".to_string())]
-        );
+        // '누구든지'는 나열이 아니라 주제어이므로 TOP 하나만 낸다. #5 는 CONJNO 도 정답으로 고정했으나,
+        // 그러면 뒤 명사와 '또는'으로 묶여 규범의 주체가 사라진다 (#43).
+        assert_eq!(compute_tags("누구든지"), vec![("TOP", "누구".to_string())]);
+        assert_eq!(compute_tags("누구든지"), compute_tags_regex_ref("누구든지"));
         // 음성 대조: 어절 자체가 '이든지', '거나', 또는 빈 문자열이어도 패닉/오분류 없이 처리되고 레퍼런스와 일치한다.
         assert_eq!(compute_tags("하든지"), vec![("CONVW", "하든지".to_string())]);
         assert_eq!(compute_tags("이든지"), vec![("CONVW", "이든지".to_string())]);
