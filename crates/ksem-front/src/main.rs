@@ -798,6 +798,7 @@ mod cache_sig_tests {
             "pytables.rs",
             "grammar.rs",
             "analyze.rs",
+            "topic.rs",
             "eval.rs",
             "sentence_ir.rs",
             "prov.rs",
@@ -891,6 +892,30 @@ mod cache_sig_tests {
         assert_ne!(
             after_ws.3, after_brackets.3,
             "brackets.rs edit must invalidate eval_ir"
+        );
+
+        // 양성·음성 4 (#54): topic.rs 변경 시 eval_ir 만 회전하고 lex_pred·tagger·earley_cfg 는 불변
+        std::fs::write(
+            front.join("src/topic.rs"),
+            "pub fn m() -> usize { 4754 }\n",
+        )
+        .unwrap();
+        let after_topic = calc(&front);
+        assert_eq!(
+            after_brackets.0, after_topic.0,
+            "topic.rs edit must preserve lex_pred"
+        );
+        assert_eq!(
+            after_brackets.1, after_topic.1,
+            "topic.rs edit must preserve tagger"
+        );
+        assert_eq!(
+            after_brackets.2, after_topic.2,
+            "topic.rs edit must preserve earley_cfg"
+        );
+        assert_ne!(
+            after_brackets.3, after_topic.3,
+            "topic.rs edit must invalidate eval_ir"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
