@@ -684,7 +684,7 @@ mod combining_mark_table_tests {
                 hasher.update(cp.to_le_bytes());
             }
         }
-        let digest = format!("{:x}", hasher.finalize());
+        let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(count, 2501);
         assert_eq!(
             digest,
