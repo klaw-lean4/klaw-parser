@@ -223,6 +223,7 @@ pub fn mod_code(mode: &str) -> u8 {
         "DECL" => 23,
         "ITEM" => 24,
         "LEADIN" => 25,
+        "PERM_NEG" => 26,
         _ => 31,
     }
 }

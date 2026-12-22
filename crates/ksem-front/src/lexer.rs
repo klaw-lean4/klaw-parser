@@ -628,7 +628,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("deem", r"(?P<v>)(?:으로|로)\s*(?:본다|봅니다)$".into(), "DEEM"),
         ("presume", r"(?P<v>)(?:으로|로)?\s*추정(?:한다|합니다)$".into(), "PRESUME"),
         ("penalty", r"(?P<v>)에\s*처(?:한다|합니다)$".into(), "PENALTY"),
-        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
+        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:(?:감경|면제)하거나\s*(?:이를\s*)?|(?:감경|면제)\s*또는\s*)?(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
         ("fine", r"(?P<v>)과태료를\s*부과(?:한다|합니다|·징수(?:한다|합니다))$".into(), "SANCTION"),
         ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*(?:아니|안)\s*(?:된다|됩니다)$"), "PROH"),
         ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*(?:못한다|못합니다)$"), "PROH"),
@@ -668,6 +668,52 @@ pub struct Pred {
     pub pre: String,
     pub verb: String,
     pub deleg: Option<String>,
+    /// 남이 하게 하는 꼴(`…하게/하도록 하여야 한다`). `verb` 는 시킨 행위다(#49).
+    pub caus: bool,
+}
+
+/// `감경`·`면제` 의 목적어가 형벌인가(`형을 감경할 수 있다`). 수수료·시험·의무 등의 감면은 벌칙이 아니다(#49).
+static PENAL_OBJ_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
+    r"(?:(?:^|\s)형|(?:벌금|징역|금고|자유|재산|사|본|부가)형|벌금|징역|금고|구류|과료|처벌|형벌|형의\s*집행)$",
+    r"|(?:(?:^|\s)형[을의]|벌금|징역|금고|처벌).*\s(?:이|(?:그|형의)\s*(?:일부|전부|집행))$")));
+
+/// `취소하지 아니할 수 있다` 의 `취소하지`.
+static NEG_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|\s)(?P<v>\S+)지(?:는|도)?$"));
+
+/// `조사하게 할`, `참여할 수 있도록 하여야`, `출입하지 못하게 할` 에서 시킨 행위.
+static CAUS_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:^|\s)(?P<v>\S+지\s+(?:못하|아니하|않)|\S+\s+수\s+(?:있|없)|\S+?)(?P<e>게|도록)$")
+});
+
+/// `공정하게 하여야 한다` 처럼 `-게` 가 하는 모양을 꾸미는 말일 수 있는 형용사 어간. 시키는 꼴로 보지 않는다.
+const MANNER_STEMS: &[&str] = &[
+    "공정하", "공평하", "신속하", "명확하", "정확하", "명료하", "명백하", "뚜렷하", "투명하", "성실하", "원활하", "적정하", "적절하",
+    "적합하", "안전하", "충분하", "철저하", "청결하", "상세하", "동일하", "균일하", "단일하", "편리하", "불리하", "유리하", "곤란하",
+    "용이하", "간소하", "간결하", "간이하", "단정하", "온화하", "엄숙하", "신중하", "확실하", "견고하", "부실하", "급하", "문란하",
+    "위태롭", "자유롭", "쉽", "어렵", "다르", "같", "맞", "높", "낮", "좁", "넓", "크", "작", "가깝", "가볍", "무겁", "둥글",
+];
+
+/// 서술어 앞의 `…지 아니할`, `…하게 할` 을 서술어로 되돌린다(#49).
+fn absorb_aux(p: &mut Pred) {
+    if p.mode == "PERM" && matches!(p.verb.as_str(), "아니" | "않") {
+        if let Some((at, v)) = py::search(&NEG_STEM_RX, &p.pre).map(|m| (m.get(0).unwrap().start(), m["v"].to_string())) {
+            p.pre = strip(&p.pre[..at]).to_string();
+            p.verb = v;
+            p.mode = "PERM_NEG";
+        }
+    }
+    if matches!(p.mode, "OBL" | "PERM" | "PERM_NEG" | "PROH" | "NOPOWER") && matches!(p.verb.as_str(), "" | "하") {
+        let Some(m) = py::search(&CAUS_RX, &p.pre) else { return };
+        let (at, v, ge) = (m.get(0).unwrap().start(), m["v"].to_string(), &m["e"] == "게");
+        // 시장에게 할 수 있다
+        let manner = |v: &str| v.ends_with('에') || MANNER_STEMS.contains(&v.rsplit('·').next().unwrap_or(v));
+        if ge && manner(&v) {
+            return;
+        }
+        p.pre = strip(&p.pre[..at]).to_string();
+        p.verb = v;
+        p.caus = true;
+    }
 }
 
 /// `_PRED_JOSA_RESTORE_RX.match(c, pos)`: `\s*(을|를|으로|로|에)(?=\s)`.
@@ -716,6 +762,9 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
     for r in PRED_RX.iter() {
         let Some(m) = py::search(&r.rx, c) else { continue };
         let st = m.get(0).unwrap().start();
+        if r.name == "penalty2" && !m[0].contains("병과") && !py::is_match(&PENAL_OBJ_RX, strip(&c[..st])) {
+            continue;
+        }
         let mut pre = c[..st].to_string();
         if let Some(j) = josa_restore(c, st) {
             if !pre.is_empty() && !pre.ends_with(' ') {
@@ -728,7 +777,9 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
         if r.name == "def" {
             pre = c[..m.get(0).unwrap().end()].to_string();
         }
-        return Some(Pred { rule: r.name, mode: r.mode, pre: strip(&pre).to_string(), verb, deleg });
+        let mut p = Pred { rule: r.name, mode: r.mode, pre: strip(&pre).to_string(), verb, deleg, caus: false };
+        absorb_aux(&mut p);
+        return Some(p);
     }
     None
 }

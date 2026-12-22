@@ -113,13 +113,18 @@ struct Ir {
     deleg: Option<String>,
     n: usize,
     cost: i64,
+    caus: bool,
 }
 
 impl Ir {
     fn to_v(&self) -> V {
-        dict! {"mod" => V::s(&self.mode), "subj" => V::opt_s(&self.subj), "obj" => V::opt_s(&self.obj), "verb" => V::s(&self.verb),
+        let mut d = dict! {"mod" => V::s(&self.mode), "subj" => V::opt_s(&self.subj), "obj" => V::opt_s(&self.obj), "verb" => V::s(&self.verb),
             "conds" => V::strs(&self.conds), "excs" => V::strs(&self.excs), "args" => V::strs(&self.args),
-            "deleg" => V::opt_s(&self.deleg), "n" => V::i(self.n as i64), "cost" => V::i(self.cost)}
+            "deleg" => V::opt_s(&self.deleg), "n" => V::i(self.n as i64), "cost" => V::i(self.cost)};
+        if self.caus {
+            d.set("caus", V::Bool(true));
+        }
+        d
     }
 }
 
@@ -127,7 +132,7 @@ impl Ir {
 fn ir_from_elems(st: &mut Store, k: &Kw, elems: Vid, mode: &str, verb: &str, deleg: &Option<String>) -> Ir {
     let es = st.elems(elems).expect("Elems 는 튜플").to_vec();
     let mut ir = Ir { mode: mode.into(), subj: None, obj: None, verb: verb.into(), conds: vec![], excs: vec![], args: vec![],
-        deleg: deleg.clone(), n: es.len(), cost: 0 };
+        deleg: deleg.clone(), n: es.len(), cost: 0, caus: false };
     for e in es {
         let kv = st.elems(e).expect("요소는 (꼬리표, 값)").to_vec();
         assert_eq!(kv.len(), 2, "요소는 (꼬리표, 값)");
@@ -738,6 +743,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
     let mut seen = HashSet::new();
     for CV { cost, vid } in vals {
         let mut ir = ir_from_elems(st, k, vid, p.mode, &verb, &p.deleg);
+        ir.caus = p.caus;
         let trunc_subj_penalty = if ir
             .subj
             .as_deref()
