@@ -224,6 +224,9 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 IMAGE_DIGEST_RE = re.compile(r"^[A-Za-z0-9_./:-]+@sha256:(?!0{64}$)[0-9a-f]{64}$")
 AUTOMERGE_RE = re.compile(r"auto[-_\s]?merge", re.IGNORECASE)
 
+ALLOWED_CHECKOUT_WITH_KEYS = {
+    "persist-credentials",
+}
 ALLOWED_DEP_ENTRY_KEYS = {
     "directory",
     "target-branch",
@@ -280,11 +283,93 @@ def strip_yaml_comment(line: str) -> str:
         prev_ws = ch.isspace()
     return line
 
-def unquote_scalar(val: str) -> str:
+YAML_SINGLE_CHAR_ESCAPES = {
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+def decode_yaml_scalar(val: str) -> tuple[str, str | None]:
     t = val.strip()
-    if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
-        return t[1:-1].strip()
-    return t
+    if not t:
+        return "", None
+    if t[0] == '"':
+        out: list[str] = []
+        i = 1
+        closed = False
+        while i < len(t):
+            ch = t[i]
+            if ch == '"':
+                if i != len(t) - 1:
+                    return t, "trailing characters after closing double quote"
+                closed = True
+                break
+            if ch == "\\":
+                if i + 1 >= len(t):
+                    return t, "dangling backslash in double-quoted scalar"
+                esc = t[i + 1]
+                if esc in YAML_SINGLE_CHAR_ESCAPES:
+                    out.append(YAML_SINGLE_CHAR_ESCAPES[esc])
+                    i += 2
+                    continue
+                if esc in ("x", "u", "U"):
+                    width = 2 if esc == "x" else (4 if esc == "u" else 8)
+                    hex_part = t[i + 2 : i + 2 + width]
+                    if len(hex_part) != width or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        return t, f"invalid \\{esc} hex escape `{hex_part}`"
+                    cp = int(hex_part, 16)
+                    if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                        return t, f"invalid Unicode code point U+{cp:04X}"
+                    out.append(chr(cp))
+                    i += 2 + width
+                    continue
+                return t, f"unsupported YAML escape `\\{esc}`"
+            out.append(ch)
+            i += 1
+        if not closed:
+            return t, "unclosed double-quoted scalar"
+        return "".join(out).strip(), None
+    if t[0] == "'":
+        out_sq: list[str] = []
+        i = 1
+        closed = False
+        while i < len(t):
+            if t[i] == "'":
+                if i + 1 < len(t) and t[i + 1] == "'":
+                    out_sq.append("'")
+                    i += 2
+                    continue
+                if i != len(t) - 1:
+                    return t, "trailing characters after closing single quote"
+                closed = True
+                break
+            out_sq.append(t[i])
+            i += 1
+        if not closed:
+            return t, "unclosed single-quoted scalar"
+        return "".join(out_sq).strip(), None
+    return t, None
+
+def unquote_scalar(val: str) -> str:
+    decoded, qerr = decode_yaml_scalar(val)
+    if qerr is not None:
+        return f"\x00MALFORMED_SCALAR:{val.strip()}"
+    return decoded
 
 def has_unquoted_chars(line: str, chars: str) -> bool:
     quote = None
@@ -345,6 +430,64 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
     active_service = None  # (svc_indent, lineno, svc_name, [saw_image])
     pending_uses = None  # (indent, lineno)
     block_scalar_indent = None
+    steps_indent = None
+    step_dash_indent = None
+    cur_step = None
+
+    def finalize_step() -> None:
+        nonlocal cur_step
+        if cur_step is None:
+            return
+        st = cur_step
+        cur_step = None
+        if not st["is_checkout"]:
+            return
+        cline = st["checkout_lineno"] or st["lineno"]
+        for err_msg in st["errs"]:
+            errs.append(err_msg)
+        if not st["saw_with"]:
+            errs.append(
+                f"{name}:{cline}: actions/checkout missing required `with: persist-credentials: false` (INV-08)"
+            )
+            return
+        if not st["with_entries"]:
+            errs.append(
+                f"{name}:{st['with_lineno']}: actions/checkout `with:` block must not be empty (INV-08)"
+            )
+            return
+        seen_wkeys: set[str] = set()
+        for wline, wk, raw_wv, wkind in st["with_entries"]:
+            if wkind != "kv":
+                errs.append(
+                    f"{name}:{wline}: actions/checkout malformed `with:` entry `{raw_wv}` ({wkind}; INV-08)"
+                )
+                continue
+            if wk not in ALLOWED_CHECKOUT_WITH_KEYS:
+                errs.append(
+                    f"{name}:{wline}: actions/checkout disallowed `with.{wk}` "
+                    "(only `persist-credentials: false` is permitted; `ref`/`repository`/`token` overrides are forbidden; INV-08)"
+                )
+                continue
+            if wk in seen_wkeys:
+                errs.append(f"{name}:{wline}: actions/checkout duplicate `with.{wk}` (INV-08)")
+                continue
+            seen_wkeys.add(wk)
+            wv, werr = decode_yaml_scalar(raw_wv)
+            if (
+                werr is not None
+                or not raw_wv
+                or raw_wv[0] in ("|", ">", "&", "*", "!")
+                or "${{" in wv
+                or wv.lower() != "false"
+            ):
+                errs.append(
+                    f"{name}:{wline}: actions/checkout `with.persist-credentials` must be literal `false` "
+                    f"(got `{raw_wv}`; INV-08)"
+                )
+        if "persist-credentials" not in seen_wkeys:
+            errs.append(
+                f"{name}:{st['with_lineno']}: actions/checkout missing required `with.persist-credentials: false` (INV-08)"
+            )
 
     def check_image_digest(lineno: int, raw_img: str, ctx: str) -> None:
         img = unquote_scalar(raw_img)
@@ -357,8 +500,8 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
     def check_uses_target(lineno: int, raw_target: str) -> None:
         nonlocal uses_n
         uses_n += 1
-        target = unquote_scalar(raw_target)
-        if not target or target[0] in ("|", ">", "&", "*", "!"):
+        target, qerr = decode_yaml_scalar(raw_target)
+        if qerr is not None or not target or target[0] in ("|", ">", "&", "*", "!"):
             errs.append(f"{name}:{lineno}: invalid or block-scalar uses target `{raw_target}`")
             return
         if target.startswith("docker://"):
@@ -368,6 +511,13 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
             errs.append(f"{name}:{lineno}: uses without @ref: {target}")
             return
         act, ref = target.rsplit("@", 1)
+        act_norm = act.strip().lower()
+        if act_norm == "actions/checkout" or act_norm.startswith("actions/checkout/"):
+            if cur_step is None:
+                errs.append(f"{name}:{lineno}: actions/checkout outside `steps:` sequence is forbidden (INV-08)")
+            else:
+                cur_step["is_checkout"] = True
+                cur_step["checkout_lineno"] = lineno
         if "/" not in act or act.startswith("./") or not HEX40.match(ref) or ref == "0" * 40:
             errs.append(f"{name}:{lineno}: unpinned action ref `{ref}`")
 
@@ -410,6 +560,40 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
                 errs.append(f"{name}:{services_block[1]}: empty `services:` block is forbidden")
             services_block = None
 
+        is_dash_item = trimmed == "-" or trimmed.startswith("- ")
+        if cur_step is not None and cur_step["with_indent"] is not None and leading <= cur_step["with_indent"]:
+            cur_step["with_indent"] = None
+        if steps_indent is not None:
+            if leading < steps_indent or (leading == steps_indent and not is_dash_item):
+                finalize_step()
+                steps_indent = None
+                step_dash_indent = None
+            elif is_dash_item and (cur_step is None or cur_step["with_indent"] is None):
+                if step_dash_indent is None:
+                    step_dash_indent = leading
+                if leading != step_dash_indent:
+                    errs.append(
+                        f"{name}:{lineno}: inconsistent step list indentation (expected {step_dash_indent}, got {leading})"
+                    )
+                finalize_step()
+                after_dash = trimmed[1:]
+                ws_dash = len(after_dash) - len(after_dash.lstrip(" "))
+                init_map_indent = (leading + 1 + ws_dash) if (trimmed != "-" and ws_dash > 0) else None
+                cur_step = {
+                    "lineno": lineno,
+                    "map_indent": init_map_indent,
+                    "is_checkout": False,
+                    "checkout_lineno": None,
+                    "saw_with": False,
+                    "with_indent": None,
+                    "with_child_indent": None,
+                    "with_lineno": None,
+                    "with_entries": [],
+                    "errs": [],
+                }
+                if trimmed == "-":
+                    continue
+
         if perm_block is not None:
             pkv = split_yaml_kv(trimmed)
             if pkv is None:
@@ -443,6 +627,37 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
         is_perm_flow = kv is not None and kv[0] == "permissions" and kv[1].startswith("{")
         if has_unquoted_brace(cand) and not is_perm_flow:
             errs.append(f"{name}:{lineno}: YAML flow mapping forbidden: `{cand}`")
+            continue
+
+        if cur_step is not None and cur_step["map_indent"] is None:
+            if leading <= (step_dash_indent if step_dash_indent is not None else 0):
+                cur_step["errs"].append(f"{name}:{lineno}: malformed step body indentation")
+            else:
+                cur_step["map_indent"] = key_indent
+
+        if cur_step is not None and cur_step["with_indent"] is not None and leading > cur_step["with_indent"]:
+            if cur_step["with_child_indent"] is None:
+                cur_step["with_child_indent"] = leading
+            elif leading != cur_step["with_child_indent"]:
+                cur_step["with_entries"].append((lineno, "", trimmed, "inconsistent_indent"))
+                continue
+            if is_dash_item or kv is None:
+                cur_step["with_entries"].append((lineno, "", trimmed, "non_kv"))
+                continue
+            wk, wv = kv
+            if wk == "<<":
+                errs.append(f"{name}:{lineno}: YAML merge key `<<` forbidden")
+                continue
+            if wv.startswith(("&", "*")) or (wv.startswith("!") and not wv.startswith("!=")):
+                errs.append(f"{name}:{lineno}: YAML anchor/alias/tag `{wv}` forbidden")
+                continue
+            if wv and wv[0] in ("|", ">") and all(c in "+-0123456789" for c in wv[1:]):
+                cur_step["with_entries"].append((lineno, wk, wv, "block_scalar"))
+                block_scalar_indent = key_indent
+            elif wv == "":
+                cur_step["with_entries"].append((lineno, wk, trimmed, "nested_map_or_empty"))
+            else:
+                cur_step["with_entries"].append((lineno, wk, wv, "kv"))
             continue
 
         if container_block is not None and leading > container_block[0]:
@@ -516,6 +731,35 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
                     services_block = (key_indent, lineno, [0])
                 continue
 
+            if key == "steps":
+                finalize_step()
+                if val:
+                    errs.append(f"{name}:{lineno}: non-block `steps: {val}` forbidden")
+                    steps_indent = None
+                    step_dash_indent = None
+                else:
+                    steps_indent = key_indent
+                    step_dash_indent = None
+                continue
+
+            if cur_step is not None and key == "with":
+                if cur_step["map_indent"] is not None and key_indent != cur_step["map_indent"]:
+                    cur_step["errs"].append(
+                        f"{name}:{lineno}: misaligned `with:` at indent {key_indent} (expected {cur_step['map_indent']})"
+                    )
+                if cur_step["saw_with"]:
+                    cur_step["errs"].append(f"{name}:{lineno}: duplicate `with:` block on step (INV-08)")
+                cur_step["saw_with"] = True
+                cur_step["with_lineno"] = lineno
+                cur_step["with_child_indent"] = None
+                if val:
+                    cur_step["with_entries"].append((lineno, "", val, "scalar_with"))
+                    if val[0] in ("|", ">") and all(c in "+-0123456789" for c in val[1:]):
+                        block_scalar_indent = key_indent
+                else:
+                    cur_step["with_indent"] = key_indent
+                continue
+
             if val and val[0] in ("|", ">") and all(c in "+-0123456789" for c in val[1:]):
                 if key == "uses":
                     errs.append(f"{name}:{lineno}: block-scalar uses forbidden")
@@ -528,6 +772,7 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
                 else:
                     check_uses_target(lineno, val)
 
+    finalize_step()
     if container_block is not None and not container_block[2][0]:
         errs.append(f"{name}:{container_block[1]}: `container:` block missing pinned `image:`")
     if active_service is not None and not active_service[3][0]:
@@ -1159,7 +1404,77 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     assert any("disallowed Cargo config" in e for e in check_repo(base)), ".cargo/config.toml replace-with must fail"
     shutil.rmtree(cargo_cfg.parent)
 
-print("supply-chain & manifest pin check: OK (4 POS + 17 NEG controls verified)")
+    # Neg 9: actions/checkout `with:` allowlist (persist-credentials: false only; ref/repository/token/true/missing/escape forbidden)
+    ci.write_text(
+        orig_ci.replace(
+            "          persist-credentials: false\n",
+            "          persist-credentials: false\n          ref: main\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert any("disallowed `with.ref`" in e for e in check_repo(base)), "checkout with.ref must fail"
+    ci.write_text(
+        orig_ci.replace(
+            "          persist-credentials: false\n",
+            "          persist-credentials: false\n          repository: example/untrusted\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert any("disallowed `with.repository`" in e for e in check_repo(base)), "checkout with.repository must fail"
+    ci.write_text(
+        orig_ci.replace(
+            "          persist-credentials: false\n",
+            '          persist-credentials: false\n          token: "${{ secrets.GITHUB_TOKEN }}"\n',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert any("disallowed `with.token`" in e for e in check_repo(base)), "quoted checkout with.token must fail"
+    ci.write_text(
+        orig_ci.replace(
+            "          persist-credentials: false\n",
+            "          persist-credentials: false\n          token: ${{ secrets.GITHUB_TOKEN }}\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert check_repo(base) != [], "unquoted checkout with.token expression must fail closed"
+    ci.write_text(
+        orig_ci.replace("          persist-credentials: false\n", "          persist-credentials: true\n", 1),
+        encoding="utf-8",
+    )
+    assert any("`with.persist-credentials` must be literal `false`" in e for e in check_repo(base)), (
+        "checkout persist-credentials: true must fail"
+    )
+    ci.write_text(
+        orig_ci.replace("        with:\n          persist-credentials: false\n", "", 1),
+        encoding="utf-8",
+    )
+    assert any("missing required `with: persist-credentials: false`" in e for e in check_repo(base)), (
+        "checkout without with: persist-credentials: false must fail"
+    )
+    # Neg 9b: `with:` placed before `uses: actions/checkout@...` and YAML Unicode-escaped `"r\u0065f"` / `"actions/check\u006fut"`
+    reordered_checkout_ci = re.sub(
+        r"      - uses: (actions/checkout@[0-9a-f]{40}[^\n]*)\n        with:\n          persist-credentials: false\n",
+        lambda _m: (
+            "      - with:\n"
+            "          persist-credentials: false\n"
+            '          "r\\u0065f": develop\n'
+            '        uses: "actions/check\\u006fut@3d3c42e5aac5ba805825da76410c181273ba90b1"\n'
+        ),
+        orig_ci,
+        count=1,
+    )
+    assert reordered_checkout_ci != orig_ci
+    ci.write_text(reordered_checkout_ci, encoding="utf-8")
+    assert any("disallowed `with.ref`" in e for e in check_repo(base)), (
+        "reordered with-before-uses and YAML Unicode-escaped checkout/ref must fail"
+    )
+    ci.write_text(orig_ci, encoding="utf-8")
+
+print("supply-chain & manifest pin check: OK (4 POS + 24 NEG controls verified)")
 PY
 
 echo "CHECK OK"
