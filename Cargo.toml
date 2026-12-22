@@ -16,7 +16,7 @@ libloading = "0.8"
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
-quick-xml = "0.37"
+quick-xml = "0.42"
 rayon = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustc-hash = "2"
