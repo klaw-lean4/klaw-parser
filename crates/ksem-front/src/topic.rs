@@ -1,0 +1,184 @@
+//! 한 문장 안에서 뒤 절이 앞 절의 주제(은·는)를 이어받는 규칙(#47).
+//!
+//! `군인등은 진료에 협조하여야 하며, 의료행위를 방해하여서는 아니 된다.` 의 뒤 절은 주체가 비어 있지만 뜻은
+//! `군인등` 이다. 틀리게 채우면 없는 의무를 만들어 내므로, 확실한 꼴만 채우고 나머지는 빈 채로 둔다.
+//! 채운 IR 에는 `subj_from`(주제가 있던 절 번호)을 붙여 원문에 있던 주체와 구분한다.
+use crate::grammar::compute_tags;
+use crate::lexer::lex_refs;
+use crate::py::{self, re, split_ws, V};
+use fancy_regex::Regex;
+use std::sync::LazyLock;
+
+/// 행위자로 볼 수 있는 머리말의 끝. 여기 없으면(임기·효과·서류 …) 이어받지 않는다.
+static AGENT_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
+    r"(?:장|자|관|청|위원|공무원|직원|임원|교원|의원|회원|조합원|종업원|사원|선원|요원|교직원|인|주|사|감|회|국가|정부|국민|누구|사람",
+    r"|법원|병원|학원|대학원|기술원|연구원|감사원|인증원|평가원|진흥원|정보원|개발원|관리원|공단|재단|사업단|조합|단체|기관|은행|은행원",
+    r"|군수|총리|대통령|선장|경찰|군인|학교|대학|거래소|금고|센터|기업|담당|서기|관리)$")));
+/// 끝은 같지만 행위자가 아닌 말.
+static NOT_AGENT_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
+    r"(?:포장|공장|매장|저장|연장|통장|주장|훈장|인장|대장|현장|시설장|농장|휘장|표장|증서장|게시장|작업장|사업장|도축장|경기장|주차장|영업장|영장|광장",
+    r"|투자|출자|융자|하자|문자|전자|이자|격자|의자|상자|숫자|한자|증자|감자|물자",
+    r"|정관|보관|이관|주관|소관|신청|요청|시청|청구|공청회|설명회|기회|대회|품평회|승인|확인|할인|원인|날인|부인|용인|공인|요인",
+    r"|조사|심사|행사|공사|기사|검사|감사|종사|농사|의사|인사|유사|봉사|답사|수사|군사|제사|복사|고사|등사",
+    r"|경감|삭감|마감|주주|거주|이주|발주|수주|상주|우주|제주|음주)$")));
+/// 위의 말 가운데 홀로 쓰이면 사람이나 기관인 것.
+static AGENT_ALONE_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:(?:군|특별|담당|주임)?검사|(?:상임|비상임)?감사|공사|(?:한국|대한)\S*공사|의사|한의사|치과의사|수의사|주주)$"));
+
+/// 주제가 목적어의 뜻으로 쓰이는 앞 절(`위원은 … 중에서 위촉하며`). 뒤 절의 행위자를 알 수 없다.
+static PATIENT_VERB_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:위촉|임명|임용|선임|선출|지명|지정|해임|해촉|파견|선발|채용|고용|추천|선정|구성|제외|포함|배치|호선|겸임|겸직|보임|임면|제청|선거|구분|처벌|면제)(?:하|되)?$")
+});
+
+/// 행위자가 주체일 수 없는 뒤 절의 서술어: 피동(`되어야`·`될 수`), 있음·없음, 지정사, 정도를 견주는 말.
+static STATE_PRED_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?:되어야|돼야|어져야|아져야|여져야|있어야|없어야|이어야|[^하되]여야|되어서는|돼서는|초과하여야|초과해서는|초과하여서는)\s*(?:한다|합니다|함|아니|안)",
+        r"|(?:될|초과할|해당할|이를|미칠|있을|없을|어질|아질)\s*수\s*(?:있|없)|(?:되지|초과하지|해당하지)\s*(?:못한다|못함|아니할\s*수|않을\s*수)"))
+});
+
+/// 이·가 로 끝나지만 주격이 아닌 어절.
+static NOT_NOM_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
+    r"^(?:이|가)$|(?:국가|허가|인가|평가|추가|증가|대가|참가|휴가|단가|전문가|물가|원가|정가|시가|주가|작가|유가|등가|불가|인허가|감정가|저가|고가|염가|부가|여가",
+    r"|차이|사이|높이|길이|넓이|깊이|같이|없이|많이|어린이|굳이|더욱이|일일이|틀림없이|종이|나이|놀이|먹이|이이|둘레길이|폐이|유이)$")));
+
+/// 이어받은 절 표시.
+pub(crate) const FROM_KEY: &str = "subj_from";
+
+struct Topic {
+    sent: V,
+    clause: V,
+    subj: String,
+    /// 주제의 끝 어절. 뒤 절에서 다른 구실로 다시 나오는지 본다.
+    head: String,
+}
+
+fn str_of<'a>(v: &'a V, k: &str) -> &'a str {
+    match v.get(k) {
+        Some(V::Str(s)) => s,
+        _ => "",
+    }
+}
+
+fn strs_of<'a>(v: &'a V, k: &str) -> Vec<&'a str> {
+    match v.get(k) {
+        Some(V::List(xs)) => xs.iter().filter_map(|x| if let V::Str(s) = x { Some(s.as_str()) } else { None }).collect(),
+        _ => vec![],
+    }
+}
+
+fn irs(r: &V) -> &[V] {
+    match r.get("ir") {
+        Some(V::List(xs)) => xs,
+        _ => &[],
+    }
+}
+
+/// 장문을 억지로 나눈 조각(번호 1000 이상)인가. 번호 목록의 다른 항목일 수 있어 주고받지 않는다.
+fn is_split_piece(r: &V) -> bool {
+    matches!(r.get("clause"), Some(V::Int(i)) if i64::try_from(i.clone()).map_or(true, |i| i >= 1000))
+}
+
+/// 절에 다른 주어가 드러나 있는가. 문법이 주어를 목적어나 부사어 안에 묶어 두는 일이 있어 어절까지 본다.
+fn has_other_subject(ir: &V) -> bool {
+    let args = strs_of(ir, "args");
+    if args.iter().any(|a| a.starts_with("NOM:") || a.starts_with("SUBJ:")) {
+        return true;
+    }
+    let nominative = |s: &str| {
+        split_ws(s).iter().any(|w| {
+            let w = w.trim_matches(['(', ')', '[', ']', ',']);
+            w.ends_with(['이', '가']) && !py::is_match(&NOT_NOM_RX, w) && compute_tags(w).iter().any(|(t, _)| *t == "NOM")
+        })
+    };
+    nominative(str_of(ir, "obj")) || args.iter().any(|a| nominative(a))
+}
+
+fn is_agent(subj: &str) -> bool {
+    let flat: String = subj.chars().filter(|c| !matches!(c, '(' | ')' | '[' | ']')).collect();
+    let mut words = split_ws(&flat);
+    if words.last() == Some(&"등") {
+        words.pop();
+    }
+    let Some(last) = words.last() else { return false };
+    let head = last.rsplit('·').next().unwrap_or(last);
+    let head = head.strip_suffix("등").filter(|h| !h.is_empty()).unwrap_or(head);
+    if py::is_match(&NOT_AGENT_RX, head) {
+        // `정기 검사` 처럼 꾸미는 말이 붙으면 일의 이름이다.
+        return words.len() == 1 && py::is_match(&AGENT_ALONE_RX, head);
+    }
+    py::is_match(&AGENT_RX, head)
+}
+
+/// 이 절에서 뒤 절에 넘길 주제. 원문에 `은`·`는`·`누구든지` 로 드러난 행위자 하나일 때만 넘긴다.
+fn topic_of(r: &V) -> Option<Topic> {
+    let list = irs(r);
+    let subj = str_of(list.first()?, "subj");
+    if subj.is_empty() || !list.iter().all(|ir| str_of(ir, "subj") == subj && !has_other_subject(ir)) || !is_agent(subj) {
+        return None;
+    }
+    let first = &list[0];
+    if str_of(first, "obj").is_empty() && py::is_match(&PATIENT_VERB_RX, str_of(first, "verb")) {
+        return None;
+    }
+    let last = split_ws(subj).last()?.trim_matches(['(', ')', '[', ']']).to_string();
+    let lexed = lex_refs(str_of(r, "text"), None).s;
+    let marked = split_ws(&lexed).iter().any(|w| {
+        w.trim_end_matches(',').strip_prefix(last.as_str()).is_some_and(|j| matches!(j, "은" | "는") || (last == "누구" && j == "든지"))
+    });
+    if !marked {
+        return None;
+    }
+    // ⟦Rk⟧ 는 앞 절의 참조 번호라 뒤 절에서는 다른 것을 가리킨다. 원문으로 푼다.
+    let subj = strs_of(r, "refs").iter().enumerate().fold(subj.to_string(), |s, (k, x)| s.replace(&format!("⟦R{k}⟧"), x));
+    if subj.contains('⟦') {
+        return None;
+    }
+    Some(Topic { sent: r.get("sent")?.clone(), clause: r.get("clause")?.clone(), subj, head: last })
+}
+
+/// 주체가 비었고 행위자를 주체로 받을 수 있는 규범 절인가.
+fn accepts(r: &V, topic: &Topic) -> bool {
+    let list = irs(r);
+    let text = lex_refs(str_of(r, "text"), None).s;
+    // `사업자는 …하여야 하며, …하지 아니하는 사업자에 대하여는 …회수할 수 있다`: 주제가 대상으로 바뀌면 행위자가 다르다.
+    let becomes_target = split_ws(&text).iter().any(|w| {
+        w.strip_prefix(topic.head.as_str()).is_some_and(|j| matches!(j, "에게" | "에게는" | "에" | "에는" | "을" | "를" | "로" | "으로"))
+    });
+    matches!(str_of(r, "mod"), "OBL" | "PERM" | "PERM_NEG" | "PROH" | "NOPOWER")
+        && !list.is_empty()
+        && list.iter().all(|ir| str_of(ir, "subj").is_empty() && !has_other_subject(ir))
+        && !becomes_target
+        && !text.starts_with("다만")
+        && !py::is_match(&STATE_PRED_RX, &text)
+}
+
+/// 절 결과를 원문 차례로 훑어, 같은 문장 앞 절의 주제를 주체가 빈 규범 절에 채운다.
+pub(crate) fn inherit(recs: &mut [V]) {
+    let mut carry: Option<Topic> = None;
+    for r in recs.iter_mut() {
+        if carry.as_ref().is_some_and(|t| r.get("sent") != Some(&t.sent)) {
+            carry = None;
+        }
+        if r.get("ok") != Some(&V::Bool(true)) || is_split_piece(r) {
+            carry = None;
+            continue;
+        }
+        if irs(r).iter().any(|ir| !str_of(ir, "subj").is_empty() || has_other_subject(ir)) {
+            // 이 절에 제 주어가 있으면 그 뒤로는 앞의 주제가 이어진다고 볼 수 없다.
+            carry = topic_of(r);
+            continue;
+        }
+        let Some(t) = &carry else { continue };
+        if !accepts(r, t) {
+            continue;
+        }
+        if let V::Dict(kvs) = r {
+            if let Some((_, V::List(list))) = kvs.iter_mut().find(|(k, _)| k == "ir") {
+                for ir in list {
+                    ir.set("subj", V::s(&t.subj));
+                    ir.set(FROM_KEY, t.clause.clone());
+                }
+            }
+        }
+    }
+}
