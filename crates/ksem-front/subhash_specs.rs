@@ -2,6 +2,7 @@
 
 pub const COMMON_META_FRONT_ONLY: &[&str] = &[
     "Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -12,6 +13,7 @@ pub const COMMON_META_FRONT_ONLY: &[&str] = &[
 pub const COMMON_META_WITH_EARLEY: &[&str] = &[
     "Cargo.toml",
     "../ksem-earley/Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -26,6 +28,7 @@ pub const LEX_PRED_FILES: &[&str] = &[
     "src/py.rs",
     "src/pytables.rs",
     "Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -41,6 +44,7 @@ pub const TAGGER_FILES: &[&str] = &[
     "../ksem-earley/src/lib.rs",
     "Cargo.toml",
     "../ksem-earley/Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -57,6 +61,7 @@ pub const EARLEY_CFG_FILES: &[&str] = &[
     "../ksem-earley/src/text.rs",
     "Cargo.toml",
     "../ksem-earley/Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -81,6 +86,7 @@ pub const EVAL_IR_FILES: &[&str] = &[
     "../ksem-earley/src/lib.rs",
     "Cargo.toml",
     "../ksem-earley/Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",

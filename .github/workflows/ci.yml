@@ -7,31 +7,38 @@ on:
   pull_request:
     branches: [develop, main]
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: "${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run check.sh
         run: bash scripts/check.sh
 
   governance:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Verify required governance files
         run: |
           set -euo pipefail
-          for f in LICENSE README.md SPEC.md MIGRATION.md AGENTS.md CLAUDE.md GEMINI.md CONTRIBUTING.md rust-toolchain.toml Cargo.toml Cargo.lock scripts/check.sh .github/CODEOWNERS .github/PULL_REQUEST_TEMPLATE.md; do
+          for f in LICENSE README.md SPEC.md MIGRATION.md AGENTS.md CLAUDE.md GEMINI.md CONTRIBUTING.md rust-toolchain.toml Cargo.toml Cargo.lock scripts/check.sh .github/CODEOWNERS .github/PULL_REQUEST_TEMPLATE.md .github/dependabot.yml; do
             test -f "$f" || { echo "Missing required file: $f" >&2; exit 1; }
           done
           echo "GOVERNANCE OK"

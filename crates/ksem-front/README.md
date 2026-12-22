@@ -39,7 +39,7 @@ target/release/ksem-front --cache-sig
 
 ### `--cache-sig` 서브해시 전이 의존 폐쇄 및 조합 계약 (`#20`, `#26`)
 
-`ksem-front --cache-sig`는 고정된 키 순서의 JSON(`schema`, `binary`, `bin_hash`, `sub_hashes`)을 출력하며, 각 코드 서브해시는 Rust 소스의 주석·비의미 공백·`#[cfg(test)]` 항목을 제거한 토큰 스트림과 기본 공통 빌드 메타(`Cargo.toml`, 워크스페이스 `Cargo.lock`·`rust-toolchain.toml`, `crates/buildsig.rs`, `build.rs`, `subhash_specs.rs`; `ksem-earley`를 링크하는 `bin_hash`·`tagger`·`earley_cfg`·`eval_ir`는 `../ksem-earley/Cargo.toml`을 추가 포함)까지 전이적으로 닫아 계산합니다. TOML/잠금 정규화는 주석·빈 줄·줄 앞뒤 공백·`CRLF -> LF`만 정리하고 줄 내부 토큰 간 공백(`a = 1` vs `a=1`)은 보수적으로 유지합니다(과소 무효화 방지).
+`ksem-front --cache-sig`는 고정된 키 순서의 JSON(`schema`, `binary`, `bin_hash`, `sub_hashes`)을 출력하며, 각 코드 서브해시는 Rust 소스의 주석·비의미 공백·`#[cfg(test)]` 항목을 제거한 토큰 스트림과 기본 공통 빌드 메타(`Cargo.toml`, 워크스페이스 `Cargo.toml`·`Cargo.lock`·`rust-toolchain.toml`, `crates/buildsig.rs`, `build.rs`, `subhash_specs.rs`; `ksem-earley`를 링크하는 `bin_hash`·`tagger`·`earley_cfg`·`eval_ir`는 `../ksem-earley/Cargo.toml`을 추가 포함)까지 전이적으로 닫아 계산합니다. TOML/잠금 정규화는 주석·빈 줄·줄 앞뒤 공백·`CRLF -> LF`만 정리하고 줄 내부 토큰 간 공백(`a = 1` vs `a=1`)은 보수적으로 유지합니다(과소 무효화 방지).
 
 | 키 | 도메인 접두사 | 포함 범위 (전이 의존 폐쇄) | 다운스트림 조합 계약 |
 |---|---|---|---|
@@ -52,7 +52,7 @@ target/release/ksem-front --cache-sig
 | `sub_hashes.builtin_kb_terms` | `KSEM_DATA_KB_` | `data/kb_term_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 내장 지식베이스 용어 규칙표(`rules_ver` 축; 외부 `KLAW_KB_TERMS` 사용 시 소비자가 활성 파일 바이트를 함께 결합) |
 
 - **부분 재사용 규칙**: 다운스트림(`klaw-sem` `UnitCas` 등)이 코드 변경 시 층별 캐시를 건너뛰려면 해당 층과 그 선행 층(`L1 -> L2 -> L3`)의 서브해시를 함께 대조해야 하며, `norm_rules`·`builtin_kb_terms`만 변경된 경우에는 1차 파싱 직접 성공(`UnitProvenanceSummary::is_primary_invariant() == true`) 유닛을 재사용하고 비불변 유닛은 `DeltaRuleFilter::may_affect` (`0-FN`, 선행 치환 전상·복문 `clauses`·무쉼표 장문 `clauses_long`·세미콜론/쉼표 균형 분할 `split_comma_chunks` 파생 표면 포함)로 필터링합니다.
-- **워크스페이스 빌드 전제**: 의존성·매니페스트·툴체인 변경이 캐시 서명에서 절대 누락되지 않도록 `build.rs`는 워크스페이스 루트 `Cargo.lock`·`rust-toolchain.toml`, 형제 `crates/ksem-earley/Cargo.toml`, `crates/buildsig.rs`, `subhash_specs.rs` 존재를 강제(부재 시 fail-loud 빌드 패닉)합니다.
+- **워크스페이스 빌드 전제**: 의존성·매니페스트·툴체인 변경이 캐시 서명에서 절대 누락되지 않도록 `build.rs`는 워크스페이스 루트 `Cargo.toml`·`Cargo.lock`·`rust-toolchain.toml`, 형제 `crates/ksem-earley/Cargo.toml`, `crates/buildsig.rs`, `subhash_specs.rs` 존재를 강제(부재 시 fail-loud 빌드 패닉)합니다.
 
 `run` 모드의 요청은 한 줄에 하나(JSONL)입니다. 결과는 입력과 같은 순서로 한 줄씩 나옵니다(2048줄 창 단위로 rayon 병렬 처리,
 전체를 들고 있지 않음). 결과 줄은 구 파이썬 `json.dumps(…, ensure_ascii=False)` 와 바이트까지 같은 꼴입니다.

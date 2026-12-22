@@ -1235,6 +1235,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let knp = dir.join("crates").join("klaw-knp");
         std::fs::create_dir_all(knp.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
         std::fs::write(
             dir.join("rust-toolchain.toml"),
@@ -1278,6 +1283,16 @@ mod tests {
         let s_st = calc(&knp);
         assert_eq!(s_kw.0, s_st.0, "store.rs edit must preserve np_grammar");
         assert_ne!(s_kw.1, s_st.1, "store.rs edit must invalidate store");
+
+        // 양성 3 (#30): 루트 Cargo.toml([workspace.dependencies]/[profile.release]) 변경 시 서브해시 회전
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        let s_ws = calc(&knp);
+        assert_ne!(s_st.0, s_ws.0, "root Cargo.toml edit must invalidate np_grammar");
+        assert_ne!(s_st.1, s_ws.1, "root Cargo.toml edit must invalidate store");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
