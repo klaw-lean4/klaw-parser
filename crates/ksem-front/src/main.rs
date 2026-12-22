@@ -779,8 +779,20 @@ mod cache_sig_tests {
         .unwrap();
         std::fs::write(earley.join("src/lib.rs"), "pub fn earley() -> u32 { 1 }\n").unwrap();
         std::fs::write(earley.join("src/text.rs"), "pub fn text() -> u32 { 1 }\n").unwrap();
+        // 실제 `src/*.rs` 파일 전수가 `EVAL_IR_FILES` 또는 명시적 CLI/래퍼 제외 목록 3종에만 속하는지 검증해
+        // 신규 모듈 추가 시 `subhash_specs.rs` 누락으로 인한 과소 무효화를 원천 차단한다 (`INV-06`, #52).
+        const WRAPPER_ONLY_FILES: &[&str] = &["src/delta_rules.rs", "src/lib.rs", "src/main.rs"];
+        for rel in buildsig_for_test::collect_rs_rel(real_manifest, "src", &[]) {
+            assert!(
+                subhash_specs_for_test::EVAL_IR_FILES.contains(&rel.as_str())
+                    || WRAPPER_ONLY_FILES.contains(&rel.as_str()),
+                "unregistered ksem-front source file in subhash_specs.rs: {rel}"
+            );
+        }
+
         for f in [
             "lexer.rs",
+            "brackets.rs",
             "karith.rs",
             "py.rs",
             "pytables.rs",
@@ -856,6 +868,30 @@ mod cache_sig_tests {
         assert_ne!(after_eval.1, after_ws.1, "root Cargo.toml edit must invalidate tagger");
         assert_ne!(after_eval.2, after_ws.2, "root Cargo.toml edit must invalidate earley_cfg");
         assert_ne!(after_eval.3, after_ws.3, "root Cargo.toml edit must invalidate eval_ir");
+
+        // 양성·음성 3 (#52): brackets.rs 변경 시 lex_pred·eval_ir 회전, tagger·earley_cfg 불변
+        std::fs::write(
+            front.join("src/brackets.rs"),
+            "pub fn m() -> usize { 4548 }\n",
+        )
+        .unwrap();
+        let after_brackets = calc(&front);
+        assert_ne!(
+            after_ws.0, after_brackets.0,
+            "brackets.rs edit must invalidate lex_pred"
+        );
+        assert_eq!(
+            after_ws.1, after_brackets.1,
+            "brackets.rs edit must preserve tagger"
+        );
+        assert_eq!(
+            after_ws.2, after_brackets.2,
+            "brackets.rs edit must preserve earley_cfg"
+        );
+        assert_ne!(
+            after_ws.3, after_brackets.3,
+            "brackets.rs edit must invalidate eval_ir"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

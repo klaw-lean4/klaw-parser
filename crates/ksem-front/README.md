@@ -44,10 +44,10 @@ target/release/ksem-front --cache-sig
 | 키 | 도메인 접두사 | 포함 범위 (전이 의존 폐쇄) | 다운스트림 조합 계약 |
 |---|---|---|---|
 | `bin_hash` | `KSEM_ALL_` | `ksem-front/src/*.rs` 전체 + `ksem-earley/src/{lib,text}.rs`(`bin/ksem-earley.rs` 제외) + `ksem-earley/Cargo.toml` + 기본 공통 빌드 메타 + 두 규칙표 해시 결합 | 전체 바이너리·데이터 단일 무효화 키 |
-| `sub_hashes.lex_pred` | `KSEM_L1_LEX_` | `src/{lexer,karith,py,pytables}.rs` + 기본 공통 빌드 메타(`ksem-earley/Cargo.toml` 미포함) | L1 정리·문장/절 분리·산술·술어 렉싱 불변성 판정 |
+| `sub_hashes.lex_pred` | `KSEM_L1_LEX_` | `src/{lexer,brackets,karith,py,pytables}.rs` + 기본 공통 빌드 메타(`ksem-earley/Cargo.toml` 미포함) | L1 정리·문장/절 분리·산술·술어 렉싱 불변성 판정 |
 | `sub_hashes.tagger` | `KSEM_L2_TAG_` | `src/{grammar,py,pytables}.rs` + `ksem-earley/src/lib.rs` + `ksem-earley/Cargo.toml` + 기본 공통 빌드 메타 | L2 품사 격자 태거(`compute_tags`) 불변성 판정 |
 | `sub_hashes.earley_cfg` | `KSEM_L2_CFG_` | `src/{grammar,py,pytables}.rs` + `ksem-earley/src/{lib,text}.rs` + `ksem-earley/Cargo.toml` + 기본 공통 빌드 메타 | L2 CFG 규칙·Earley 인식·SPPF 추출 불변성 판정 |
-| `sub_hashes.eval_ir` | `KSEM_L3_EVAL_` | `src/{analyze,eval,sentence_ir,prov,knorm,kterm,gpu_client,grammar,lexer,karith,py,pytables}.rs` + `ksem-earley/src/lib.rs` + `ksem-earley/Cargo.toml` + 기본 공통 빌드 메타 | L3 K-최선 의미 평가·IR 조립·폴백 재시도 전이 폐쇄 서명 (`delta_rules.rs`·`lib.rs`·`main.rs` CLI 래퍼만 제외되며 해당 파일 변경은 `bin_hash`에서 포착) |
+| `sub_hashes.eval_ir` | `KSEM_L3_EVAL_` | `src/{analyze,eval,sentence_ir,prov,knorm,kterm,gpu_client,grammar,lexer,brackets,karith,py,pytables}.rs` + `ksem-earley/src/lib.rs` + `ksem-earley/Cargo.toml` + 기본 공통 빌드 메타 | L3 K-최선 의미 평가·IR 조립·폴백 재시도 전이 폐쇄 서명 (`delta_rules.rs`·`lib.rs`·`main.rs` CLI 래퍼만 제외되며 해당 파일 변경은 `bin_hash`에서 포착) |
 | `sub_hashes.norm_rules` | `KSEM_DATA_NORM_` | `norm_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 1차 폴백 규칙표(`rules_ver` 축) |
 | `sub_hashes.builtin_kb_terms` | `KSEM_DATA_KB_` | `data/kb_term_rules.json` (`CRLF -> LF` 정규화 UTF-8) | 내장 지식베이스 용어 규칙표(`rules_ver` 축; 외부 `KLAW_KB_TERMS` 사용 시 소비자가 활성 파일 바이트를 함께 결합) |
 
