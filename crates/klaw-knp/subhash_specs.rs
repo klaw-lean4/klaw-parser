@@ -2,6 +2,7 @@
 
 pub const COMMON_META: &[&str] = &[
     "Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -14,6 +15,7 @@ pub const NP_GRAMMAR_FILES: &[&str] = &[
     "src/np.rs",
     "src/kiwi.rs",
     "Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",
@@ -28,6 +30,7 @@ pub const STORE_FILES: &[&str] = &[
     "src/np.rs",
     "src/lib.rs",
     "Cargo.toml",
+    "../../Cargo.toml",
     "../../Cargo.lock",
     "../../rust-toolchain.toml",
     "../buildsig.rs",

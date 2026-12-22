@@ -1,9 +1,12 @@
 [package]
 name = "klaw-knp"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+publish = false
+license.workspace = true
 description = "명사구 층 (ksem/knp.py 포팅). Kiwi C API(libkiwi)를 실행 중에 불러와 형태소를 나눈다"
-license = "Apache-2.0"
+autobins = false
 
 [lib]
 name = "klaw_knp"
@@ -14,8 +17,8 @@ name = "klaw-knp"
 path = "src/main.rs"
 
 [dependencies]
-libloading = "0.8"
-serde_json = { version = "1", features = ["preserve_order"] }
-rayon = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-sha2 = "0.10"
+libloading.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true

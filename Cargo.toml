@@ -1,3 +1,31 @@
 [workspace]
 members = ["crates/*"]
 resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
+encoding_rs = "0.8"
+fancy-regex = "0.14"
+hashbrown = "0.15"
+libloading = "0.8"
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+quick-xml = "0.37"
+rayon = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+
+# 검사(`cargo test`, debug 프로필)와 릴리스 바이너리의 산술·단언 의미를 일치시킨다 (INV-06, INV-08, #30).
+[profile.release]
+overflow-checks = true
+debug-assertions = true

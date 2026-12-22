@@ -749,6 +749,11 @@ mod cache_sig_tests {
         let earley = dir.join("crates").join("ksem-earley");
         std::fs::create_dir_all(front.join("src")).unwrap();
         std::fs::create_dir_all(earley.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
         std::fs::write(
             dir.join("rust-toolchain.toml"),
@@ -839,6 +844,18 @@ mod cache_sig_tests {
             after_pytables.3, after_eval.3,
             "eval.rs edit must invalidate eval_ir"
         );
+
+        // 양성 2 (#30): 루트 Cargo.toml([workspace.dependencies]/[profile.release]) 변경 시 4개 계층 서브해시 모두 회전
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        let after_ws = calc(&front);
+        assert_ne!(after_eval.0, after_ws.0, "root Cargo.toml edit must invalidate lex_pred");
+        assert_ne!(after_eval.1, after_ws.1, "root Cargo.toml edit must invalidate tagger");
+        assert_ne!(after_eval.2, after_ws.2, "root Cargo.toml edit must invalidate earley_cfg");
+        assert_ne!(after_eval.3, after_ws.3, "root Cargo.toml edit must invalidate eval_ir");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
