@@ -1,0 +1,273 @@
+//! 괄호와 낫표의 짝을 스택 하나로 맞추는 훑기(#45, #48).
+//!
+//! 문장·절 나누기와 괄호 걷기(`lexer`)가 모두 이 훑기를 쓴다. 짝이 맞는 구간 안에서는 문장과 절을 나누지 않고,
+//! 걷어 낸 괄호의 내용은 갈래와 위치를 붙여 `parens` 로 넘긴다. 전각 괄호는 `lexer::clean` 이 이미 반각으로 바꾼다.
+use crate::karith;
+use crate::lexer;
+use crate::py::{self, clen, is_space, re, strip, V};
+use fancy_regex::Regex;
+use std::sync::LazyLock;
+
+/// 짝이 맞는 괄호 하나. `start` 는 여는 글자, `end` 는 닫는 글자 다음의 바이트 위치다.
+pub(crate) struct Bracket {
+    pub open: char,
+    pub start: usize,
+    pub end: usize,
+    pub depth: usize,
+    /// 바로 안쪽 괄호들의 번호(위치 순)
+    pub children: Vec<usize>,
+}
+
+/// `1)`·`가)`·`나목2)` 처럼 목록 번호에 붙은 `)` 인가. 여는 괄호의 짝으로 보지 않는다.
+fn is_list_mark_close(head: &str) -> bool {
+    let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
+    let before = match head.len() - before.len() {
+        0 => match head.chars().next_back() {
+            Some(c) if "가나다라마바사아자차카타파하".contains(c) => &head[..head.len() - c.len_utf8()],
+            _ => return false,
+        },
+        1 | 2 => {
+            // 제3호나목2)
+            let mut it = before.chars().rev();
+            if it.next() == Some('목') && it.next().is_some_and(|c| ('가'..='허').contains(&c)) {
+                return true;
+            }
+            before
+        }
+        _ => return false,
+    };
+    let lead = before.trim_end_matches(is_space);
+    lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':']))
+}
+
+/// 짝이 맞는 `( )`·`[ ]`·`「 」`·`『 』` 을 닫힌 차례(안쪽이 바깥보다 먼저)로 돌려준다.
+/// 닫는 글자는 같은 종류의 가장 가까운 여는 글자와 짝이 되고, 그 사이에 남은 여는 글자는 짝이 없는 것으로 버린다.
+pub(crate) fn scan(s: &str) -> Vec<Bracket> {
+    const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('「', '」'), ('『', '』')];
+    let mut out: Vec<Bracket> = Vec::new();
+    if !s.contains(['(', '[', '「', '『']) {
+        return out;
+    }
+    let mut stack: Vec<(char, usize, Vec<usize>)> = Vec::new();
+    let mut opened = [0usize; 4];
+    for (i, c) in s.char_indices() {
+        if let Some(k) = PAIRS.iter().position(|p| p.0 == c) {
+            stack.push((c, i, Vec::new()));
+            opened[k] += 1;
+        } else if let Some(k) = PAIRS.iter().position(|p| p.1 == c) {
+            if opened[k] == 0 || (c == ')' && is_list_mark_close(&s[..i])) {
+                continue;
+            }
+            let mut inner: Vec<usize> = Vec::new();
+            while let Some((open, start, mut children)) = stack.pop() {
+                opened[PAIRS.iter().position(|p| p.0 == open).unwrap()] -= 1;
+                children.append(&mut inner);
+                if open == PAIRS[k].0 {
+                    out.push(Bracket { open, start, end: i + c.len_utf8(), depth: 0, children });
+                    if let Some(top) = stack.last_mut() {
+                        top.2.push(out.len() - 1);
+                    }
+                    break;
+                }
+                inner = children;
+            }
+        }
+    }
+    // 바깥 괄호가 안쪽보다 뒤에 있으므로 거꾸로 훑으면 깊이가 정해진다.
+    for id in (0..out.len()).rev() {
+        let d = out[id].depth + 1;
+        for ch in out[id].children.clone() {
+            out[ch].depth = d;
+        }
+    }
+    out
+}
+
+/// 글에서 짝이 맞는 가장 바깥 괄호 구간들. 스택이 비지 않은 자리를 가려낸다.
+pub(crate) struct Spans(Vec<(usize, usize)>);
+
+impl Spans {
+    pub fn of(s: &str) -> Spans {
+        let mut v: Vec<(usize, usize)> = scan(s).iter().filter(|b| b.depth == 0).map(|b| (b.start, b.end)).collect();
+        v.sort_unstable();
+        Spans(v)
+    }
+
+    pub fn contain(&self, pos: usize) -> bool {
+        self.0.get(self.0.partition_point(|p| p.1 <= pos)).is_some_and(|p| p.0 < pos)
+    }
+}
+
+static ALIAS_RX: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"^\s*이하\s*(?:이\s*(?:조|항|장|절)에서\s*)?"?([^"()]{1,30})"?\s*(?:이)?라\s*한다\s*$"#));
+static ALIAS_PIECE_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^이하\s.*라\s*(?:고\s*)?(?:한다|함)$"));
+static EXCL_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:은|는|을|를)?\s*제외(?:한다|하며|한)\s*$"));
+static INCL_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:을|를)?\s*포함(?:한다|하며|한)\s*$"));
+static LIMIT_RX: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:한정(?:한다|된다|함)|(?:만|만을|에만|경우에|때에)\s*해당(?:한다|함)|에\s*한(?:한다|함)|만을?\s*말(?:한다|함))$"));
+static DEFINE_RX: LazyLock<Regex> = LazyLock::new(|| re(r"말(?:한다|함)$"));
+/// `[ ]` 가운데 수식이나 표의 일부. 걷어 내지 않는다.
+static MATH_RX: LazyLock<Regex> = LazyLock::new(|| re(r"[×÷＝=│┌└+＋]|\s[-－\x{ad}]\s"));
+
+/// 괄호 하나의 내용과 갈래. 위치는 넘겨받은 글에서 센 바이트다.
+#[derive(Clone)]
+pub struct ParenNote {
+    pub open: char,
+    pub start: usize,
+    pub end: usize,
+    pub depth: usize,
+    /// `exclude`(제외)·`include`(포함)·`limit`(한정)·`define`(뜻풀이)·`alias`(약칭)·`arith`(산술)·`other`(그 밖)
+    pub kinds: Vec<&'static str>,
+}
+
+/// 이보다 깊은 괄호는 따로 적지 않는다. 내용은 바깥 괄호의 글에 그대로 들어 있다.
+const NOTE_DEPTH: usize = 8;
+
+/// 괄호 목록을 출력 값으로 바꾼다. `start`·`end` 는 `s` 에서 센 글자 수로, 괄호 글자까지 포함한다.
+pub(crate) fn notes_v(s: &str, notes: &[ParenNote]) -> V {
+    let mut at = (0usize, 0usize);
+    let mut pos = |byte: usize| {
+        // 위치 순으로 오므로 앞에서 센 데부터 이어 센다. 안쪽 괄호 때문에 뒤로 가면 처음부터 센다.
+        if byte < at.0 {
+            at = (0, 0);
+        }
+        at = (byte, at.1 + clen(&s[at.0..byte]));
+        at.1
+    };
+    let list = notes.iter().filter(|n| n.depth < NOTE_DEPTH).map(|n| {
+        let text = strip(&s[n.start + n.open.len_utf8()..n.end - 1]);
+        dict! {
+            "open" => V::s(&n.open.to_string()),
+            "kinds" => V::strs(&n.kinds),
+            "text" => V::s(text),
+            "start" => V::i(pos(n.start) as i64),
+            "end" => V::i(pos(n.end) as i64),
+            "depth" => V::i(n.depth as i64)
+        }
+    });
+    V::List(list.collect())
+}
+
+#[derive(Default)]
+pub(crate) struct Stripped {
+    /// 괄호를 걷어 낸 글
+    pub s: String,
+    pub aliases: Vec<String>,
+    pub excl: Vec<String>,
+    pub incl: Vec<String>,
+    /// 걷어 냈든 남겼든 짝이 맞는 모든 `( )`·`[ ]`, 위치 순. 수식 자리표시 `[수식]` 은 뺀다.
+    pub notes: Vec<ParenNote>,
+}
+
+fn push_kind(kinds: &mut Vec<&'static str>, k: &'static str) {
+    if !kinds.contains(&k) {
+        kinds.push(k);
+    }
+}
+
+/// 괄호 속 글을 문장·절로 나눠 조각마다 갈래를 붙인다. `…을 포함한다. 이하 같다` 처럼 뒤에 말이 붙어도 알아본다.
+fn classify(body: &str, out: &mut Stripped) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    for sent in lexer::sentences(body) {
+        for piece in lexer::clauses(&sent) {
+            let p = strip(&piece);
+            if py::is_match(&EXCL_RX, p) {
+                out.excl.push(strip(&py::sub(&EXCL_RX, p, "", 0)).to_string());
+                push_kind(&mut kinds, "exclude");
+            } else if py::is_match(&INCL_RX, p) {
+                out.incl.push(strip(&py::sub(&INCL_RX, p, "", 0)).to_string());
+                push_kind(&mut kinds, "include");
+            } else if py::is_match(&LIMIT_RX, p) {
+                push_kind(&mut kinds, "limit");
+            } else if py::is_match(&DEFINE_RX, p) {
+                push_kind(&mut kinds, "define");
+            } else if py::is_match(&ALIAS_PIECE_RX, p) {
+                push_kind(&mut kinds, "alias");
+            }
+        }
+    }
+    kinds
+}
+
+/// 범위를 고치는 주석인 `[ ]` 인가. `[별표 1]`·`[수식]` 같은 표지와 수식·표의 일부는 글에 남긴다.
+fn is_square_note(body: &str) -> bool {
+    !py::is_match(&MATH_RX, body)
+        && (body.trim_end_matches('.').ends_with(['다', '함', '임']) || body.contains("경우"))
+}
+
+/// 괄호를 걷어 내면서 내용을 갈래·위치와 함께 남긴다. `arith` 가 Some 이면 산술 괄호 자리에 ⟦Ek⟧ 를 남긴다.
+///
+/// 안쪽 높이 1 부터, 같은 높이면 왼쪽부터 한 번씩 평가한다(#910). 깊이와 상관없이 글 길이에 비례한다.
+pub(crate) fn strip_brackets(s: &str, mut arith: Option<&mut Vec<String>>) -> Stripped {
+    let nodes = scan(s);
+    let mut out = Stripped::default();
+    if nodes.is_empty() {
+        out.s = s.to_string();
+        return out;
+    }
+    let mut height = vec![1usize; nodes.len()];
+    for (id, n) in nodes.iter().enumerate() {
+        height[id] = 1 + n.children.iter().map(|&c| height[c]).max().unwrap_or(0);
+    }
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|&id| (height[id], nodes[id].start));
+    let mut repl: Vec<String> = vec![String::new(); nodes.len()];
+    let mut aliases: Vec<(usize, String)> = Vec::new();
+    for id in order {
+        let node = &nodes[id];
+        let w = node.open.len_utf8();
+        let mut body = String::new();
+        let mut last = node.start + w;
+        for &ch in &node.children {
+            body.push_str(&s[last..nodes[ch].start]);
+            body.push_str(&std::mem::take(&mut repl[ch]));
+            last = nodes[ch].end;
+        }
+        body.push_str(&s[last..node.end - w]);
+        let keep = |body: &str| format!("{}{body}{}", &s[node.start..node.start + w], &s[node.end - w..node.end]);
+        if matches!(node.open, '「' | '『') {
+            repl[id] = keep(&body);
+            continue;
+        }
+        let raw = body;
+        let body = strip(&raw);
+        if node.open == '[' && body == "수식" {
+            repl[id] = keep(&raw);
+            continue;
+        }
+        let mut kinds;
+        if let Some(c) = (node.open == '(').then(|| py::search(&ALIAS_RX, body)).flatten() {
+            aliases.push((node.start, strip(c.get(1).unwrap().as_str()).to_string()));
+            kinds = vec!["alias"];
+        } else if node.open == '[' && !is_square_note(body) {
+            repl[id] = keep(&raw);
+            kinds = vec![];
+        } else {
+            kinds = classify(body, &mut out);
+            if kinds.is_empty() && node.open == '(' && karith::is_arith(body) {
+                kinds.push("arith");
+                if let Some(a) = arith.as_deref_mut() {
+                    a.push(body.to_string());
+                    repl[id] = format!("⟦E{}⟧", a.len() - 1);
+                }
+            }
+        }
+        if kinds.is_empty() {
+            kinds.push("other");
+        }
+        out.notes.push(ParenNote { open: node.open, start: node.start, end: node.end, depth: node.depth, kinds });
+    }
+    aliases.sort();
+    out.aliases = aliases.into_iter().map(|a| a.1).collect();
+    out.notes.sort_by_key(|n| n.start);
+    let mut outer: Vec<usize> = (0..nodes.len()).filter(|&id| nodes[id].depth == 0).collect();
+    outer.sort_by_key(|&id| nodes[id].start);
+    let mut last = 0usize;
+    for id in outer {
+        out.s.push_str(&s[last..nodes[id].start]);
+        out.s.push_str(&repl[id]);
+        last = nodes[id].end;
+    }
+    out.s.push_str(&s[last..]);
+    out
+}
