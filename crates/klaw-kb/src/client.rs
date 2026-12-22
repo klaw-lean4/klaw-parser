@@ -869,7 +869,7 @@ fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) {
             continue;
         }
         let value = a
-            .unescape_value()
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
         if !value.is_empty() {
@@ -899,12 +899,10 @@ fn insert_field(rec: &mut BTreeMap<String, String>, name: &str, value: &str) {
 // ---------------------------------------------------------------------------
 
 /// 이름공간 접두어를 떼어 낸 태그·속성 이름.
-fn local_name(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    match s.rsplit_once(':') {
-        Some((_, local)) => local.to_string(),
-        None => s.to_string(),
-    }
+fn local_name(raw: &str) -> String {
+    raw.rsplit_once(':')
+        .map(|(_, local)| local.to_string())
+        .unwrap_or_else(|| raw.to_string())
 }
 
 fn is_allowed_xml_root(root: &str, allowed_roots: &[&str]) -> bool {
@@ -1083,8 +1081,7 @@ fn parse_xml_records(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e
-                    .unescape()
+                let text = quick_xml::escape::unescape(e.as_ref())
                     .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))?;
                 if nested_skip.is_some() {
                     // 중첩 항목 내부 텍스트는 버린다.
@@ -1099,8 +1096,7 @@ fn parse_xml_records(
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = std::str::from_utf8(e.as_ref())
-                    .map_err(|er| format!("XML CDATA UTF-8 오류: {er}"))?;
+                let text = e.as_ref();
                 if nested_skip.is_some() {
                     // 중첩 항목 내부 텍스트는 버린다.
                 } else if field_tag.is_some() {
@@ -1621,7 +1617,7 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().trim().to_string();
+                let text = quick_xml::escape::unescape(e.as_ref()).unwrap_or_default().trim().to_string();
                 if !text.is_empty() && !cur_tag.is_empty() {
                     if let Some(ch) = &mut child_rec {
                         insert_field(ch, &cur_tag, &text);
@@ -1631,7 +1627,7 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                let text = e.as_ref().trim().to_string();
                 if !text.is_empty() && !cur_tag.is_empty() {
                     if let Some(ch) = &mut child_rec {
                         insert_field(ch, &cur_tag, &text);
