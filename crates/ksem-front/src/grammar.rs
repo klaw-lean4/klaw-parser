@@ -342,6 +342,14 @@ fn is_verb_end(c: char) -> bool {
     )
 }
 
+/// `승인하였을`·`있을`·`받을` 처럼 `을` 이 목적격 조사가 아니라 어미인가(#50).
+/// 받침 ㅆ 으로 끝나는 이름은 없고, `is_verb_end` 의 글자로 끝나는 말 뒤의 `을` 도 어미다.
+/// 이름과 헷갈리는 한 글자 어간(`마을`·`실을`)은 넣지 않는다.
+fn is_verb_eul(stem: &str) -> bool {
+    let last = stem.chars().next_back().unwrap_or(' ');
+    batchim(last) == 20 || is_verb_end(last) || matches!(stem, "입" | "믿" | "남" | "들" | "덮" | "막" | "갚")
+}
+
 #[inline]
 fn is_ambig_suf(suf: &str) -> bool {
     matches!(suf, "이" | "가" | "과" | "와" | "도" | "만" | "로" | "의")
@@ -445,6 +453,15 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
             }
             if suf == "은" && stem_b == 0 {
                 return one("ADNW", w);
+            }
+            if suf == "을" && !stem.ends_with('⟧') {
+                if is_verb_eul(stem) {
+                    return one("ADNW", w);
+                }
+                // 적을(敵을) 이롭게 / 이익이 적을 때
+                if stem == "적" {
+                    return vec![("ADNW", w.to_string()), ("OBJ", stem.to_string())];
+                }
             }
             // '누구든지'는 '모든 사람'을 뜻하는 주제어다. '또는'(CONJNO) 읽기를 함께 내면 뒤 명사와 묶는 쪽이
             // 더 싸서 주체가 사라진다. 나열('사람이든지 법인이든지')에는 두 읽기가 다 필요하다 (#43).
@@ -870,6 +887,17 @@ mod tests {
                 }
                 if suf == "은" && batchim(stem_last) == 0 {
                     return one("ADNW", w);
+                }
+                if suf == "을" && !stem.ends_with('⟧') {
+                    if batchim(stem_last) == 20
+                        || VERB_END_REF.contains(stem_last)
+                        || ["입", "믿", "남", "들", "덮", "막", "갚"].contains(&stem)
+                    {
+                        return one("ADNW", w);
+                    }
+                    if stem == "적" {
+                        return vec![("ADNW", w.to_string()), ("OBJ", stem.to_string())];
+                    }
                 }
                 out.insert((tag, stem.to_string()));
                 if (suf == "이든지" || suf == "든지") && w != "누구든지" {
