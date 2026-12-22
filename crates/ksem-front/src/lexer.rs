@@ -459,8 +459,65 @@ pub fn clean(s: &str, article: bool) -> String {
 // ================================================================ 2. split
 static SENT_END: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<=[다음함임됨라])\.(?:["'”’」』])?(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
 
-/// `ksem.sentences(text)`.
+/// `1)`·`가)` 처럼 글머리나 문장·쌍점 뒤에 오는 목록 번호의 닫는 괄호인가. 여는 괄호의 짝으로 보지 않는다.
+fn is_list_mark_close(s: &str, close: usize) -> bool {
+    let head = &s[..close];
+    let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = head.len() - before.len();
+    let before = match digits {
+        0 => match head.chars().next_back() {
+            Some(c) if "가나다라마바사아자차카타파하".contains(c) => &head[..head.len() - c.len_utf8()],
+            _ => return false,
+        },
+        1 | 2 => before,
+        _ => return false,
+    };
+    let lead = before.trim_end_matches(is_space);
+    lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':']))
+}
+
+/// 짝이 맞는 `( )`·`[ ]` 구간(여는 위치, 닫는 위치). 겹치는 구간은 합쳐 위치 순으로 돌려준다.
+/// 짝 없는 괄호와 목록 번호의 `)` 는 구간을 만들지 않는다. 전각 괄호는 `clean` 이 이미 반각으로 바꾼다.
+fn bracket_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut round, mut square) = (Vec::new(), Vec::new());
+    for (i, b) in s.bytes().enumerate() {
+        let open = match b {
+            b'(' => {
+                round.push(i);
+                continue;
+            }
+            b'[' => {
+                square.push(i);
+                continue;
+            }
+            b')' if !round.is_empty() && !is_list_mark_close(s, i) => round.pop(),
+            b']' => square.pop(),
+            _ => continue,
+        };
+        if let Some(open) = open {
+            spans.push((open, i));
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (open, close) in spans {
+        match merged.last_mut() {
+            Some(last) if open < last.1 => last.1 = last.1.max(close),
+            _ => merged.push((open, close)),
+        }
+    }
+    merged
+}
+
+/// `pos` 가 `bracket_spans` 의 어느 구간 안에 있는가.
+fn in_brackets(spans: &[(usize, usize)], pos: usize) -> bool {
+    spans.get(spans.partition_point(|p| p.1 < pos)).is_some_and(|p| p.0 < pos)
+}
+
+/// `ksem.sentences(text)`. 짝이 맞는 괄호 안의 마침표에서는 자르지 않는다(#45).
 pub fn sentences(text: &str) -> Vec<String> {
+    let spans = bracket_spans(text);
     let mut out = Vec::new();
     let mut last = 0;
     let mut push = |p: &str| {
@@ -471,6 +528,9 @@ pub fn sentences(text: &str) -> Vec<String> {
     };
     for m in SENT_END.find_iter(text) {
         let m = m.expect("정규식 실행");
+        if in_brackets(&spans, m.start()) {
+            continue;
+        }
         push(&text[last..m.start()]);
         last = m.end();
     }
@@ -552,15 +612,19 @@ fn clause_end_fix(p: &str) -> String {
     p.to_string()
 }
 
-/// `ksem.clauses(sent)`.
+/// `ksem.clauses(sent)`. 짝이 맞는 괄호 안의 연결 어미에서는 자르지 않는다(#45).
 pub fn clauses(sent: &str) -> Vec<String> {
     if !sent.contains(',') {
         return vec![strip(sent).trim_end_matches('.').to_string()];
     }
+    let spans = bracket_spans(sent);
     let mut parts = Vec::new();
     let mut last = 0;
     for c in CLAUSE_SPLIT.captures_iter(sent) {
         let c = c.expect("정규식 실행");
+        if in_brackets(&spans, c.get(1).unwrap().start()) {
+            continue;
+        }
         parts.push(&sent[last..c.get(1).unwrap().end()]);
         last = c.get(0).unwrap().end();
     }
@@ -590,11 +654,15 @@ static CLAUSE_SPLIT_LOOSE: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(?:\([^()]{1,40}\))?\s+")));
 
 /// 90어절 초과 장문(`tooLong`) 실패 복구 전용: 무쉼표 연결어미 경계에서 절을 분할한다.
-/// 기존 90어절 이하 문장의 `clauses()` 결과에는 영향을 주지 않는다.
+/// 기존 90어절 이하 문장의 `clauses()` 결과에는 영향을 주지 않는다. 짝이 맞는 괄호 안에서는 자르지 않는다(#45).
 pub fn clauses_long(sent: &str) -> Vec<String> {
+    let spans = bracket_spans(sent);
     let mut cuts: Vec<(usize, usize)> = Vec::new();
     for c in CLAUSE_SPLIT_LOOSE.captures_iter(sent) {
         let c = c.expect("정규식 실행");
+        if in_brackets(&spans, c.get(1).unwrap().start()) {
+            continue;
+        }
         cuts.push((c.get(1).unwrap().end(), c.get(0).unwrap().end()));
     }
     if cuts.is_empty() {
