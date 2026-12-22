@@ -1092,11 +1092,11 @@ fn parse_xml_records(
                 if nested_skip.is_some() {
                     // 중첩 항목 내부 텍스트는 버린다.
                 } else if field_tag.is_some() {
-                    field_buf.push_str(&text);
+                    field_buf.push_str(text);
                 } else if top_tag.is_some() {
-                    top_buf.push_str(&text);
+                    top_buf.push_str(text);
                 } else if depth == 1 {
-                    root_text.push_str(&text);
+                    root_text.push_str(text);
                 } else if depth == 0 && root_closed && !text.trim().is_empty() {
                     return Err("XML 루트 뒤에 본문 텍스트가 있습니다".to_string());
                 }
@@ -1594,12 +1594,13 @@ fn parse_nested_xml_children(
     child_tags: &[&str],
 ) -> Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut parent_rec: Option<BTreeMap<String, String>> = None;
     let mut child_rec: Option<BTreeMap<String, String>> = None;
     let mut cur_tag = String::new();
+    let mut cur_buf = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1610,13 +1611,16 @@ fn parse_nested_xml_children(
                     collect_attrs(&e, &mut rec);
                     child_rec = Some(rec);
                     cur_tag.clear();
+                    cur_buf.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     let mut rec = BTreeMap::new();
                     collect_attrs(&e, &mut rec);
                     parent_rec = Some(rec);
                     cur_tag.clear();
+                    cur_buf.clear();
                 } else {
                     cur_tag = name;
+                    cur_buf.clear();
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -1637,33 +1641,20 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e.as_ref().trim().to_string();
-                if !text.is_empty() && !cur_tag.is_empty() {
-                    if let Some(ch) = &mut child_rec {
-                        insert_field(ch, &cur_tag, &text);
-                    } else if let Some(pr) = &mut parent_rec {
-                        insert_field(pr, &cur_tag, &text);
-                    }
+                if !cur_tag.is_empty() {
+                    cur_buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(e)) => {
-                let text = resolve_xml_reference(e.as_ref()).unwrap_or_default().trim().to_string();
-                if !text.is_empty() && !cur_tag.is_empty() {
-                    if let Some(ch) = &mut child_rec {
-                        insert_field(ch, &cur_tag, &text);
-                    } else if let Some(pr) = &mut parent_rec {
-                        insert_field(pr, &cur_tag, &text);
+                if !cur_tag.is_empty() {
+                    if let Ok(resolved) = resolve_xml_reference(e.as_ref()) {
+                        cur_buf.push_str(&resolved);
                     }
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = e.as_ref().trim().to_string();
-                if !text.is_empty() && !cur_tag.is_empty() {
-                    if let Some(ch) = &mut child_rec {
-                        insert_field(ch, &cur_tag, &text);
-                    } else if let Some(pr) = &mut parent_rec {
-                        insert_field(pr, &cur_tag, &text);
-                    }
+                if !cur_tag.is_empty() {
+                    cur_buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::End(e)) => {
@@ -1676,8 +1667,18 @@ fn parse_nested_xml_children(
                     }
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     parent_rec = None;
+                } else if !cur_tag.is_empty() && cur_tag == name {
+                    let val = cur_buf.trim();
+                    if !val.is_empty() {
+                        if let Some(ch) = &mut child_rec {
+                            insert_field(ch, &cur_tag, val);
+                        } else if let Some(pr) = &mut parent_rec {
+                            insert_field(pr, &cur_tag, val);
+                        }
+                    }
                 }
                 cur_tag.clear();
+                cur_buf.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}

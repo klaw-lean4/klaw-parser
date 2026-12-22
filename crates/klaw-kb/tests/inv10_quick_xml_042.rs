@@ -1,5 +1,5 @@
 //! quick-xml 0.42 event/name API migration and XML boundary regression tests.
-use klaw_kb::client::parse_lstrm_ai;
+use klaw_kb::client::{parse_article_relations, parse_lstrm_ai, parse_term_relations};
 
 #[test]
 fn inv10_xml_entities_positive_negative_pairs() {
@@ -14,4 +14,76 @@ fn inv10_xml_entities_positive_negative_pairs() {
     // 음성 대조: 잘못된 entity는 부분 성공으로 삼지 않는다.
     let invalid = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명>토지 &not-an-xml-entity;</법령용어명></법령용어></LsTrmSearch>"#;
     assert!(parse_lstrm_ai(invalid).is_err());
+}
+
+#[test]
+fn inv10_nested_xml_entities_preserve_adjacent_text_without_spurious_spaces() {
+    // 양성 대조 1 (parse_term_relations 중첩 경로):
+    // 부모(<법령용어>)/자식(<연계용어>) 양쪽의 무공백 엔티티·문자참조·CDATA 경계에 공백이 삽입되지 않고,
+    // 엔티티 주변 실제 공백은 그대로 보존된다.
+    let valid_term_rel = r#"<LstrmRltService>
+        <검색결과개수>1</검색결과개수>
+        <법령용어>
+            <법령용어명>토지&amp;건물</법령용어명>
+            <연계용어>
+                <연계용어ID>101</연계용어ID>
+                <일상용어명>A&lt;B<![CDATA[&]]>C&#38;D</일상용어명>
+                <용어관계코드>140301</용어관계코드>
+                <용어관계명>동의어 &amp; 유사어</용어관계명>
+            </연계용어>
+        </법령용어>
+    </LstrmRltService>"#;
+    let term_page =
+        parse_term_relations(valid_term_rel, "lstrmRlt", "기본값").expect("valid nested term rel");
+    assert_eq!(term_page.total, 1);
+    assert_eq!(term_page.items.len(), 1);
+    assert_eq!(term_page.items[0].legal_term, "토지&건물");
+    assert_eq!(term_page.items[0].daily_term, "A<B&C&D");
+    assert_eq!(term_page.items[0].rel_name, "동의어 & 유사어");
+
+    // 양성 대조 2 (parse_article_relations 중첩 경로):
+    // 부모 <법령용어명>과 자식 <법령명>/<조문내용> 모두 엔티티 경계 공백 왜곡 없이 복원된다.
+    let valid_art_rel = r#"<LstrmRltJoService>
+        <검색결과개수>1</검색결과개수>
+        <법령용어>
+            <법령용어명>연구&amp;개발</법령용어명>
+            <연계조문>
+                <법령ID>001234</법령ID>
+                <법령명>과학기술&#x26;정보통신법</법령명>
+                <조문번호>2</조문번호>
+                <조문내용>&quot;연구&amp;개발&quot;이란 A&lt;B를 말한다.</조문내용>
+            </연계조문>
+        </법령용어>
+    </LstrmRltJoService>"#;
+    let art_page = parse_article_relations(valid_art_rel, "lstrmRltJo", "기본값")
+        .expect("valid nested article rel");
+    assert_eq!(art_page.total, 1);
+    assert_eq!(art_page.items.len(), 1);
+    assert_eq!(art_page.items[0].term, "연구&개발");
+    assert_eq!(art_page.items[0].law_name, "과학기술&정보통신법");
+    assert_eq!(art_page.items[0].content, "\"연구&개발\"이란 A<B를 말한다.");
+
+    // 음성 대조 (중첩 경로): 부모 또는 자식에 알 수 없는 엔티티가 있으면 부분 채택하지 않고 Err 반환.
+    let invalid_term_rel = r#"<LstrmRltService>
+        <검색결과개수>1</검색결과개수>
+        <법령용어>
+            <법령용어명>토지&amp;건물</법령용어명>
+            <연계용어>
+                <일상용어명>A&bogusEntity;B</일상용어명>
+            </연계용어>
+        </법령용어>
+    </LstrmRltService>"#;
+    assert!(parse_term_relations(invalid_term_rel, "lstrmRlt", "기본값").is_err());
+
+    let invalid_art_rel = r#"<LstrmRltJoService>
+        <검색결과개수>1</검색결과개수>
+        <법령용어>
+            <법령용어명>연구&bogusEntity;개발</법령용어명>
+            <연계조문>
+                <법령명>과학기술법</법령명>
+                <조문번호>2</조문번호>
+            </연계조문>
+        </법령용어>
+    </LstrmRltJoService>"#;
+    assert!(parse_article_relations(invalid_art_rel, "lstrmRltJo", "기본값").is_err());
 }
