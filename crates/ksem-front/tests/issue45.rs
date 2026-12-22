@@ -211,7 +211,15 @@ fn true_paren_from_after_list_or_range_still_closes() {
 /// 양성 대조: 진짜 괄호 `(별표 2)부터`·`(별표2)부터`는 그대로 닫히고, 괄호 안 범위도 바깥을 지킨다.
 #[test]
 fn appendix_range_start_does_not_push_true_paren() {
-    for range in ["별표1)부터 3)까지", "별지1)부터 3)까지", "별표1)내지 3)까지", "카목1)내지 3)"] {
+    for range in [
+        "별표1)부터 3)까지",
+        "별지1)부터 3)까지",
+        "별표1)내지 3)까지",
+        "카목1)내지 3)",
+        "별표1)부터 별표3)까지",
+        "별표1) 부터 3) 까지",
+        "별표1) 내지 3) 까지",
+    ] {
         let text = format!("시장(별표 2)은 {range}의 시설의 사용을 허가하여야 한다.");
         let (parens, subj, _) = parens_args(&text);
         assert_eq!(parens, vec!["별표 2".to_string()], "입력: {text}");

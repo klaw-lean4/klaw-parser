@@ -68,7 +68,18 @@ fn close_kind(s: &str, at: usize) -> Close {
     // 그래서 양쪽 다 `Range` 로 두고 뒤에 남는 닫는 괄호 수로 가린다. 괄호 안 범위
     // (`시장(별표1)부터 3)까지 … 포함한다)`)도 바깥 닫는 괄호가 남아 목록으로 갈린다.
     let after = &s[at + 1..];
-    if after.starts_with("부터") || after.starts_with("내지") || lead.ends_with("부터") || lead.ends_with("내지") {
+    let after_t = after.trim_start_matches(is_space);
+    // 범위 조사(`부터`·`내지`)가 앞뒤(공백 허용)에 붙거나, 범위 끝에서 머리명사가 반복되는 꼴
+    // (`별표1)부터 별표3)까지`, `별표1) 부터 3) 까지`)도 `Range` 로 분류한다.
+    let repeated_range_end = after_t.starts_with("까지")
+        && ["별표", "별지"].iter().any(|h| lead.ends_with(h))
+        && (lead.contains("부터") || lead.contains("내지"));
+    if after_t.starts_with("부터")
+        || after_t.starts_with("내지")
+        || lead.ends_with("부터")
+        || lead.ends_with("내지")
+        || repeated_range_end
+    {
         return Close::Range;
     }
     if lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':'])) {
