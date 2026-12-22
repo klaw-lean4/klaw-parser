@@ -905,6 +905,13 @@ fn local_name(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+fn resolve_xml_reference(raw: &str) -> Result<String, String> {
+    let reference = format!("&{raw};");
+    quick_xml::escape::unescape(&reference)
+        .map(|value| value.into_owned())
+        .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))
+}
+
 fn is_allowed_xml_root(root: &str, allowed_roots: &[&str]) -> bool {
     let low = root.to_ascii_lowercase();
     if matches!(
@@ -1081,8 +1088,21 @@ fn parse_xml_records(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = quick_xml::escape::unescape(e.as_ref())
-                    .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))?;
+                let text = e.as_ref();
+                if nested_skip.is_some() {
+                    // 중첩 항목 내부 텍스트는 버린다.
+                } else if field_tag.is_some() {
+                    field_buf.push_str(&text);
+                } else if top_tag.is_some() {
+                    top_buf.push_str(&text);
+                } else if depth == 1 {
+                    root_text.push_str(&text);
+                } else if depth == 0 && root_closed && !text.trim().is_empty() {
+                    return Err("XML 루트 뒤에 본문 텍스트가 있습니다".to_string());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let text = resolve_xml_reference(e.as_ref())?;
                 if nested_skip.is_some() {
                     // 중첩 항목 내부 텍스트는 버린다.
                 } else if field_tag.is_some() {
@@ -1617,7 +1637,17 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = quick_xml::escape::unescape(e.as_ref()).unwrap_or_default().trim().to_string();
+                let text = e.as_ref().trim().to_string();
+                if !text.is_empty() && !cur_tag.is_empty() {
+                    if let Some(ch) = &mut child_rec {
+                        insert_field(ch, &cur_tag, &text);
+                    } else if let Some(pr) = &mut parent_rec {
+                        insert_field(pr, &cur_tag, &text);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let text = resolve_xml_reference(e.as_ref()).unwrap_or_default().trim().to_string();
                 if !text.is_empty() && !cur_tag.is_empty() {
                     if let Some(ch) = &mut child_rec {
                         insert_field(ch, &cur_tag, &text);
