@@ -221,7 +221,41 @@ import pathlib, re, shutil, sys, tempfile, tomllib
 
 root = pathlib.Path(sys.argv[1])
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+IMAGE_DIGEST_RE = re.compile(r"^[A-Za-z0-9_./:-]+@sha256:(?!0{64}$)[0-9a-f]{64}$")
 AUTOMERGE_RE = re.compile(r"auto[-_\s]?merge", re.IGNORECASE)
+
+ALLOWED_DEP_ENTRY_KEYS = {
+    "directory",
+    "target-branch",
+    "schedule",
+    "open-pull-requests-limit",
+    "commit-message",
+    "groups",
+}
+ALLOWED_WS_ROOT_DEP_KEYS = {
+    "version",
+    "features",
+    "default-features",
+    "package",
+    "git",
+    "tag",
+    "rev",
+    "path",
+}
+ALLOWED_MEMBER_WS_DEP_KEYS = {
+    "workspace",
+    "features",
+    "optional",
+    "default-features",
+    "package",
+}
+ALLOWED_MEMBER_PATH_DEP_KEYS = {
+    "path",
+    "features",
+    "optional",
+    "default-features",
+    "package",
+}
 
 def strip_yaml_comment(line: str) -> str:
     quote = None
@@ -252,7 +286,7 @@ def unquote_scalar(val: str) -> str:
         return t[1:-1].strip()
     return t
 
-def has_unquoted_brace(line: str) -> bool:
+def has_unquoted_chars(line: str, chars: str) -> bool:
     quote = None
     esc = False
     for ch in line:
@@ -267,9 +301,38 @@ def has_unquoted_brace(line: str) -> bool:
         if ch in ('"', "'"):
             quote = ch
             continue
-        if ch in ("{", "}"):
+        if ch in chars:
             return True
     return False
+
+def has_unquoted_brace(line: str) -> bool:
+    return has_unquoted_chars(line, "{}")
+
+def split_yaml_kv(text: str) -> tuple[str, str] | None:
+    quote = None
+    esc = False
+    prev_closed_quote = False
+    for idx, ch in enumerate(text):
+        if quote is not None:
+            if esc:
+                esc = False
+            elif quote == '"' and ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+                prev_closed_quote = True
+                continue
+            prev_closed_quote = False
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            prev_closed_quote = False
+            continue
+        if ch == ":" and (prev_closed_quote or idx + 1 == len(text) or text[idx + 1].isspace()):
+            return unquote_scalar(text[:idx]), text[idx + 1:].strip()
+        if not ch.isspace():
+            prev_closed_quote = False
+    return None
 
 def check_workflow_text(name: str, txt: str) -> list[str]:
     errs: list[str] = []
@@ -277,21 +340,35 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
     saw_top_perm = False
     top_contents_read = False
     perm_block = None  # (indent, is_top)
+    container_block = None  # (indent, lineno, [saw_image])
+    services_block = None  # (indent, lineno, [svc_count])
+    active_service = None  # (svc_indent, lineno, svc_name, [saw_image])
     pending_uses = None  # (indent, lineno)
     block_scalar_indent = None
+
+    def check_image_digest(lineno: int, raw_img: str, ctx: str) -> None:
+        img = unquote_scalar(raw_img)
+        if not img or img[0] in ("|", ">", "&", "*", "!") or not IMAGE_DIGEST_RE.match(img):
+            errs.append(
+                f"{name}:{lineno}: unpinned {ctx} image `{raw_img}` "
+                "(must pin `@sha256:<64-lowercase-hex>`; INV-08)"
+            )
 
     def check_uses_target(lineno: int, raw_target: str) -> None:
         nonlocal uses_n
         uses_n += 1
         target = unquote_scalar(raw_target)
-        if not target or target[0] in ("|", ">"):
+        if not target or target[0] in ("|", ">", "&", "*", "!"):
             errs.append(f"{name}:{lineno}: invalid or block-scalar uses target `{raw_target}`")
+            return
+        if target.startswith("docker://"):
+            check_image_digest(lineno, target[len("docker://"):], "docker:// action")
             return
         if "@" not in target:
             errs.append(f"{name}:{lineno}: uses without @ref: {target}")
             return
-        _, ref = target.rsplit("@", 1)
-        if not HEX40.match(ref) or ref == "0" * 40:
+        act, ref = target.rsplit("@", 1)
+        if "/" not in act or act.startswith("./") or not HEX40.match(ref) or ref == "0" * 40:
             errs.append(f"{name}:{lineno}: unpinned action ref `{ref}`")
 
     for lineno, raw in enumerate(txt.splitlines(), 1):
@@ -311,20 +388,34 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
         if pending_uses is not None:
             u_indent, u_line = pending_uses
             pending_uses = None
-            if leading > u_indent and not trimmed.startswith("-") and ":" not in trimmed:
+            if leading > u_indent and not trimmed.startswith("-") and split_yaml_kv(trimmed) is None:
                 check_uses_target(lineno, trimmed)
                 continue
             errs.append(f"{name}:{u_line}: dangling `uses:` without pinned target")
 
         if perm_block is not None and leading <= perm_block[0]:
             perm_block = None
+        if container_block is not None and leading <= container_block[0]:
+            if not container_block[2][0]:
+                errs.append(f"{name}:{container_block[1]}: `container:` block missing pinned `image:`")
+            container_block = None
+        if active_service is not None and leading <= active_service[0]:
+            if not active_service[3][0]:
+                errs.append(
+                    f"{name}:{active_service[1]}: service `{active_service[2]}` missing pinned `image:`"
+                )
+            active_service = None
+        if services_block is not None and leading <= services_block[0]:
+            if services_block[2][0] == 0:
+                errs.append(f"{name}:{services_block[1]}: empty `services:` block is forbidden")
+            services_block = None
 
         if perm_block is not None:
-            if ":" not in trimmed:
+            pkv = split_yaml_kv(trimmed)
+            if pkv is None:
                 errs.append(f"{name}:{lineno}: malformed permissions entry `{trimmed}`")
                 continue
-            pk, pv = trimmed.split(":", 1)
-            pk, pv = unquote_scalar(pk), unquote_scalar(pv)
+            pk, pv = pkv[0], unquote_scalar(pkv[1])
             if perm_block[1]:
                 if pk == "contents" and pv == "read":
                     top_contents_read = True
@@ -344,15 +435,46 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
                 key_indent = leading + 1 + ws
                 cand = after.lstrip(" ")
 
-        is_perm_flow = cand.startswith("permissions:") and cand.split(":", 1)[1].strip().startswith("{")
+        if cand.startswith(("&", "*")) or (cand.startswith("!") and not cand.startswith("!=")):
+            errs.append(f"{name}:{lineno}: YAML anchor/alias/tag `{cand}` forbidden")
+            continue
+
+        kv = split_yaml_kv(cand)
+        is_perm_flow = kv is not None and kv[0] == "permissions" and kv[1].startswith("{")
         if has_unquoted_brace(cand) and not is_perm_flow:
             errs.append(f"{name}:{lineno}: YAML flow mapping forbidden: `{cand}`")
             continue
 
-        if ":" in cand:
-            k_raw, v_raw = cand.split(":", 1)
-            key = unquote_scalar(k_raw)
-            val = v_raw.strip()
+        if container_block is not None and leading > container_block[0]:
+            if kv is not None and kv[0] == "image":
+                container_block[2][0] = True
+                check_image_digest(lineno, kv[1], "container")
+            continue
+
+        if services_block is not None and leading > services_block[0]:
+            if active_service is None:
+                if kv is None or not kv[0]:
+                    errs.append(f"{name}:{lineno}: malformed services entry `{trimmed}`")
+                else:
+                    services_block[2][0] += 1
+                    if kv[1]:
+                        check_image_digest(lineno, kv[1], f"service `{kv[0]}`")
+                    else:
+                        active_service = (leading, lineno, kv[0], [False])
+                continue
+            if leading > active_service[0] and kv is not None and kv[0] == "image":
+                active_service[3][0] = True
+                check_image_digest(lineno, kv[1], f"service `{active_service[2]}`")
+            continue
+
+        if kv is not None:
+            key, val = kv
+            if key == "<<":
+                errs.append(f"{name}:{lineno}: YAML merge key `<<` forbidden")
+                continue
+            if val.startswith(("&", "*")) or (val.startswith("!") and not val.startswith("!=")):
+                errs.append(f"{name}:{lineno}: YAML anchor/alias/tag `{val}` forbidden")
+                continue
             if key == "permissions":
                 is_top = leading == 0
                 if is_top:
@@ -364,17 +486,34 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
                     if not inner:
                         errs.append(f"{name}:{lineno}: empty permissions flow map")
                     for part in inner.split(","):
-                        if ":" not in part:
+                        pkv = split_yaml_kv(part.strip())
+                        if pkv is None:
                             errs.append(f"{name}:{lineno}: invalid permissions flow item `{part}`")
                             continue
-                        pk, pv = part.split(":", 1)
-                        pk, pv = unquote_scalar(pk), unquote_scalar(pv)
+                        pk, pv = pkv[0], unquote_scalar(pkv[1])
                         if is_top and pk == "contents" and pv == "read":
                             top_contents_read = True
                         elif not (pk == "contents" and pv in ("read", "none")):
                             errs.append(f"{name}:{lineno}: permission `{pk}: {pv}` exceeds contents: read")
                 else:
                     errs.append(f"{name}:{lineno}: scalar permissions `{val}` forbidden")
+                continue
+
+            if key == "container":
+                if val:
+                    check_image_digest(lineno, val, "container")
+                else:
+                    container_block = (key_indent, lineno, [False])
+                continue
+
+            if key == "services":
+                if val:
+                    errs.append(
+                        f"{name}:{lineno}: scalar `services: {val}` forbidden "
+                        "(use block mapping with digest-pinned `image:`)"
+                    )
+                else:
+                    services_block = (key_indent, lineno, [0])
                 continue
 
             if val and val[0] in ("|", ">") and all(c in "+-0123456789" for c in val[1:]):
@@ -389,6 +528,14 @@ def check_workflow_text(name: str, txt: str) -> list[str]:
                 else:
                     check_uses_target(lineno, val)
 
+    if container_block is not None and not container_block[2][0]:
+        errs.append(f"{name}:{container_block[1]}: `container:` block missing pinned `image:`")
+    if active_service is not None and not active_service[3][0]:
+        errs.append(
+            f"{name}:{active_service[1]}: service `{active_service[2]}` missing pinned `image:`"
+        )
+    if services_block is not None and services_block[2][0] == 0:
+        errs.append(f"{name}:{services_block[1]}: empty `services:` block is forbidden")
     if pending_uses is not None:
         errs.append(f"{name}:{pending_uses[1]}: trailing `uses:` without value")
     if not saw_top_perm or not top_contents_read:
@@ -402,9 +549,13 @@ def check_dependabot_text(dtxt: str) -> list[str]:
     if AUTOMERGE_RE.search(dtxt):
         errs.append("dependabot.yml: auto-merge setting is forbidden")
     entries: list[dict] = []
-    version_ok = False
+    version_count = 0
+    updates_count = 0
     in_updates = False
+    update_dash_indent = None
+    entry_indent = None
     in_sched = None
+    in_commit_msg = None
     in_groups = None
     cur_group = None
     in_patterns = None
@@ -416,23 +567,30 @@ def check_dependabot_text(dtxt: str) -> list[str]:
         trimmed = strip_yaml_comment(raw).strip()
         if not trimmed:
             continue
-        if has_unquoted_brace(trimmed):
-            errs.append(f"dependabot.yml:{lineno}: flow mapping forbidden")
+        if has_unquoted_chars(trimmed, "{}[]"):
+            errs.append(f"dependabot.yml:{lineno}: flow collection forbidden")
+            continue
+        if trimmed in ("---", "...") or trimmed[0] in ("&", "*", "!"):
+            errs.append(f"dependabot.yml:{lineno}: YAML indicator `{trimmed}` forbidden")
             continue
         if leading == 0:
             in_updates = False
-            if ":" not in trimmed:
+            in_sched = in_commit_msg = in_groups = cur_group = in_patterns = None
+            kv = split_yaml_kv(trimmed)
+            if kv is None:
                 errs.append(f"dependabot.yml:{lineno}: malformed top-level line")
                 continue
-            k, v = [unquote_scalar(x) for x in trimmed.split(":", 1)]
-            if k == "version" and v == "2":
-                version_ok = True
-            elif k == "updates" and v == "":
+            k, v = kv[0], unquote_scalar(kv[1])
+            if k == "version" and v == "2" and version_count == 0:
+                version_count += 1
+            elif k == "updates" and v == "" and updates_count == 0:
+                updates_count += 1
                 in_updates = True
             else:
                 errs.append(f"dependabot.yml:{lineno}: unexpected top-level `{trimmed}`")
             continue
         if not in_updates:
+            errs.append(f"dependabot.yml:{lineno}: unexpected indented line `{trimmed}` outside updates")
             continue
         if in_patterns is not None and leading <= in_patterns:
             in_patterns = None
@@ -440,55 +598,105 @@ def check_dependabot_text(dtxt: str) -> list[str]:
             cur_group = None
         if in_groups is not None and leading <= in_groups:
             in_groups = None
+        if in_commit_msg is not None and leading <= in_commit_msg:
+            in_commit_msg = None
         if in_sched is not None and leading <= in_sched:
             in_sched = None
 
         if trimmed.startswith("- "):
             item = trimmed[2:].strip()
             if in_patterns is not None and leading > in_patterns and cur_group is not None and entries:
+                if split_yaml_kv(item) is not None:
+                    errs.append(f"dependabot.yml:{lineno}: pattern item must be scalar `{trimmed}`")
+                    continue
                 entries[-1]["groups"].setdefault(cur_group[0], set()).add(unquote_scalar(item))
                 continue
-            if ":" in item:
-                k, v = [unquote_scalar(x) for x in item.split(":", 1)]
-                if k == "package-ecosystem":
-                    entries.append({"eco": v, "dir": "", "target": "", "interval": "", "groups": {}})
-                    in_sched = in_groups = cur_group = in_patterns = None
+            kv = split_yaml_kv(item)
+            if kv is not None and kv[0] == "package-ecosystem":
+                if update_dash_indent is None:
+                    update_dash_indent = leading
+                if leading != update_dash_indent:
+                    errs.append(f"dependabot.yml:{lineno}: inconsistent update list indentation")
                     continue
+                entry_indent = leading + 2
+                entries.append(
+                    {
+                        "eco": unquote_scalar(kv[1]),
+                        "dir": "",
+                        "target": "",
+                        "interval": "",
+                        "limit": None,
+                        "prefix": "",
+                        "groups": {},
+                        "seen_keys": {"package-ecosystem"},
+                    }
+                )
+                in_sched = in_commit_msg = in_groups = cur_group = in_patterns = None
+                continue
             errs.append(f"dependabot.yml:{lineno}: invalid list item `{trimmed}`")
             continue
 
-        if not entries or ":" not in trimmed:
+        kv = split_yaml_kv(trimmed)
+        if not entries or kv is None:
             errs.append(f"dependabot.yml:{lineno}: unexpected entry `{trimmed}`")
             continue
-        k, v_raw = trimmed.split(":", 1)
-        k, v = unquote_scalar(k), unquote_scalar(v_raw)
+        k, v = kv[0], unquote_scalar(kv[1])
         cur = entries[-1]
         if in_sched is not None and leading > in_sched:
-            if k == "interval":
+            if k == "interval" and not cur["interval"]:
                 cur["interval"] = v
+            else:
+                errs.append(f"dependabot.yml:{lineno}: unsupported or duplicate schedule key `{k}`")
+            continue
+        if in_commit_msg is not None and leading > in_commit_msg:
+            if k == "prefix" and not cur["prefix"]:
+                cur["prefix"] = v
+            else:
+                errs.append(f"dependabot.yml:{lineno}: unsupported or duplicate commit-message key `{k}`")
             continue
         if in_groups is not None and leading > in_groups:
             if cur_group is None and v == "":
                 cur_group = (k, leading)
                 cur["groups"].setdefault(k, set())
-            elif cur_group is not None and k == "patterns" and v == "":
+            elif cur_group is not None and leading > cur_group[1] and k == "patterns" and v == "":
                 in_patterns = leading
+            else:
+                errs.append(f"dependabot.yml:{lineno}: unsupported groups entry `{trimmed}`")
             continue
-        if k == "directory":
+
+        if leading != entry_indent:
+            errs.append(f"dependabot.yml:{lineno}: unexpected indentation for `{trimmed}`")
+            continue
+        if k not in ALLOWED_DEP_ENTRY_KEYS:
+            errs.append(f"dependabot.yml:{lineno}: unsupported or disallowed key `{k}`")
+            continue
+        if k in cur["seen_keys"]:
+            errs.append(f"dependabot.yml:{lineno}: duplicate key `{k}`")
+            continue
+        cur["seen_keys"].add(k)
+        if k == "directory" and v:
             cur["dir"] = v
-        elif k == "target-branch":
+        elif k == "target-branch" and v:
             cur["target"] = v
+        elif k == "open-pull-requests-limit" and v.isdigit() and 1 <= int(v) <= 5:
+            cur["limit"] = int(v)
         elif k == "schedule" and v == "":
             in_sched = leading
-        elif k == "groups" and v == "":
+        elif k == "commit-message" and v == "":
+            in_commit_msg = leading
+        elif k == "groups" and v == "" and cur["eco"] == "cargo":
             in_groups = leading
+        else:
+            errs.append(f"dependabot.yml:{lineno}: invalid value for `{k}`: `{v}`")
 
-    if not version_ok:
+    if version_count != 1:
         errs.append("dependabot.yml: missing version: 2")
+    if len(entries) != 2:
+        errs.append(f"dependabot.yml: expected exactly 2 update entries, found {len(entries)}")
     by_eco: dict[str, list[dict]] = {}
     for ent in entries:
         by_eco.setdefault(ent["eco"], []).append(ent)
-    for req_eco in ("cargo", "github-actions"):
+    for req_eco, req_prefix in (("cargo", "chore(deps)"), ("github-actions", "ci(deps)")):
         matched = by_eco.get(req_eco, [])
         if len(matched) != 1:
             errs.append(f"dependabot.yml: expected exactly 1 `{req_eco}` entry, found {len(matched)}")
@@ -496,9 +704,13 @@ def check_dependabot_text(dtxt: str) -> list[str]:
         ent = matched[0]
         if ent["dir"] != "/" or ent["target"] != "develop" or ent["interval"] != "weekly":
             errs.append(f"dependabot.yml: `{req_eco}` must use directory=/ target-branch=develop interval=weekly")
+        if ent["limit"] is None:
+            errs.append(f"dependabot.yml: `{req_eco}` must set open-pull-requests-limit in 1..5")
+        if ent["prefix"] != req_prefix:
+            errs.append(f"dependabot.yml: `{req_eco}` must set commit-message.prefix={req_prefix}")
         if req_eco == "cargo":
             pats = ent["groups"].get("rustcrypto-digest", set())
-            if not ({"sha2", "md-5"} <= pats):
+            if set(ent["groups"].keys()) != {"rustcrypto-digest"} or not ({"sha2", "md-5"} <= pats):
                 errs.append("dependabot.yml: cargo missing rustcrypto-digest group (sha2, md-5)")
     return errs
 
@@ -520,6 +732,22 @@ def check_repo(base: pathlib.Path) -> list[str]:
     if not (base / "Cargo.lock").is_file():
         errs.append("missing root Cargo.lock")
 
+    crates_dir = base / "crates"
+    members = sorted(p for p in crates_dir.iterdir() if p.is_dir()) if crates_dir.is_dir() else []
+    if not members:
+        errs.append("no crates/* members found")
+
+    # Forbid in-repo Cargo config files that could redirect registries via [source] / replace-with
+    cargo_cfg_dirs = [base, crates_dir, *members]
+    for cdir in cargo_cfg_dirs:
+        for cfg_name in ("config.toml", "config"):
+            cfg_path = cdir / ".cargo" / cfg_name
+            if cfg_path.exists():
+                errs.append(
+                    f"disallowed Cargo config `{cfg_path.relative_to(base)}` "
+                    "(Cargo source replacement / replace-with bypass is forbidden; INV-08)"
+                )
+
     tc_path = base / "rust-toolchain.toml"
     tc_ver = (1, 100, 1)
     if not tc_path.is_file():
@@ -536,12 +764,75 @@ def check_repo(base: pathlib.Path) -> list[str]:
     root_toml = tomllib.loads((base / "Cargo.toml").read_text(encoding="utf-8"))
     if "replace" in root_toml:
         errs.append("root Cargo.toml: [replace] is forbidden")
+    if "patch" in root_toml:
+        errs.append("root Cargo.toml: [patch] source override is forbidden (INV-08)")
+    for root_dep_sec in ("dependencies", "dev-dependencies", "build-dependencies", "target"):
+        if root_dep_sec in root_toml:
+            errs.append(f"root Cargo.toml: virtual workspace root must not declare [{root_dep_sec}]")
     ws = root_toml.get("workspace", {})
+    if "patch" in ws or "replace" in ws:
+        errs.append("root Cargo.toml: [workspace.patch]/[workspace.replace] is forbidden (INV-08)")
     if ws.get("resolver") != "2":
         errs.append("root Cargo.toml: workspace.resolver != 2")
     ws_deps = ws.get("dependencies", {})
     if not ws_deps:
         errs.append("root Cargo.toml: missing [workspace.dependencies]")
+
+    member_resolved_dirs = {m.resolve() for m in members}
+    for wname, wspec in ws_deps.items():
+        if isinstance(wspec, str):
+            if not wspec.strip():
+                errs.append(f"root Cargo.toml: [workspace.dependencies.{wname}] empty version")
+        elif isinstance(wspec, dict):
+            if "branch" in wspec:
+                errs.append(
+                    f"root Cargo.toml: [workspace.dependencies.{wname}] mutable git `branch` is forbidden "
+                    "(pin `tag` or 40-char `rev`; INV-08)"
+                )
+            if "registry" in wspec or "registry-index" in wspec:
+                errs.append(
+                    f"root Cargo.toml: [workspace.dependencies.{wname}] custom `registry` is forbidden (INV-08)"
+                )
+            extra_wkeys = set(wspec) - ALLOWED_WS_ROOT_DEP_KEYS - {"branch", "registry", "registry-index"}
+            if extra_wkeys:
+                errs.append(
+                    f"root Cargo.toml: [workspace.dependencies.{wname}] unsupported keys {sorted(extra_wkeys)}"
+                )
+            if "git" in wspec:
+                if "rev" in wspec:
+                    rev = wspec["rev"]
+                    if not isinstance(rev, str) or not HEX40.match(rev) or rev == "0" * 40:
+                        errs.append(
+                            f"root Cargo.toml: [workspace.dependencies.{wname}] git `rev` `{rev}` "
+                            "must be a non-zero 40-char lowercase commit SHA"
+                        )
+                if "tag" in wspec:
+                    tag = wspec["tag"]
+                    if not isinstance(tag, str) or not tag.strip():
+                        errs.append(
+                            f"root Cargo.toml: [workspace.dependencies.{wname}] git `tag` must be non-empty"
+                        )
+                if "tag" not in wspec and "rev" not in wspec:
+                    errs.append(
+                        f"root Cargo.toml: [workspace.dependencies.{wname}] git dependency must pin "
+                        "`tag` or 40-char `rev` (INV-08)"
+                    )
+            elif "path" in wspec:
+                p_resolved = (base / str(wspec["path"])).resolve()
+                if p_resolved not in member_resolved_dirs:
+                    errs.append(
+                        f"root Cargo.toml: [workspace.dependencies.{wname}] path `{wspec['path']}` "
+                        "escapes workspace members"
+                    )
+            else:
+                ver = wspec.get("version")
+                if not isinstance(ver, str) or not ver.strip():
+                    errs.append(
+                        f"root Cargo.toml: [workspace.dependencies.{wname}] missing non-empty `version`"
+                    )
+        else:
+            errs.append(f"root Cargo.toml: invalid [workspace.dependencies.{wname}] spec")
+
     profiles = root_toml.get("profile", {})
     rel_prof = profiles.get("release", {})
     if rel_prof.get("overflow-checks") is not True or rel_prof.get("debug-assertions") is not True:
@@ -552,18 +843,68 @@ def check_repo(base: pathlib.Path) -> list[str]:
                 if k in pcfg and pcfg[k] is not True:
                     errs.append(f"root Cargo.toml: [profile.{pname}] sets {k} != true")
 
-    crates_dir = base / "crates"
-    members = sorted(p for p in crates_dir.iterdir() if p.is_dir()) if crates_dir.is_dir() else []
-    if not members:
-        errs.append("no crates/* members found")
+    member_manifests: dict[pathlib.Path, tuple[str, set[str], dict]] = {}
+    for mdir in members:
+        mtoml = tomllib.loads((mdir / "Cargo.toml").read_text(encoding="utf-8"))
+        mpkg = mtoml.get("package", {})
+        mpkg_name = mpkg.get("name", mdir.name)
+        declared_feats = set(mtoml.get("features", {}).keys())
+        for dsec in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for dk, dv in mtoml.get(dsec, {}).items():
+                if isinstance(dv, dict) and dv.get("optional") is True:
+                    declared_feats.add(dk)
+        member_manifests[mdir.resolve()] = (mpkg_name, declared_feats, mtoml)
+
     dep_features: dict[str, set[tuple[bool, tuple[str, ...]]]] = {}
 
-    def record_dep_table(mdir_name: str, tbl: dict) -> None:
+    def record_dep_table(mdir: pathlib.Path, tbl: dict) -> None:
+        mdir_name = mdir.name
         for dname, dval in tbl.items():
-            if isinstance(dval, dict) and "path" in dval:
-                continue
             pkg_name = dval.get("package", dname) if isinstance(dval, dict) else dname
+            if isinstance(dval, dict) and "path" in dval and "workspace" not in dval:
+                extra_pkeys = set(dval) - ALLOWED_MEMBER_PATH_DEP_KEYS
+                if extra_pkeys:
+                    errs.append(
+                        f"{mdir_name}: path dependency `{dname}` has disallowed override keys "
+                        f"{sorted(extra_pkeys)}"
+                    )
+                target_dir = (mdir / str(dval["path"])).resolve()
+                if target_dir not in member_manifests:
+                    errs.append(
+                        f"{mdir_name}: path dependency `{dname}` (`{dval['path']}`) escapes workspace members"
+                    )
+                    continue
+                target_pkg_name, target_feats, _ = member_manifests[target_dir]
+                if target_pkg_name != pkg_name:
+                    errs.append(
+                        f"{mdir_name}: path dependency `{dname}` points to `{target_pkg_name}`, "
+                        f"expected `{pkg_name}`"
+                    )
+                raw_feats = dval.get("features", [])
+                if not isinstance(raw_feats, list) or not all(isinstance(f, str) for f in raw_feats):
+                    errs.append(f"{mdir_name}: path dependency `{dname}` has invalid `features`")
+                    continue
+                unknown_feats = sorted(set(raw_feats) - target_feats)
+                if unknown_feats:
+                    errs.append(
+                        f"{mdir_name}: path dependency `{dname}` enables undeclared feature(s) {unknown_feats}"
+                    )
+                df = bool(dval.get("default-features", True))
+                if df is False and "default" not in target_feats:
+                    errs.append(
+                        f"{mdir_name}: path dependency `{dname}` sets default-features=false "
+                        "on crate without `default` feature"
+                    )
+                dep_features.setdefault(pkg_name, set()).add((df, tuple(sorted(raw_feats))))
+                continue
+
             if isinstance(dval, dict) and dval.get("workspace") is True:
+                extra_mkeys = set(dval) - ALLOWED_MEMBER_WS_DEP_KEYS
+                if extra_mkeys:
+                    errs.append(
+                        f"{mdir_name}: `{dname}` mixes `workspace = true` with disallowed override keys "
+                        f"{sorted(extra_mkeys)}"
+                    )
                 if dval.get("default-features") is False:
                     errs.append(f"{mdir_name}: {dname} cannot set default-features=false with workspace=true")
                 base_spec = ws_deps.get(dname)
@@ -578,7 +919,14 @@ def check_repo(base: pathlib.Path) -> list[str]:
                     df = True
                     feats = set()
                 feats.update(dval.get("features", []))
-            elif isinstance(dval, dict):
+                dep_features.setdefault(pkg_name, set()).add((df, tuple(sorted(feats))))
+                continue
+
+            errs.append(
+                f"{mdir_name}: non-workspace inline dependency `{dname}` is forbidden "
+                f"(use `{dname}.workspace = true`; INV-08)"
+            )
+            if isinstance(dval, dict):
                 df = bool(dval.get("default-features", True))
                 feats = set(dval.get("features", []))
             else:
@@ -589,7 +937,9 @@ def check_repo(base: pathlib.Path) -> list[str]:
     for mdir in members:
         if (mdir / "Cargo.lock").exists():
             errs.append(f"dead member Cargo.lock: {mdir.name}/Cargo.lock")
-        mtoml = tomllib.loads((mdir / "Cargo.toml").read_text(encoding="utf-8"))
+        _, _, mtoml = member_manifests[mdir.resolve()]
+        if "patch" in mtoml or "replace" in mtoml:
+            errs.append(f"{mdir.name}: [patch]/[replace] in member Cargo.toml is forbidden")
         pkg = mtoml.get("package", {})
         if pkg.get("publish") is not False:
             errs.append(f"{mdir.name}: missing publish = false")
@@ -619,25 +969,25 @@ def check_repo(base: pathlib.Path) -> list[str]:
             if not bn or not bp or not (mdir / bp).is_file():
                 errs.append(f"{mdir.name}: [[bin]] `{bn}` path `{bp}` missing")
         for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-            record_dep_table(mdir.name, mtoml.get(sec, {}))
+            record_dep_table(mdir, mtoml.get(sec, {}))
         for tcfg in mtoml.get("target", {}).values():
             if isinstance(tcfg, dict):
                 for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-                    record_dep_table(mdir.name, tcfg.get(sec, {}))
+                    record_dep_table(mdir, tcfg.get(sec, {}))
 
     for dname, sigs in dep_features.items():
         if len(sigs) > 1:
             errs.append(f"divergent feature set across workspace members for {dname}: {sorted(sigs)}")
     return errs
 
-# Positive control: live workspace root must pass with zero errors
+# Positive control 1: live workspace root must pass with zero errors
 live_errs = check_repo(root)
 if live_errs:
     for e in live_errs:
         print(f"SUPPLY-CHAIN FAIL: {e}", file=sys.stderr)
     sys.exit(1)
 
-# Negative controls (INV-10): each violation class must fail closed
+# Positive & Negative controls (INV-10): each violation class must fail closed while valid pins pass
 with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     base = pathlib.Path(td) / "repo"
     shutil.copytree(
@@ -649,12 +999,44 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
 
     ci = base / ".github" / "workflows" / "ci.yml"
     orig_ci = ci.read_text(encoding="utf-8")
+    dep = base / ".github" / "dependabot.yml"
+    orig_dep = dep.read_text(encoding="utf-8")
+    kb_toml = base / "crates" / "klaw-kb" / "Cargo.toml"
+    orig_kb = kb_toml.read_text(encoding="utf-8")
+    rtoml = base / "Cargo.toml"
+    orig_rtoml = rtoml.read_text(encoding="utf-8")
 
-    # Positive drift control: Dependabot bumping an action SHA to a new valid 40-char SHA must keep passing
+    # Positive control 2: Dependabot bumping an action SHA to a new valid 40-char SHA must keep passing
     bumped_ci, nb = re.subn(r"@[0-9a-f]{40}\b", "@" + ("a1b2c3d4" * 5), orig_ci, count=1)
     assert nb == 1 and bumped_ci != orig_ci, "expected at least one 40-char SHA in ci.yml"
     ci.write_text(bumped_ci, encoding="utf-8")
     assert check_repo(base) == [], f"Dependabot SHA bump must still pass: {check_repo(base)}"
+
+    # Positive control 3: digest-pinned job container and services must pass
+    digest_a = "1" * 64
+    digest_b = "2" * 64
+    pinned_container_ci = orig_ci.replace(
+        "    runs-on: ubuntu-latest\n",
+        f"    runs-on: ubuntu-latest\n"
+        f"    container: ghcr.io/example/runner@sha256:{digest_a}\n"
+        f"    services:\n"
+        f"      db:\n"
+        f"        image: ghcr.io/example/postgres@sha256:{digest_b}\n",
+        1,
+    )
+    assert pinned_container_ci != orig_ci
+    ci.write_text(pinned_container_ci, encoding="utf-8")
+    assert check_repo(base) == [], f"digest-pinned container/services must pass: {check_repo(base)}"
+    ci.write_text(orig_ci, encoding="utf-8")
+
+    # Positive control 4: 40-char git rev pin in root Cargo.toml and bounded Dependabot limit 3 must pass
+    rev_rtoml = orig_rtoml.replace('tag = "v0.1.1"', f'rev = "{"a1b2c3d4" * 5}"', 1)
+    assert rev_rtoml != orig_rtoml
+    rtoml.write_text(rev_rtoml, encoding="utf-8")
+    dep.write_text(orig_dep.replace("open-pull-requests-limit: 5", "open-pull-requests-limit: 3"), encoding="utf-8")
+    assert check_repo(base) == [], f"40-char git rev and limit 3 must pass: {check_repo(base)}"
+    rtoml.write_text(orig_rtoml, encoding="utf-8")
+    dep.write_text(orig_dep, encoding="utf-8")
 
     # Neg 1: mutable workflow action tag (dashed or non-dashed uses:, SHA-agnostic for Dependabot bumps)
     neg1_ci, n1 = re.subn(r"@[0-9a-f]{40}\b", "@v4", orig_ci, count=1)
@@ -679,41 +1061,105 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
         encoding="utf-8",
     )
     assert any("exceeds contents: read" in e for e in check_repo(base)), "elevated job permission must fail"
+
+    # Neg 4: unpinned job container (`:latest`) and unpinned service image (validNB-3)
+    ci.write_text(
+        orig_ci.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    container: ghcr.io/example/image:latest\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert any("unpinned container image" in e for e in check_repo(base)), "unpinned container image must fail"
+    ci.write_text(
+        orig_ci.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres:16\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert any("unpinned service `postgres` image" in e for e in check_repo(base)), "unpinned service image must fail"
     ci.write_text(orig_ci, encoding="utf-8")
 
-    # Neg 4: dependabot auto_merge / non-develop target-branch
-    dep = base / ".github" / "dependabot.yml"
-    orig_dep = dep.read_text(encoding="utf-8")
+    # Neg 5: dependabot auto_merge, non-develop target-branch, and unknown keys (validNB-2)
     dep.write_text(orig_dep + "\n  # AUTO_MERGE: true\n", encoding="utf-8")
     assert any("auto-merge" in e for e in check_repo(base)), "auto_merge variant must fail"
     dep.write_text(orig_dep.replace('target-branch: "develop"', 'target-branch: "main"', 1), encoding="utf-8")
     assert any("target-branch=develop" in e for e in check_repo(base)), "target-branch main must fail"
+    dep.write_text(
+        orig_dep.replace('    directory: "/"\n', '    directory: "/"\n    insecure-external-code-execution: allow\n', 1),
+        encoding="utf-8",
+    )
+    assert any("unsupported or disallowed key `insecure-external-code-execution`" in e for e in check_repo(base)), (
+        "Dependabot insecure-external-code-execution must fail"
+    )
+    dep.write_text(
+        orig_dep.replace('    directory: "/"\n', '    directory: "/"\n    registries: "*"\n', 1),
+        encoding="utf-8",
+    )
+    assert any("unsupported or disallowed key `registries`" in e for e in check_repo(base)), (
+        "Dependabot registries wildcard must fail"
+    )
     dep.write_text(orig_dep, encoding="utf-8")
 
-    # Neg 5: dead member Cargo.lock
+    # Neg 6: dead member Cargo.lock
     dead_lock = base / "crates" / "klaw-knp" / "Cargo.lock"
     dead_lock.write_text("version = 3\n", encoding="utf-8")
     assert any("dead member Cargo.lock" in e for e in check_repo(base)), "dead Cargo.lock must fail"
     dead_lock.unlink()
 
-    # Neg 6: divergent serde_json features (direct or target.<cfg>.dependencies)
-    kb_toml = base / "crates" / "klaw-kb" / "Cargo.toml"
-    orig_kb = kb_toml.read_text(encoding="utf-8")
+    # Neg 7: divergent serde_json features, member inline version pin, and path-dep undeclared features (validNB-1)
     kb_toml.write_text(
         orig_kb + '\n[target.\'cfg(unix)\'.dependencies]\nserde_json = "1"\n',
         encoding="utf-8",
     )
-    assert any("divergent feature set" in e for e in check_repo(base)), "target cfg feature divergence must fail"
+    kb_errs = check_repo(base)
+    assert any("divergent feature set" in e for e in kb_errs) and any(
+        "non-workspace inline dependency" in e for e in kb_errs
+    ), "target cfg feature divergence and inline dep must fail"
+    kb_toml.write_text(
+        orig_kb.replace(
+            "serde_json.workspace = true",
+            'serde_json = { version = "=1.0.157", features = ["preserve_order"] }',
+        ),
+        encoding="utf-8",
+    )
+    assert any("non-workspace inline dependency `serde_json`" in e for e in check_repo(base)), (
+        "member inline dependency version pin must fail even when features match"
+    )
+    kb_toml.write_text(
+        orig_kb.replace(
+            'ksem-front = { path = "../ksem-front" }',
+            'ksem-front = { path = "../ksem-front", features = ["nonexistent"] }',
+        ),
+        encoding="utf-8",
+    )
+    assert any("enables undeclared feature(s)" in e for e in check_repo(base)), (
+        "path dependency undeclared feature must fail"
+    )
     kb_toml.write_text(orig_kb, encoding="utf-8")
 
-    # Neg 7: release overflow-checks disabled
-    rtoml = base / "Cargo.toml"
-    orig_rtoml = rtoml.read_text(encoding="utf-8")
+    # Neg 8: root [patch], .cargo/config.toml source replacement, mutable git branch, and overflow-checks (validNB-1, validNB-4)
     rtoml.write_text(orig_rtoml.replace("overflow-checks = true", "overflow-checks = false"), encoding="utf-8")
     assert any("overflow-checks" in e for e in check_repo(base)), "overflow-checks=false must fail"
+    rtoml.write_text(
+        orig_rtoml + '\n[patch.crates-io]\nserde_json = { git = "https://github.com/serde-rs/json.git", tag = "v1.0.157" }\n',
+        encoding="utf-8",
+    )
+    assert any("[patch] source override is forbidden" in e for e in check_repo(base)), "[patch.crates-io] must fail"
+    rtoml.write_text(orig_rtoml.replace('tag = "v0.1.1"', 'branch = "main"', 1), encoding="utf-8")
+    assert any("mutable git `branch` is forbidden" in e for e in check_repo(base)), "mutable git branch must fail"
     rtoml.write_text(orig_rtoml, encoding="utf-8")
 
-print("supply-chain & manifest pin check: OK (live POS + 8 NEG controls verified)")
+    cargo_cfg = base / ".cargo" / "config.toml"
+    cargo_cfg.parent.mkdir(parents=True, exist_ok=True)
+    cargo_cfg.write_text('[source.crates-io]\nreplace-with = "vendored"\n', encoding="utf-8")
+    assert any("disallowed Cargo config" in e for e in check_repo(base)), ".cargo/config.toml replace-with must fail"
+    shutil.rmtree(cargo_cfg.parent)
+
+print("supply-chain & manifest pin check: OK (4 POS + 17 NEG controls verified)")
 PY
 
 echo "CHECK OK"
