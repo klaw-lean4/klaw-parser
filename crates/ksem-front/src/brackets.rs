@@ -28,20 +28,24 @@ enum Close {
     /// 뒤에 공백이 오는 번호 꼴(`1) 구청장`, `, 2) 군수`). 뒤에 남는 닫는 괄호가 있으면 목록 번호다.
     Spaced,
     /// 뒤에 공백이 오지 않는 번호 꼴(`별표 2)은`). 기본은 닫는 짝이되 뒤에 남는 닫는 괄호가 더 있으면 인라인 번호다.
-    /// 인라인 번호 범위의 끝(`카목1)부터 3)까지`)은 여기서 세지 않고 처음부터 목록 번호(`Mark`)로 본다.
     Tight,
+    /// 범위 표기에 붙은 번호 꼴(`별표1)부터`, `3)까지`, `(첨부 2)부터`, `(1부터 3)까지`).
+    /// 목록 범위인지 진짜 괄호의 닫는 짝인지는 뒤에 남는 닫는 괄호 수로 가린다.
+    /// 고아 수 합산에서는 세지 않는다. 세면 앞의 진짜 짝(`시장(별표 2)은 별표1)부터 …`)이
+    /// 범위 시작을 고아로 보고 목록 번호로 오인돼 주체가 유실된다.
+    Range,
 }
 
 impl Close {
     fn is_maybe(self) -> bool {
-        matches!(self, Close::Spaced | Close::Tight)
+        matches!(self, Close::Spaced | Close::Tight | Close::Range)
     }
 }
 
 const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 
-/// `s` 의 `at` 에 있는 `)` 의 갈래. `unmatched` 는 앞에 짝을 못 찾은 여는 괄호가 남았는지다.
-fn close_kind(s: &str, at: usize, unmatched: bool) -> Close {
+/// `s` 의 `at` 에 있는 `)` 의 갈래.
+fn close_kind(s: &str, at: usize) -> Close {
     let head = &s[..at];
     let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     let before = match digits {
@@ -58,16 +62,14 @@ fn close_kind(s: &str, at: usize, unmatched: bool) -> Close {
         return Close::Mark;
     }
     let lead = before.trim_end_matches(is_space);
-    // 인라인 번호 범위(`카목1)부터 3)까지`, `가)부터 다)까지`)의 양끝은 목록 번호다. 범위 끝을
-    // 고아 닫는 괄호로 세면 그 앞의 진짜 짝(`시장(별표 2)은 …`)이 목록 번호로 오인돼 주체가 유실된다.
-    // 범위 시작은 앞에 짝 없는 여는 괄호가 없을 때만 목록으로 본다. `(별표 2)부터` 같은 진짜
-    // 괄호와, 괄호 안 목록(고아 수로 가린다)을 건드리지 않기 위해서다.
+    // 범위 표기의 양끝(`별표1)부터 3)까지`, `가)부터 다)까지`, `1)내지 3)`)과 범위 조사에
+    // 붙은 진짜 괄호(`(첨부 2)부터`, `(1부터 3)까지`)는 겉모습이 같다. 앞에 열린 괄호 수를
+    // 세어 가르면 목록 번호가 그 수를 깎아 뒤의 진짜 괄호를 목록으로 오인한다(`1) … 서류(첨부 2)부터`).
+    // 그래서 양쪽 다 `Range` 로 두고 뒤에 남는 닫는 괄호 수로 가린다. 괄호 안 범위
+    // (`시장(별표1)부터 3)까지 … 포함한다)`)도 바깥 닫는 괄호가 남아 목록으로 갈린다.
     let after = &s[at + 1..];
-    if after.starts_with("까지") && (lead.ends_with("부터") || lead.ends_with("내지")) {
-        return Close::Mark;
-    }
-    if after.starts_with("부터") && !unmatched && !(lead.ends_with("별표") || lead.ends_with("별지")) {
-        return Close::Mark;
+    if after.starts_with("부터") || after.starts_with("내지") || lead.ends_with("부터") || lead.ends_with("내지") {
+        return Close::Range;
     }
     if lead.is_empty() || (lead.len() < before.len() && lead.ends_with(['.', ':'])) {
         return Close::Mark;
@@ -83,9 +85,12 @@ fn close_kind(s: &str, at: usize, unmatched: bool) -> Close {
     Close::Pair
 }
 
-/// `is_maybe` 인 `)` 마다, 그 뒤에서 짝을 못 찾고 남는 닫는 괄호(`Pair` 또는 `Tight`)의 수를 센다(위치 순).
+/// `is_maybe` 인 `)` 마다, 그 뒤에서 짝을 못 찾고 남는 닫는 괄호의 수를 센다(위치 순).
 /// 이 수가 지금 열린 괄호의 수보다 적지 않으면 그 `)` 가 없어도 짝이 다 맞으므로 목록 번호다.
-fn orphans_after(events: &[(bool, Close)]) -> Vec<usize> {
+/// 기본은 `Pair`·`Tight` 만 세고 `Range` 는 세지 않는다(범위 목록이 앞의 진짜 짝을 밀어내지 않게).
+/// `Spaced` 판정에서만 `Range` 도 센다. 목록을 품은 괄호가 `)부터` 로 닫히면
+/// (`시장(1) 별표 1을 포함한다. 2) 별표 2)부터`) 그 닫는 짝이 있어야 안쪽 목록이 목록으로 갈린다.
+fn orphans_after(events: &[(bool, Close)], count_range: bool) -> Vec<usize> {
     // inner[k]: k 부터 읽을 때 같은 깊이에서 처음 만나는 `)` 의 번호. 오른쪽부터 채워 한 번에 끝낸다.
     let n = events.len();
     let mut inner = vec![n; n + 1];
@@ -94,7 +99,8 @@ fn orphans_after(events: &[(bool, Close)]) -> Vec<usize> {
         let (open, kind) = events[k];
         if !open {
             inner[k] = k;
-            orphans[k] = orphans[k + 1] + usize::from(matches!(kind, Close::Pair | Close::Tight));
+            let counted = matches!(kind, Close::Pair | Close::Tight) || (count_range && kind == Close::Range);
+            orphans[k] = orphans[k + 1] + usize::from(counted);
         } else if inner[k + 1] < n {
             let next = inner[k + 1] + 1;
             inner[k] = inner[next];
@@ -111,36 +117,35 @@ fn list_mark_closes(s: &str) -> Vec<usize> {
     let mut events: Vec<(bool, Close)> = Vec::new();
     let mut at: Vec<usize> = Vec::new();
     let mut marks = Vec::new();
-    let mut raw_open = 0i64;
     for (i, b) in s.bytes().enumerate() {
         match b {
-            b'(' => {
-                raw_open += 1;
-                events.push((true, Close::Pair));
-            }
-            b')' => match close_kind(s, i, raw_open > 0) {
+            b'(' => events.push((true, Close::Pair)),
+            b')' => match close_kind(s, i) {
                 Close::Mark => {
-                    raw_open -= 1;
                     marks.push(i);
                     continue;
                 }
-                kind => {
-                    raw_open -= 1;
-                    events.push((false, kind));
-                }
+                kind => events.push((false, kind)),
             },
             _ => continue,
         }
         at.push(i);
     }
     if events.iter().any(|e| e.1.is_maybe()) {
-        let mut orphans = orphans_after(&events).into_iter();
+        let mut orphans = orphans_after(&events, false).into_iter();
+        let mut orphans_spaced = orphans_after(&events, true).into_iter();
         let mut opened = 0usize;
         for (&(open, kind), &i) in events.iter().zip(&at) {
             if open {
                 opened += 1;
-            } else if kind.is_maybe() && orphans.next().is_some_and(|o| opened > 0 && o >= opened) {
-                marks.push(i);
+            } else if kind.is_maybe() {
+                let (o, o_spaced) = (orphans.next(), orphans_spaced.next());
+                let o = if kind == Close::Spaced { o_spaced } else { o };
+                if o.is_some_and(|o| opened > 0 && o >= opened) {
+                    marks.push(i);
+                } else {
+                    opened = opened.saturating_sub(1);
+                }
             } else {
                 opened = opened.saturating_sub(1);
             }

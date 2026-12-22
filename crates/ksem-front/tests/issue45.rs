@@ -24,6 +24,18 @@ fn t(m: &str, s: &str, o: &str) -> (String, String, String) {
     (m.into(), s.into(), o.into())
 }
 
+/// 첫 절의 (`parens` 글 목록, 주체, 인자 목록). 괄호 기록이 침묵 유실되지 않는지 본다.
+fn parens_args(text: &str) -> (Vec<String>, String, Vec<String>) {
+    let mut line = String::new();
+    ksem_front::V::List(analyze_text(text, false)).dumps(&mut line);
+    let out: Vec<Value> = serde_json::from_str(&line).unwrap();
+    let r = &out[0];
+    assert_eq!(r["ok"], true, "못 읽음: {r}");
+    let texts = r["parens"].as_array().map(|a| a.iter().map(|p| p["text"].as_str().unwrap().to_string()).collect()).unwrap_or_default();
+    let args = r["ir"][0]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+    (texts, r["ir"][0]["subj"].as_str().unwrap_or("-").to_string(), args)
+}
+
 #[test]
 fn bracketed_period_and_comma_keep_subject() {
     for paren in [
@@ -161,6 +173,64 @@ fn number_paren_before_inline_range_still_closes() {
     // 양성 대조: `)부터`·`)까지`에 붙은 진짜 괄호는 그대로 닫힌다.
     assert_eq!(sentences("시장은 서류(별표 2)부터 제출하여야 한다. 군수는 신고를 한다.").len(), 2);
     assert_eq!(sentences("시장은 서류(별표 2)까지 제출하여야 한다. 군수는 신고를 한다.").len(), 2);
+}
+
+/// 음성 대조: 앞선 목록·범위 뒤의 진짜 괄호+`부터`는 목록 번호로 오인되지 않는다(#52 재검증 BLK-1).
+/// 목록 번호가 열린 괄호 수를 깎으면 `(첨부 2)부터`의 닫는 짝이 범위 시작으로 읽혀 `parens`가 유실됐다.
+#[test]
+fn true_paren_from_after_list_or_range_still_closes() {
+    for (text, paren) in [
+        ("1) 시장은 서류(별표 2의2)부터 제출하여야 한다.", "별표 2의2"),
+        ("가) 시장은 서류(첨부 2)부터 제출하여야 한다.", "첨부 2"),
+        ("시장은 카목1)부터 3)까지의 서류(첨부 2)부터 제출하여야 한다.", "첨부 2"),
+        ("1) 시장은 서류(가)부터 제출하여야 한다.", "가"),
+        // 목록을 품은 괄호 뒤에서도 같다.
+        ("시장(1) 별표 1을 포함한다. 2) 별표 2)은 서류(첨부 2)부터 제출하여야 한다.", "첨부 2"),
+    ] {
+        let (parens, _, args) = parens_args(text);
+        assert!(parens.iter().any(|p| p == paren), "입력: {text}, parens: {parens:?}");
+        // `FROM` 인자에 괄호 글자가 섞여 들어가지 않는다(범위 수식어는 붙을 수 있다).
+        assert!(args.iter().any(|a| a.starts_with("FROM:") && a.ends_with("서류") && !a.contains('(')), "입력: {text}, args: {args:?}");
+    }
+    // 범위 끝 꼴 진짜 괄호도 거기서 닫힌다.
+    for (text, paren) in [
+        ("시장은 서류(1부터 3)까지 제출하여야 한다.", "1부터 3"),
+        ("시장은 서류(가부터 다)까지 제출하여야 한다.", "가부터 다"),
+    ] {
+        let (parens, subj, args) = parens_args(text);
+        assert_eq!(parens, vec![paren.to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+        assert_eq!(args, vec!["UNTIL:서류".to_string()], "입력: {text}");
+    }
+    // 양성 대조: 목록을 품은 괄호가 `)부터`로 닫혀도 안쪽 목록이 바깥 괄호를 밀어내지 않는다.
+    let (parens, _, _) = parens_args("시장(1) 별표 1을 포함한다. 2) 별표 2)부터 제출하여야 한다.");
+    assert_eq!(parens, vec!["1) 별표 1을 포함한다. 2) 별표 2".to_string()]);
+}
+
+/// 음성 대조: `별표1)부터` 꼴 범위 시작이 앞의 진짜 괄호를 밀어내지 않는다(#52 재검증 validNB-1).
+/// 양성 대조: 진짜 괄호 `(별표 2)부터`·`(별표2)부터`는 그대로 닫히고, 괄호 안 범위도 바깥을 지킨다.
+#[test]
+fn appendix_range_start_does_not_push_true_paren() {
+    for range in ["별표1)부터 3)까지", "별지1)부터 3)까지", "별표1)내지 3)까지", "카목1)내지 3)"] {
+        let text = format!("시장(별표 2)은 {range}의 시설의 사용을 허가하여야 한다.");
+        let (parens, subj, _) = parens_args(&text);
+        assert_eq!(parens, vec!["별표 2".to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+    for paren in ["(별표 2)부터", "(별표2)부터", "(별지 2)부터"] {
+        let text = format!("시장은 서류{paren} 제출하여야 한다.");
+        let (parens, subj, args) = parens_args(&text);
+        assert_eq!(parens.len(), 1, "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+        assert_eq!(args, vec!["FROM:서류".to_string()], "입력: {text}");
+    }
+    // 괄호 안 범위는 시작 꼴이 달라도 바깥 괄호를 마지막 `)`에서 닫는다.
+    for inside in ["카목1)부터 3)까지", "별표1)부터 3)까지", "1)부터 3)까지", "가)부터 다)까지"] {
+        let text = format!("시장({inside}의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.");
+        assert_eq!(norms(&text), vec![t("OBL", "시장", "시설의 사용")], "입력: {text}");
+        let (parens, _, _) = parens_args(&text);
+        assert_eq!(parens, vec![format!("{inside}의 시설을 포함한다")], "입력: {text}");
+    }
 }
 
 /// 번호 꼴 괄호가 많아도 글 길이에 비례해 끝난다.
