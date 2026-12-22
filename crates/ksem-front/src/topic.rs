@@ -22,7 +22,7 @@ static NOT_AGENT_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|조사|심사|행사|공사|기사|검사|감사|종사|농사|의사|인사|유사|봉사|답사|수사|군사|제사|복사|고사|등사",
     r"|경감|삭감|마감|주주|거주|이주|발주|수주|상주|우주|제주|음주)$")));
 /// 위의 말 가운데 홀로 쓰이면 사람이나 기관인 것.
-static AGENT_ALONE_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:(?:군|특별|담당|주임)?검사|(?:상임|비상임)?감사|공사|(?:한국|대한)\S*공사|의사|한의사|치과의사|수의사|주주|(?:\S+특별|\S+광역)?시청)$"));
+static AGENT_ALONE_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:(?:군|특별|담당|주임)?검사|(?:상임|비상임)?감사|공사|(?:한국|대한)\S*공사|의사|한의사|치과의사|수의사|주주|(?:\S+특별|\S+광역|\S*특별자치)?시청)$"));
 
 /// 주제가 목적어의 뜻으로 쓰이는 앞 절(`위원은 … 중에서 위촉하며`). 뒤 절의 행위자를 알 수 없다.
 static PATIENT_VERB_RX: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,9 +41,27 @@ static NOT_NOM_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"^(?:이|가)$|(?:국가|허가|인가|평가|추가|증가|대가|참가|휴가|단가|전문가|물가|원가|정가|시가|주가|작가|유가|등가|불가|인허가|감정가|저가|고가|염가|부가|여가",
     r"|차이|사이|높이|길이|넓이|깊이|같이|없이|많이|어린이|굳이|더욱이|일일이|틀림없이|종이|나이|놀이|먹이|이이|둘레길이|폐이|유이)$")));
 
-/// 과태료·과징금·이행강제금을 부과·징수하는 처분 주체가 될 수 있는 머리말의 끝(행정청·법원 등).
-/// 사업자·신청인 같은 처분 대상 쪽 주제는 뒤 절의 부과 주체가 될 수 없다.
-static AUTHORITY_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:장|관|청|위원회|법원|정부|국가|군수|도지사|총리|대통령)$"));
+/// 제재금을 부과·징수하는 처분 주체가 될 수 있는 머리말의 끝(행정청·법원 등).
+/// `장`·`관` 접미사만으로는 조합장·협회장·경찰관까지 처분 주체가 되므로, 실제 처분 주체 꼴만 열거한다.
+/// 사업자·신청인 같은 처분 대상 쪽 주제는 뒤 절의 부과 주체가 될 수 없다. 애매한 꼴은 비워 둔다.
+static AUTHORITY_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:시장|군수|구청장|청장|처장|서장|장관|도지사|교육감|감사원장|법원장|청|위원회|법원|정부|국가|총리|대통령)$")
+});
+
+/// 제재금 명칭. 뒤 절에 이 말과 능동 처분 동사가 함께 있으면 처분 주체가 따로 있는 절로 본다.
+static SANCTION_RX: LazyLock<Regex> =
+    LazyLock::new(|| re(r"과태료|과징금|이행강제금|벌금|부담금|범칙금"));
+/// 능동 처분 동사 꼴. `부과받은`·`부과된`처럼 제재를 받는 쪽 꼴과 `부과에 대하여` 같은 명사 꼴은
+/// 처분 주체의 행위가 아니므로 뺀다.
+static DISPOSITION_VERB_RX: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:부과|징수|선고)(?:할|하|함|한)|물릴|물리게|물리는"));
+
+/// 줄인 꼴로 다시 나올 수 있는 직함의 끝. `서울특별시장` 뒤 절의 `시장의`, `식품의약품안전처장` 뒤 절의
+/// `처장의`처럼 머리말의 접미사가 직함이면 대상으로 다시 나온 것이다. `공정거래위원회` 뒤 절의
+/// `위원회의 결정`은 자기 결정의 취소로 읽을 수 있어 `위원회`는 여기에 넣지 않는다.
+static TITLE_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:시장|군수|구청장|청장|처장|서장|장관|차관|도지사|교육감|원장|관장|총재|총장|의장|위원장|이사장|조합장|협회장|본부장|국장|실장|과장|단장|소장)$")
+});
 
 /// 이어받은 절 표시.
 pub(crate) const FROM_KEY: &str = "subj_from";
@@ -146,14 +164,26 @@ fn accepts(r: &V, topic: &Topic) -> bool {
     let text = lex_refs(str_of(r, "text"), None).s;
     // `사업자는 …하여야 하며, …하지 아니하는 사업자에 대하여는 …회수할 수 있다`: 주제가 대상으로 바뀌면 행위자가 다르다.
     // 소유격(`위원의 직무를 정지할 수 있다`, `시장의 승인을 받아야 한다`)도 대상으로 다시 나온 것이다.
+    // 줄인 꼴(`서울특별시장은 … 시장의 승인을 받아야 한다`, `…처장은 … 처장의 승인을 받아야 한다`)과
+    // `위원 본인의 직무를 정지할 수 있다` 같은 본인 소유격도 같은 부류다.
     // `시장의 명의로 공고하여야 한다` 같은 정당한 상속까지 비게 되지만, 애매하면 비워 두는 쪽이 원칙이다.
     let becomes_target = split_ws(&text).iter().any(|w| {
-        w.strip_prefix(topic.head.as_str()).is_some_and(|j| matches!(j, "에게" | "에게는" | "에" | "에는" | "을" | "를" | "로" | "으로" | "의"))
+        let w = w.trim_end_matches([',', ')', ']']);
+        ["에게는", "에게", "에는", "으로", "에", "을", "를", "로", "의"].iter().any(|j| {
+            let Some(stem) = w.strip_suffix(j) else { return false };
+            stem == topic.head
+                || (matches!(stem, "본인" | "자신") && *j == "의")
+                || (stem.chars().count() >= 2
+                    && topic.head.len() > stem.len()
+                    && topic.head.ends_with(stem)
+                    && py::is_match(&TITLE_RX, stem))
+        })
     });
     // `사업자는 신고하여야 하며, 신고하지 아니한 경우에는 과태료를 부과할 수 있다`: 부과 주체는 행정청이다.
-    // 처분 주체가 될 수 있는 주제(시장·장관 등)일 때만 이어받는다.
-    let disposition_by_other = ["과태료", "과징금", "이행강제금"].iter().any(|o| text.contains(o))
-        && ["부과", "징수"].iter().any(|v| text.contains(v))
+    // 처분 주체가 될 수 있는 주제(시장·장관 등)일 때만 이어받는다. `과태료를 부과받은 경우에는 이의를
+    // 제기할 수 있다`는 제재를 받는 쪽의 권리라 가드에 걸지 않는다.
+    let disposition_by_other = py::is_match(&SANCTION_RX, &text)
+        && py::is_match(&DISPOSITION_VERB_RX, &text)
         && !py::is_match(&AUTHORITY_RX, &topic.head);
     matches!(str_of(r, "mod"), "OBL" | "PERM" | "PERM_NEG" | "PROH" | "NOPOWER")
         && !list.is_empty()
