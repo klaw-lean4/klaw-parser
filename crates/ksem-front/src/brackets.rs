@@ -49,14 +49,16 @@ fn ends_with_range_sep(s: &str) -> bool {
     s.ends_with("부터") || s.ends_with("내지")
 }
 
-/// 범위 시작 조사(`부터`·`내지`) 뒤에 범위 끝(`까지`)이나 문장 경계가 끼지 않은 같은 절 구간이 있는지.
-/// 괄호가 닫히지 않은 채 남아 있으면 지금 괄호 안이므로 범위 시작으로 보지 않는다.
+/// 범위 시작 조사(`부터`·`내지`) 뒤에 범위 끝(`까지`)이 끼지 않은 구간이 있는지.
+/// 괄호가 닫히지 않은 채 남아 있으면 지금 괄호 안이므로 범위 시작으로 보지 않으며,
+/// 문장 종결 부호 뒤까지 이어져도 뒤의 반복 머리명사 `…까지` 고아를 `Range`로 삼켜
+/// 앞 문장의 진짜 괄호(`(별표 2)부터`)가 두 문장을 하나로 병합하지 않도록 지킨다.
 fn has_range_anchor(p: &str) -> bool {
     let Some(pos) = ["부터", "내지"].iter().filter_map(|s| p.rfind(s)).max() else {
         return false;
     };
     let tail = &p[pos..];
-    if tail.contains("까지") || tail.contains(['.', '!', '?', '\n']) {
+    if tail.contains("까지") {
         return false;
     }
     match tail.rfind('(') {
@@ -89,20 +91,54 @@ fn wrapped_head_close(lead: &str) -> bool {
     no_je.len() < t.len() || RANGE_HEADS.iter().any(|h| no_je.ends_with(h))
 }
 
+/// 미닫힘 바깥 `(` 안에서 `…호)부터` 뒤쪽에 범위 끝 `)` 와 바깥 닫는 `)` 두 개가 같은 절 안에 이어지는지.
+/// 예: `시장(별표1호)부터 별표3호)까지의 시설을 포함한다)은 …` 에서는 `별표3호)까지` 의 `)` 와
+/// `포함한다)` 의 바깥 `)` 가 이어지므로 첫 `호)` 를 범위 시작으로 읽어야 바깥 괄호가 온전히 닫힌다.
+/// 반면 진짜 괄호 `서류(별지 제3호)부터 제출하고 별표 4)은` 이나 2문장 `서류(별표 3호)부터 제출하여야 한다. 군수는 별표 4)은 …`
+/// 에서는 `까지` 범위 끝과 바깥 닫는 `)` 쌍이 같은 절 안에 없으므로 그 `)` 는 진짜 괄호의 닫는 짝(`Pair`)이다.
+fn wrapped_ho_range_has_outer_close(after: &str) -> bool {
+    let mut depth = 0usize;
+    let mut saw_range_end_close = false;
+    for (idx, ch) in after.char_indices() {
+        match ch {
+            '.' | '!' | '?' | '\n' if depth == 0 => return false,
+            '(' => depth += 1,
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                } else if !saw_range_end_close {
+                    let rest = after[idx + 1..].trim_start_matches(is_space);
+                    if !rest.starts_with("까지") {
+                        return false;
+                    }
+                    saw_range_end_close = true;
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `s` 의 `at` 에 있는 `)` 의 갈래.
 fn close_kind(s: &str, at: usize) -> Close {
     let head = &s[..at];
     let after_t = s[at + 1..].trim_start_matches(is_space);
     if let Some(h_ho) = head.strip_suffix('호') {
         let d_ho = h_ho.len() - h_ho.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        // 진짜 괄호 안의 `N호`(`(별지 제3호)부터`, `(별표 3호)내지`)는 괄호의 닫는 짝이다.
-        if (1..=3).contains(&d_ho) && !wrapped_in_paren(head) {
+        // 진짜 괄호 안의 `N호`(`(별지 제3호)부터`, `(별표 3호)내지`)는 괄호의 닫는 짝이되,
+        // 괄호 안 범위(`시장(별표1호)부터 별표3호)까지의 시설을 포함한다)`)는 뒤 범위 끝 `)…까지`와
+        // 바깥 닫는 `)`가 이어지므로 `Range`로 분류한다.
+        if (1..=3).contains(&d_ho) {
             let lead_ho = h_ho[..h_ho.len() - d_ho].trim_end_matches(is_space);
-            if after_t.starts_with("부터")
-                || after_t.starts_with("내지")
-                || ends_with_range_sep(lead_ho)
-                || (after_t.starts_with("까지") && is_repeated_range_lead(lead_ho))
-            {
+            let is_start_sep = after_t.starts_with("부터") || after_t.starts_with("내지");
+            let is_end_sep =
+                ends_with_range_sep(lead_ho) || (after_t.starts_with("까지") && is_repeated_range_lead(lead_ho));
+            let allow_wrapped = !wrapped_in_paren(head)
+                || (is_start_sep && wrapped_ho_range_has_outer_close(&s[at + 1..]));
+            if allow_wrapped && (is_start_sep || is_end_sep) {
                 return Close::Range;
             }
         }

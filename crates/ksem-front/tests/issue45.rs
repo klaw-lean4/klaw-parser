@@ -410,3 +410,112 @@ fn je_range_end_inside_paren_keeps_outer_pair() {
         assert_eq!(subj, "시장", "입력: {text}");
     }
 }
+
+/// 재검증 BLK-1(7971281797): 괄호 안 범위 시작이 `…호)부터`·`…호)내지`여도 뒤에 범위 끝 `)…까지`와
+/// 바깥 닫는 `)`가 이어지면 바깥 괄호는 마지막 `)`에서 온전히 닫히고 주체가 오염되지 않는다.
+/// 음성 대조: 진짜 괄호 `(…N호)부터` 뒤에 단순 고아(`별표 4)은` 또는 `별표 4)까지` 단독)만 오면 여전히 첫 `)`에서 닫힌다.
+#[test]
+fn ho_range_start_inside_outer_paren_keeps_outer_pair_and_subject() {
+    for (text, want_paren) in [
+        (
+            "시장(별표1호)부터 별표3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "별표1호)부터 별표3호)까지의 시설을 포함한다",
+        ),
+        (
+            "시장(제1호)부터 제3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "제1호)부터 제3호)까지의 시설을 포함한다",
+        ),
+        (
+            "시장(1호)부터 3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "1호)부터 3호)까지의 시설을 포함한다",
+        ),
+        (
+            "시장(별표1호)내지 별표3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "별표1호)내지 별표3호)까지의 시설을 포함한다",
+        ),
+        (
+            "시장(별표1호)부터 3)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "별표1호)부터 3)까지의 시설을 포함한다",
+        ),
+        (
+            "시장(별표1)부터 별표3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.",
+            "별표1)부터 별표3호)까지의 시설을 포함한다",
+        ),
+    ] {
+        assert_eq!(norms(text), vec![t("OBL", "시장", "시설의 사용")], "입력: {text}");
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+
+    // 음성 대조: 바깥 닫는 짝이 없는 진짜 괄호 `(별표 3호)부터` + 뒤 고아 `별표 4)까지` 단독 또는 2문장 입력은 병합되지 않는다.
+    for (text, want_paren) in [
+        (
+            "시장은 서류(별표 3호)부터 제출하고 별표 4)까지 보관하여야 한다.",
+            "별표 3호",
+        ),
+        (
+            "시장은 서류(별지 제3호)부터 제출하고 별표 4)은 보관하여야 한다.",
+            "별지 제3호",
+        ),
+    ] {
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {text}");
+        assert_eq!(subj, "시장", "입력: {text}");
+    }
+    let two_ho = "시장은 서류(별표 3호)부터 제출하여야 한다. 군수는 별표 4)까지 보관하여야 한다.";
+    assert_eq!(sentences(two_ho).len(), 2, "입력: {two_ho}");
+    assert_eq!(
+        norms(two_ho),
+        vec![t("OBL", "시장", "-"), t("OBL", "군수", "-")]
+    );
+}
+
+/// 재검증 validNB-1(7971281797): `(별표 2)부터` 뒤 문장 경계를 건넌 반복 머리명사 고아(`별표 3)까지`)가
+/// 앞 문장의 진짜 괄호와 병합돼 두 문장을 하나로 붕괴시키지 않으며, `까지` 경계 뒤의 진짜 괄호도 그대로 닫힌다.
+#[test]
+fn range_anchor_across_sentence_boundary_keeps_two_sentences_and_until_boundary() {
+    for two in [
+        "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 별표 3)까지 보관하여야 한다.",
+        "시장은 서류(첨부 2)부터 제출하여야 한다. 군수는 첨부 3)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)내지 시설을 점검하여야 한다. 군수는 별표 3)까지 보관하여야 한다.",
+    ] {
+        assert_eq!(sentences(two).len(), 2, "입력: {two}");
+        let (parens, subj, _) = parens_args(two);
+        assert!(
+            parens.len() == 1 && !parens[0].contains('.'),
+            "문장 경계를 건너 병합됨: {two} -> {parens:?}"
+        );
+        assert_eq!(subj, "시장", "입력: {two}");
+        let ns = norms(two);
+        assert_eq!(ns.len(), 2, "입력: {two} -> {ns:?}");
+        assert_eq!(ns[0].1, "시장", "입력: {two}");
+        assert_eq!(ns[1].1, "군수", "입력: {two}");
+    }
+
+    // 음성 대조(`까지` 완결 경계 고정 — M6): 앞선 범위(`별표1)부터 3)까지`)가 이미 `까지`로 끝난 뒤에는
+    // 그 `부터`가 뒤쪽 절의 `별표4)까지`를 `Range`로 삼키지 않는다.
+    // `tail.contains("까지")`가 유지되면 `별표4)까지`는 고아 `Pair`로 남고 앞의 `2)와`가 목록 번호로 걸러지지만,
+    // `tail.contains("까지")`가 빠지면 `별표4)까지`가 `Range`로 분류돼 바깥 `시장(... 포함한다)`가 `2)`에서 조기 종료된다.
+    let until_boundary_guard =
+        "시장(별표1)부터 3)까지의 시설, 1) 구청장, 2)와 군수를 포함한다)은 별표4)까지의 자료를 점검하여야 한다.";
+    assert_eq!(
+        norms(until_boundary_guard),
+        vec![t("OBL", "시장", "별표4)까지의 자료")]
+    );
+    let (parens_ub, subj_ub, _) = parens_args(until_boundary_guard);
+    assert_eq!(
+        parens_ub,
+        vec!["별표1)부터 3)까지의 시설, 1) 구청장, 2)와 군수를 포함한다".to_string()]
+    );
+    assert_eq!(subj_ub, "시장");
+    // 또한 `까지` 완결 범위 뒤에 별도 열린 괄호 `(구청장, 2)와`가 오고 `별표4)까지`로 이어지는 경우에도
+    // `별표4)까지`가 `Pair`로 남아 `2)와`가 목록 번호로 처리된다(`까지` 경계 제거 시 `["구청장, 2"]`로 조기 종료됨).
+    let until_boundary_guard_2 =
+        "시장은 별표1)부터 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.";
+    let (parens_ub2, _, _) = parens_args(until_boundary_guard_2);
+    assert_eq!(
+        parens_ub2,
+        vec!["구청장, 2)와 군수를 포함하고 별표4".to_string()]
+    );
+}
