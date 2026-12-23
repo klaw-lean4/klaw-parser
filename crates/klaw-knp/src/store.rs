@@ -728,7 +728,8 @@ impl Store {
             return;
         }
         if let Some(us) = units.as_ref() {
-            // 읽기 경로(`get_morph`)가 거부할 단위 열은 쓰기 단계에서 미리 걸러 불필요한 SQLite 저장·재거부를 막는다.
+            // 읽기 경로(`get_morph`)가 거부할 단위 열(준말 길이 0 복원으로 단위 표기가 원문 글자열보다 길어진 경우 포함, #44)은
+            // 원문 글자 보존(`units_match_body`, INV-02·INV-05)을 완화하지 않고 쓰기 단계에서 미리 걸러 불필요한 SQLite `rm` 저장을 막는다(문법 층 `rg` 캐시는 정상 적재).
             if us.len() > crate::np::MAX_UNITS
                 || !crate::np::units_match_body(us, body, n_refs, pfx)
             {
