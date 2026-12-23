@@ -519,3 +519,46 @@ fn range_anchor_across_sentence_boundary_keeps_two_sentences_and_until_boundary(
         vec!["구청장, 2)와 군수를 포함하고 별표4".to_string()]
     );
 }
+
+/// 재검증 validNB-2(7977476206): `(별표 2)부터` 뒤 고아 `…N)까지`가 한 문장 더 이어지는 3문장 사슬에서도
+/// 중간 문장의 `까지`가 앞 문장의 범위 시작 앵커를 막지 않아 세 문장이 각각 유지되고 괄호·주체가 살아 있다.
+#[test]
+fn range_anchor_across_three_sentence_chain_keeps_all_sentences_and_subjects() {
+    for (three, want_paren) in [
+        (
+            "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다.",
+            "별표 2",
+        ),
+        (
+            "시장은 서류(첨부 2)부터 제출하여야 한다. 군수는 첨부 3)까지 보관하여야 한다. 도지사는 첨부 4)까지 보관하여야 한다.",
+            "첨부 2",
+        ),
+        (
+            "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4호)까지 보관하여야 한다.",
+            "별표 2",
+        ),
+    ] {
+        assert_eq!(sentences(three).len(), 3, "입력: {three}");
+        let (parens, subj, _) = parens_args(three);
+        assert_eq!(parens, vec![want_paren.to_string()], "입력: {three}");
+        assert_eq!(subj, "시장", "입력: {three}");
+        let ns = norms(three);
+        assert_eq!(ns.len(), 3, "입력: {three} -> {ns:?}");
+        assert_eq!(
+            ns.iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+            vec!["시장", "군수", "도지사"],
+            "입력: {three}"
+        );
+    }
+    // 4문장 사슬도 같다.
+    let four = "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다. 구청장은 별표 5)까지 보관하여야 한다.";
+    assert_eq!(sentences(four).len(), 4, "입력: {four}");
+    assert_eq!(parens_args(four).0, vec!["별표 2".to_string()], "입력: {four}");
+    let ns4 = norms(four);
+    assert_eq!(ns4.len(), 4, "입력: {four} -> {ns4:?}");
+    assert_eq!(
+        ns4.iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+        vec!["시장", "군수", "도지사", "구청장"],
+        "입력: {four}"
+    );
+}

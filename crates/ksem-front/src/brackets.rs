@@ -49,16 +49,40 @@ fn ends_with_range_sep(s: &str) -> bool {
     s.ends_with("부터") || s.ends_with("내지")
 }
 
-/// 범위 시작 조사(`부터`·`내지`) 뒤에 범위 끝(`까지`)이 끼지 않은 구간이 있는지.
+/// 범위 시작 조사(`부터`·`내지`)가 자기 문장 안에서 범위 끝(`까지`)으로 닫히지 않은 구간이 있는지.
 /// 괄호가 닫히지 않은 채 남아 있으면 지금 괄호 안이므로 범위 시작으로 보지 않으며,
 /// 문장 종결 부호 뒤까지 이어져도 뒤의 반복 머리명사 `…까지` 고아를 `Range`로 삼켜
 /// 앞 문장의 진짜 괄호(`(별표 2)부터`)가 두 문장을 하나로 병합하지 않도록 지킨다.
+/// 다만 `까지`는 범위 시작이 놓인 문장 안에서만 본다. 뒤 문장의 `…N)까지` 고아가
+/// 앞 문장의 앵커를 막으면 3문장 사슬(`…부터 …한다. … N)까지 …한다. … M)까지`)이
+/// 통째로 한 문장으로 병합된다(#52 재검증 validNB-2).
 fn has_range_anchor(p: &str) -> bool {
     let Some(pos) = ["부터", "내지"].iter().filter_map(|s| p.rfind(s)).max() else {
         return false;
     };
     let tail = &p[pos..];
-    if tail.contains("까지") {
+    // 범위 시작이 놓인 문장의 끝까지. 괄호 안 마침표와 소수점(`1.5`)은 문장 경계가 아니다.
+    let mut depth = 0usize;
+    let mut sent_end = tail.len();
+    for (i, ch) in tail.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '!' | '?' | '\n' if depth == 0 => {
+                sent_end = i;
+                break;
+            }
+            '.' if depth == 0 => {
+                let rest = tail[i + 1..].trim_start_matches(['"', '\'', '”', '’', '」', '』']);
+                if rest.chars().next().map_or(true, is_space) {
+                    sent_end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if tail[..sent_end].contains("까지") {
         return false;
     }
     match tail.rfind('(') {
