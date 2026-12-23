@@ -118,3 +118,38 @@ fn inv10_nested_xml_mixed_content_preserves_field_text() {
     let invalid = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>가<내부>&bogusEntity;</내부>다</법령용어명><연계용어><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
     assert!(parse_term_relations(invalid, "lstrmRlt", "기본값").is_err());
 }
+
+#[test]
+fn inv10_xml_attribute_entity_errors_fail_closed() {
+    // 양성 대조: 중첩 파서 속성의 predefined entity도 정규화되어 보존된다.
+    let valid_nested_attr = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>토지</법령용어명><연계용어 연계용어ID="101" 비고="참고 &amp; 확인"><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    let page = parse_term_relations(valid_nested_attr, "lstrmRlt", "기본값")
+        .expect("valid nested attribute entity");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].note, "참고 & 확인");
+
+    // 음성 대조(주 파서): 속성값의 알 수 없는 엔티티·잘못된 문자 참조·생 `&`를 빈 값으로
+    // 삼키지 않고 Err로 실패한다(요소 텍스트와 같은 fail-closed 계약).
+    let main_named =
+        r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고="참고 &bogus; 확인"><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    assert!(parse_lstrm_ai(main_named).is_err());
+    let main_charref =
+        r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고="가&#xZZ;나"><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    assert!(parse_lstrm_ai(main_charref).is_err());
+    let main_bare_amp =
+        r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고="A & B"><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    assert!(parse_lstrm_ai(main_bare_amp).is_err());
+    let main_empty_field =
+        r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명 value="A &bogus; B"/></법령용어></LsTrmSearch>"#;
+    assert!(parse_lstrm_ai(main_empty_field).is_err());
+
+    // 음성 대조(중첩 파서): 부모·자식·자기 닫힘 필드·조문 중첩의 속성 오류도 모두 Err.
+    let nested_parent = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어 비고="부모 &bogus; 값"><법령용어명>토지</법령용어명><연계용어><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    assert!(parse_term_relations(nested_parent, "lstrmRlt", "기본값").is_err());
+    let nested_child = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>토지</법령용어명><연계용어 연계용어ID="101" 비고="참고 &bogus; 확인"><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    assert!(parse_term_relations(nested_child, "lstrmRlt", "기본값").is_err());
+    let nested_empty_field = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>토지</법령용어명><연계용어><일상용어명 value="A &bogus; B"/></연계용어></법령용어></LstrmRltService>"#;
+    assert!(parse_term_relations(nested_empty_field, "lstrmRlt", "기본값").is_err());
+    let nested_article = r#"<LstrmRltJoService><검색결과개수>1</검색결과개수><법령용어><법령용어명>연구</법령용어명><연계조문 비고="참고 &bogus; 확인"><법령명>과학기술법</법령명><조문번호>2</조문번호><조문내용>내용</조문내용></연계조문></법령용어></LstrmRltJoService>"#;
+    assert!(parse_article_relations(nested_article, "lstrmRltJo", "기본값").is_err());
+}

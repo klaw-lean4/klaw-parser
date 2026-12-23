@@ -862,20 +862,23 @@ fn scope_items<'a>(scope: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     fallback
 }
 
-fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) {
+fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) -> Result<(), String> {
     for a in e.attributes().flatten() {
         let name = local_name(a.key.as_ref());
         if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml") {
             continue;
         }
+        // 잘못된 엔티티·문자 참조가 있는 속성값은 빈 값으로 삼키지 않고 실패시킨다.
         let value = a
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default();
+            .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))?
+            .trim()
+            .to_string();
         if !value.is_empty() {
             insert_field(rec, &name, &value);
         }
     }
+    Ok(())
 }
 
 /// 같은 필드 태그가 반복되면 문서 순서대로 이어 붙인다(뒤 값이 앞 값을 지우지 않는다).
@@ -1002,7 +1005,7 @@ fn parse_xml_records(
                     out.raw_rows += 1;
                     item_depth = Some(depth);
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     cur_record = Some(rec);
                     field_tag = None;
                     field_buf.clear();
@@ -1018,7 +1021,7 @@ fn parse_xml_records(
                         field_tag = Some((depth, name.clone()));
                         field_buf.clear();
                         if let Some(rec) = cur_record.as_mut() {
-                            collect_attrs(&e, rec);
+                            collect_attrs(&e, rec)?;
                         }
                     }
                 } else if depth >= 2 {
@@ -1042,7 +1045,7 @@ fn parse_xml_records(
                 } else if item_depth.is_none() && item_tags.contains(&name.as_str()) {
                     out.raw_rows += 1;
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     if rec.is_empty() {
                         out.skip("빈 항목");
                     } else {
@@ -1055,7 +1058,7 @@ fn parse_xml_records(
                         out.skip("항목 안 중첩 항목");
                     } else if depth == id {
                         let mut vals = BTreeMap::new();
-                        collect_attrs(&e, &mut vals);
+                        collect_attrs(&e, &mut vals)?;
                         if let Some(rec) = cur_record.as_mut() {
                             if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
                                 insert_field(rec, &name, &v);
@@ -1067,7 +1070,7 @@ fn parse_xml_records(
                     }
                 } else if depth >= 1 {
                     let mut vals = BTreeMap::new();
-                    collect_attrs(&e, &mut vals);
+                    collect_attrs(&e, &mut vals)?;
                     if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
                         if TOTAL_KEYS.contains(&name.as_str()) {
                             let parsed = total_from_value(&name, &Value::String(v.clone()))?;
@@ -1588,11 +1591,13 @@ pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
     })
 }
 
+type XmlRecordPair = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 fn parse_nested_xml_children(
     xml: &str,
     parent_tags: &[&str],
     child_tags: &[&str],
-) -> Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+) -> Result<Vec<XmlRecordPair>, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
@@ -1608,12 +1613,12 @@ fn parse_nested_xml_children(
                 let name = local_name(e.name().as_ref());
                 if child_tags.contains(&name.as_str()) {
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     child_rec = Some(rec);
                     field_stack.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     parent_rec = Some(rec);
                     field_stack.clear();
                 } else {
@@ -1623,7 +1628,7 @@ fn parse_nested_xml_children(
             Ok(Event::Empty(e)) => {
                 let name = local_name(e.name().as_ref());
                 let mut vals = BTreeMap::new();
-                collect_attrs(&e, &mut vals);
+                collect_attrs(&e, &mut vals)?;
                 if child_tags.contains(&name.as_str()) {
                     if !vals.is_empty() {
                         out.push((parent_rec.clone().unwrap_or_default(), vals));
@@ -1643,10 +1648,9 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::GeneralRef(e)) => {
+                let resolved = resolve_xml_reference(e.as_ref())?;
                 if let Some((_, buf)) = field_stack.last_mut() {
-                    if let Ok(resolved) = resolve_xml_reference(e.as_ref()) {
-                        buf.push_str(&resolved);
-                    }
+                    buf.push_str(&resolved);
                 }
             }
             Ok(Event::CData(e)) => {
@@ -1690,10 +1694,8 @@ fn parse_nested_xml_children(
         }
         buf.clear();
     }
-    out
+    Ok(out)
 }
-
-type XmlRecordPair = (BTreeMap<String, String>, BTreeMap<String, String>);
 
 pub fn parse_term_relations(
     body: &str,
@@ -1710,7 +1712,7 @@ pub fn parse_term_relations(
             trimmed,
             &["법령용어", "일상용어"],
             &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
-        );
+        )?;
         let (pairs, mut out): (Vec<XmlRecordPair>, PageOutcome<TermRelation>) =
             if !nested.is_empty() {
             let page = parse_xml_records(
@@ -1933,7 +1935,7 @@ pub fn parse_article_relations(
                 "joRltLstrm",
                 "item",
             ],
-        );
+        )?;
         let (pairs, mut out): (Vec<XmlRecordPair>, PageOutcome<ArticleRelation>) =
             if !nested.is_empty() {
             let page = parse_xml_records(
