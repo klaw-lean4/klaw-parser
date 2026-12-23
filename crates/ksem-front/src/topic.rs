@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 static AGENT_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?:장|자|관|청|위원|공무원|직원|임원|교원|의원|회원|조합원|종업원|사원|선원|요원|교직원|인|주|사|감|회|국가|정부|국민|누구|사람",
-        r"|법원|병원|학원|대학원|기술원|연구원|감사원|인증원|평가원|진흥원|정보원|개발원|관리원|공단|재단|사업단|조합|단체|기관|은행|은행원",
+        r"|법원|병원|학원|대학원|기술원|연구원|감사원|인증원|평가원|진흥원|정보원|개발원|관리원|공단|재단|사업단|조합|단체|기관|부처|부서|업체|은행|은행원",
         r"|군수|총리|대통령|선장|경찰|군인|학교|대학|거래소|금고|센터|기업|담당|서기|관리)$"
     ))
 });
@@ -24,7 +24,7 @@ static NOT_AGENT_RX: LazyLock<Regex> = LazyLock::new(|| {
         r"|투자|출자|융자|하자|문자|전자|이자|격자|의자|상자|숫자|한자|증자|감자|물자",
         r"|정관|보관|이관|주관|소관|신청|요청|시청|청구|공청회|설명회|기회|대회|품평회|승인|확인|할인|원인|날인|부인|용인|공인|요인",
         r"|조사|심사|행사|공사|기사|검사|감사|종사|농사|의사|인사|유사|봉사|답사|수사|군사|제사|복사|고사|등사",
-        r"|경감|삭감|마감|주주|거주|이주|발주|수주|상주|우주|제주|음주)$"
+        r"|경감|삭감|마감|주주|거주|이주|발주|수주|상주|우주|제주|음주|납부서|교부서|송부서|배부서|환부서|첨부서)$"
     ))
 });
 /// 위의 말 가운데 홀로 쓰이면 사람이나 기관인 것.
@@ -296,6 +296,62 @@ fn collect_conjunct_phrases<'a>(s: &'a str, out: &mut Vec<&'a str>) {
     }
 }
 
+/// 어절 끝의 포괄 접미 `등`과 복수 접미 `들`을 걷어내 실질 머리말을 뽑는다.
+/// 한 글자(`등`·`들` 자체)만 남은 경우에는 빈 문자열이 되지 않도록 원래 말을 유지한다.
+fn trim_head_suffixes(raw: &str) -> &str {
+    let s = raw
+        .strip_suffix("등")
+        .filter(|h| !h.is_empty())
+        .unwrap_or(raw);
+    s.strip_suffix("들")
+        .filter(|h| !h.is_empty())
+        .unwrap_or(s)
+}
+
+fn is_agent_head(head: &str, phrase_word_count: usize) -> bool {
+    if py::is_match(&NOT_AGENT_RX, head) {
+        // `정기 검사` 처럼 꾸미는 말이 붙으면 일의 이름이다.
+        phrase_word_count == 1 && py::is_match(&AGENT_ALONE_RX, head)
+    } else {
+        py::is_match(&AGENT_RX, head)
+    }
+}
+
+/// 바깥을 한 쌍으로 감싼 `( ... )`·`[ ... ]` 를 반복해 벗긴다. 중간에 닫히면 그대로 둔다.
+fn strip_enclosing_brackets(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        let pair = if s.starts_with('(') && s.ends_with(')') {
+            Some(('(', ')'))
+        } else if s.starts_with('[') && s.ends_with(']') {
+            Some(('[', ']'))
+        } else {
+            None
+        };
+        let Some((open, close)) = pair else {
+            return s;
+        };
+        let mut depth = 0usize;
+        let mut enclosed = true;
+        for (idx, ch) in s.char_indices() {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 && idx + ch.len_utf8() < s.len() {
+                    enclosed = false;
+                    break;
+                }
+            }
+        }
+        if enclosed && depth == 0 {
+            s = &s[open.len_utf8()..s.len() - close.len_utf8()];
+        } else {
+            return s;
+        }
+    }
+}
+
 /// 주제의 병렬 머리말을 모두 뽑고, 각 머리말이 행위자 조건을 만족할 때만 돌려준다.
 fn agent_heads(subj: &str) -> Option<Vec<String>> {
     let mut phrases = Vec::new();
@@ -314,21 +370,10 @@ fn agent_heads(subj: &str) -> Option<Vec<String>> {
             words.pop();
         }
         let last = *words.last()?;
+        let word_count = words.len();
         for raw_part in last.split('·') {
-            let head = raw_part
-                .strip_suffix("등")
-                .filter(|h| !h.is_empty())
-                .unwrap_or(raw_part);
-            if head.is_empty() {
-                return None;
-            }
-            let ok = if py::is_match(&NOT_AGENT_RX, head) {
-                // `정기 검사` 처럼 꾸미는 말이 붙으면 일의 이름이다.
-                words.len() == 1 && py::is_match(&AGENT_ALONE_RX, head)
-            } else {
-                py::is_match(&AGENT_RX, head)
-            };
-            if !ok {
+            let head = trim_head_suffixes(raw_part);
+            if head.is_empty() || !is_agent_head(head, word_count) {
                 return None;
             }
             heads.push(head.to_string());
@@ -385,30 +430,87 @@ fn topic_of(r: &V) -> Option<Topic> {
     })
 }
 
+/// 단일 병렬 조각(`phrase`)의 머리말에 행위자나 대명사 대상(`자신`·`상대방`, 복수 `들`·포괄 `등` 포함)이
+/// 하나라도 들어 있는지 판정한다. 조각 전체 어절 수(`word_count`)를 보존하므로 `정기 검사`(2어절 비-행위자)와
+/// `검사`(1어절 행위자)의 구분이 유지된다.
+fn phrase_has_agent_or_target(phrase: &str) -> bool {
+    let phrase = trim_spaced_deung(phrase);
+    if let Some(inner) = strip_enclosing_parens(phrase) {
+        return split_top_conj(inner)
+            .into_iter()
+            .any(phrase_has_agent_or_target);
+    }
+    let flat: String = phrase
+        .chars()
+        .filter(|c| !matches!(c, '(' | ')' | '[' | ']'))
+        .collect();
+    let mut words = split_ws(&flat);
+    if words.last() == Some(&"등") {
+        words.pop();
+    }
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    let word_count = words.len();
+    last.split('·').any(|raw_part| {
+        let head = trim_head_suffixes(raw_part);
+        !head.is_empty()
+            && (matches!(head, "자신" | "상대방") || is_agent_head(head, word_count))
+    })
+}
+
+/// `-에는` 어간(`stem`)의 병렬 조각 가운데 하나라도 행위자·대상이면 `true` 를 돌려준다.
+/// 다만 `(당사자 또는 관계인)의 신청을 받은 다음에` 를 파서가 `(당사자 또는 (관계인의 신청을 받은 다음에))` 로
+/// 묶은 대안 트리처럼 마지막 조각이 관형절을 거느린 시간·상황 의존명사(`다음`·`이후`·`후`·`뒤`·`전`·`때`·
+/// `경우`·`바`·`이상`)이고 첫 어절에 관형·논항 격조사가 붙은 경우에는 마지막 조각을 기준으로 판정한다.
+fn stem_has_any_agent_or_target(stem: &str) -> bool {
+    const ADVERBIAL_BOUND_HEADS: &[&str] = &[
+        "다음", "이후", "후", "뒤", "전", "때", "경우", "바", "이상",
+    ];
+    const CLAUSE_CASE_SUFFIXES: &[&str] = &["에서", "에게", "으로", "의", "을", "를", "이", "가", "로"];
+    let parts = split_top_conj(stem);
+    if parts.len() > 1 {
+        let last_flat: String = parts[parts.len() - 1]
+            .chars()
+            .filter(|c| !matches!(c, '(' | ')' | '[' | ']'))
+            .collect();
+        let last_words = split_ws(&last_flat);
+        if last_words.len() >= 2
+            && last_words
+                .last()
+                .is_some_and(|w| ADVERBIAL_BOUND_HEADS.contains(w))
+            && last_words
+                .first()
+                .is_some_and(|w| CLAUSE_CASE_SUFFIXES.iter().any(|sfx| w.ends_with(sfx)))
+        {
+            return phrase_has_agent_or_target(parts[parts.len() - 1]);
+        }
+    }
+    parts.into_iter().any(phrase_has_agent_or_target)
+}
+
 /// `-에는` 이 `-에`+`-는` 으로 쪼개져 생긴 비-행위자 부사어 분절 주어인가.
 /// 격자(`grammar::compute_tags`)는 `에는` 어절에 `DAT` 와 함께 `TOP` 읽기(`…에`)를 내고,
 /// 파서는 `다음에는`·`이후에는`·`후에는` 같은 시간·상황 부사어를 `…에`+`는` 주제어로 읽어
 /// `subj="…에"` 인 IR을 하나 더 만든다. 원문에 `…에는` 어절이 있고 주어의 끝 어절이 그 `…에`
-/// 꼴이며, 끝의 `에` 를 뗀 어간이 다른 행위자·처분 대상(`당사자`·`본인`·`위반하는 자`·
-/// `그 사업자`·`시장` 등)이 아닐 때만 부사어 분절로 보아 주체가 빈 절로 처리한다(fail-closed:
-/// 제3 행위자·대상이 `-에는` 으로 나오거나 어간이 비면 분절로 보지 않고 주제를 넘기지 않는다).
+/// 꼴이며, 끝의 `에` 를 뗀 어간의 병렬 조각 중 어느 것도 다른 행위자·처분 대상(`당사자`·`본인`·
+/// `위반하는 자`·`그 사업자`·`시장`·`당사자·서류`·`당사자들`·`관계 부처` 등)이 아닐 때만
+/// 부사어 분절로 보아 주체가 빈 절로 처리한다(fail-closed: 제3 행위자·대상이 하나라도
+/// `-에는` 에 섞이거나 어간이 비면 분절로 보지 않고 주제를 넘기지 않는다).
 fn is_eneun_split_subject(ir: &V, text: &str) -> bool {
     let subj = str_of(ir, "subj");
-    let clean = subj.trim_matches(['(', ')', '[', ']']);
-    let Some(stem) = clean.strip_suffix('에') else {
+    let unwrapped = strip_enclosing_brackets(subj);
+    let Some(stem_raw) = unwrapped.strip_suffix('에') else {
         return false;
     };
-    let words = split_ws(clean);
-    let Some(last) = words.last() else {
+    let words = split_ws(unwrapped);
+    let Some(raw_last) = words.last() else {
         return false;
     };
+    let last = raw_last.trim_matches(['(', ')', '[', ']']);
     let stem_last = last.strip_suffix('에').unwrap_or("");
-    let stem_tail = stem_last.rsplit('·').next().unwrap_or("");
-    if stem_last.is_empty()
-        || matches!(stem_tail, "자신" | "상대방")
-        || agent_heads(stem).is_some()
-        || agent_heads(stem_tail).is_some()
-    {
+    let stem = strip_enclosing_brackets(stem_raw);
+    if stem_last.is_empty() || stem.is_empty() || stem_has_any_agent_or_target(stem) {
         return false;
     }
     let surface = format!("{last}는");
@@ -449,12 +551,9 @@ fn accepts(r: &V, topic: &Topic) -> bool {
             let Some(stem) = w.strip_suffix(j) else {
                 return false;
             };
-            (matches!(stem, "본인" | "자신") && *j == "의")
+            (matches!(trim_head_suffixes(stem), "본인" | "자신") && *j == "의")
                 || stem.split('·').any(|raw_part| {
-                    let part = raw_part
-                        .strip_suffix("등")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(raw_part);
+                    let part = trim_head_suffixes(raw_part);
                     topic.heads.iter().any(|h| {
                         part == h
                             || (part.chars().count() >= 2
