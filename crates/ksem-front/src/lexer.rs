@@ -371,7 +371,13 @@ pub fn clean(s: &str, article: bool) -> String {
 }
 
 // ================================================================ 2. split
-static SENT_END: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<=[다음함임됨라])\.(?:["'”’」』])?(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
+// 마침표 뒤 닫는 괄호류(`」`·`』`·`]`·`)`, 중첩 포함)가 이어지거나, 닫는 괄호류 뒤에
+// 마침표가 오는 꼴(`「한다」.`)도 문장 종결로 본다. 뒤에 조사(`」로`)가 붙으면 종결이 아니다.
+static SENT_END: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<=[다음함임됨라])\.(?:["'”’」』\])])*(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
+// 닫는 괄호류 뒤 마침표(`「한다」.`) 후보. 괄호 앞 글자가 종결 어미인지는 코드에서 가린다
+// (look-behind 가변 길이를 정규식이 허용하지 않는다).
+static SENT_END_AFTER_CLOSER: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?<=[」』\])])\.(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
 
 /// `ksem.sentences(text)`. 짝이 맞는 괄호 안의 마침표에서는 자르지 않는다(#45).
 pub fn sentences(text: &str) -> Vec<String> {
@@ -384,16 +390,41 @@ pub fn sentences(text: &str) -> Vec<String> {
             out.push(p.to_string());
         }
     };
-    for m in SENT_END.find_iter(text) {
+    let mut ends: Vec<(usize, usize, bool)> = SENT_END
+        .find_iter(text)
+        .map(|m| {
+            let m = m.expect("정규식 실행");
+            (m.start(), m.end(), false)
+        })
+        .collect();
+    for m in SENT_END_AFTER_CLOSER.find_iter(text) {
         let m = m.expect("정규식 실행");
-        // `…한다.」 군수는` 처럼 마침표 바로 뒤 닫는 낫표에서 구간이 끝나면 문장 경계다.
-        let bracket_closed = text[m.start()..].starts_with(".」") || text[m.start()..].starts_with(".』");
-        let closer_end = m.start() + 1 + '」'.len_utf8();
-        if spans.contain(m.start()) && !(bracket_closed && spans.closes_at(closer_end)) {
+        // 괄호 묶음 바로 앞 글자가 종결 어미(`한다」.`)일 때만 문장 종결이다.
+        let stem = text[..m.start()].trim_end_matches(['」', '』', ']', ')']);
+        if stem.chars().last().is_some_and(|c| "다음함임됨라".contains(c)) {
+            ends.push((m.start(), m.end(), true));
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    for (m_start, end, after_closer) in ends {
+        // `…한다.」 군수는`·`…한다.] 군수는`·`…한다.」』 군수는` 처럼 마침표 바로 뒤
+        // 닫는 괄호류(중첩 포함)에서 가장 바깥 구간이 끝나면 문장 경계다.
+        let after_period = &text[m_start + 1..];
+        let closers_len =
+            after_period.len() - after_period.trim_start_matches(['」', '』', ']', ')']).len();
+        let bracket_closed = closers_len > 0 && spans.closes_at(m_start + 1 + closers_len);
+        if spans.contain(m_start) && !bracket_closed {
             continue;
         }
-        push(&text[last..m.start()]);
-        last = m.end();
+        // `「한다」.` 꼴은 닫는 괄호가 문장 끝에 남아 서술어 판정을 막으므로 떼어 낸다.
+        let seg = &text[last..m_start];
+        push(if after_closer {
+            seg.trim_end_matches(['」', '』', ']', ')'])
+        } else {
+            seg
+        });
+        last = end;
     }
     push(&text[last..]);
     out

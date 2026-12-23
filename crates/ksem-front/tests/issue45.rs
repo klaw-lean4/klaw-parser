@@ -669,3 +669,48 @@ fn headless_je_range_end_across_sentences_keeps_subjects() {
         "입력: {inside}"
     );
 }
+
+/// 적대 검증 validNB-1(7995157037): 괄호 종결 문장 경계가 `.」`·`.』`만 처리해
+/// `[한다.]`·`(한다.)`·중첩 `『「한다.」』`·`「한다」.` 꼴에서 뒤 문장 규범이 침묵 유실됐다.
+/// 양성: 네 꼴 모두 2문장으로 갈리고 시장·군수 규범이 남는다. 음성 대조: 닫는 괄호 뒤
+/// 조사 후속(`」로`)과 인용 안 마침표는 경계가 아니다.
+#[test]
+fn bracket_closed_sentence_end_all_closer_forms() {
+    for text in [
+        "시장은 [제출하여야 한다.] 군수는 보관하여야 한다.",
+        "시장은 (제출하여야 한다.) 군수는 보관하여야 한다.",
+        "시장은 『「제출하여야 한다.」』 군수는 보관하여야 한다.",
+        "시장은 「제출하여야 한다」. 군수는 보관하여야 한다.",
+    ] {
+        assert_eq!(sentences(text).len(), 2, "입력: {text}");
+        assert_eq!(
+            norms(text).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+            vec!["시장", "군수"],
+            "입력: {text}"
+        );
+    }
+    // 범위 앵커 사슬에서도 같은 경계가 살아 3문장·주체가 유지된다.
+    let chain = "시장은 별표1)부터 [제출하여야 한다.] 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다.";
+    assert_eq!(sentences(chain).len(), 3, "입력: {chain}");
+    assert_eq!(
+        norms(chain).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+        vec!["시장", "군수", "도지사"],
+        "입력: {chain}"
+    );
+    // 음성 대조 1: 닫는 괄호 뒤에 조사가 붙으면 경계가 아니다.
+    for text in [
+        "시장은 「제출하여야 한다.」로 정한다. 군수는 보관하여야 한다.",
+        "시장은 [제출하여야 한다.]로 정한다. 군수는 보관하여야 한다.",
+        "시장은 (제출하여야 한다.)로 정한다. 군수는 보관하여야 한다.",
+    ] {
+        assert_eq!(sentences(text).len(), 2, "입력: {text}");
+        assert_eq!(
+            norms(text).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+            vec!["시장", "군수"],
+            "입력: {text}"
+        );
+    }
+    // 음성 대조 2: 인용 안 마침표+조사는 종전대로 한 문장이다.
+    let quoted = "시장은 「제2조. 이하 같다.」로 정한다.";
+    assert_eq!(sentences(quoted).len(), 1, "입력: {quoted}");
+}
