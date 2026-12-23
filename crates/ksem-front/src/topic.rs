@@ -13,7 +13,8 @@ use std::sync::LazyLock;
 static AGENT_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?:장|자|관|청|위원|공무원|직원|임원|교원|의원|회원|조합원|종업원|사원|선원|요원|교직원|인|주|사|감|회|국가|정부|국민|누구|사람",
-        r"|법원|병원|학원|대학원|기술원|연구원|감사원|인증원|평가원|진흥원|정보원|개발원|관리원|교육원|연수원|보건원|의료원|조합|단체|기관|부처|부서|관서|관공서|경찰서|소방서|세무서|업체|은행|은행원",
+        r"|시민|주민|농민|어민|군민|도민|면민|거래처|객",
+        r"|법원|병원|학원|대학원|기술원|연구원|감사원|감독원|인증원|평가원|진흥원|정보원|개발원|관리원|교육원|연수원|보건원|의료원|조합|단체|기관|부처|부서|관서|관공서|경찰서|소방서|세무서|업체|은행|은행원",
         r"|본부|사업부|집행부|사업소|사무소|연구소|영업소|출장소|보건소|검역소|관리소|상담소|진료소|검사소|관측소|등기소|파출소|교도소|구치소|분소|지소|지구대|본점|지점|지부|팀",
         r"|공단|재단|사업단|추진단|기획단|지원단|조사단|점검단|평가단|자문단|실사단|심사단|검증단|연구단|운영단|관리단|대표단|사절단|선수단|봉사단|감시단|단속단|기동단|대책단|실무단|구조단",
         r"|전담반|점검반|조사반|대책반|실무반|지원반|단속반|기동반|근무반|작업반|상황반|수사반|감시반|통제반|대응반|복구반|구조반|구호반|운영반|관리반",
@@ -36,7 +37,7 @@ static NOT_AGENT_RX: LazyLock<Regex> = LazyLock::new(|| {
 /// 위의 말 가운데 홀로 쓰이면 사람이나 기관인 것.
 static AGENT_ALONE_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"^(?:(?:군|특별|담당|주임)?검사|(?:상임|비상임)?감사|공사|(?:한국|대한)\S*공사|의사|한의사|치과의사|수의사|주주|(?:\S+특별|\S+광역|\S*특별자치)?시청)$",
+        r"^(?:(?:군|특별|담당|주임)?검사|(?:상임|비상임)?감사|공사|(?:한국|대한)\S*공사|의사|한의사|치과의사|수의사|주주|(?:\S*특별|\S*광역|\S*특별자치)?시청)$",
     )
 });
 
@@ -316,8 +317,9 @@ fn trim_head_suffixes(raw: &str) -> &str {
 
 fn is_agent_head(head: &str, phrase_word_count: usize) -> bool {
     if py::is_match(&NOT_AGENT_RX, head) {
-        // `정기 검사` 처럼 꾸미는 말이 붙으면 일의 이름이다.
-        phrase_word_count == 1 && py::is_match(&AGENT_ALONE_RX, head)
+        // `정기 검사` 처럼 꾸미는 말이 붙으면 일의 이름이다. 다만 `관할 시청`·`해당 시청`은
+        // 꾸미는 말이 붙어도 기관명이므로 `시청`은 여러 어절이어도 행위자로 본다.
+        (phrase_word_count == 1 || head == "시청") && py::is_match(&AGENT_ALONE_RX, head)
     } else {
         py::is_match(&AGENT_RX, head)
     }
@@ -441,9 +443,39 @@ const ADVERBIAL_BOUND_HEADS: &[&str] = &[
 ];
 const CLAUSE_CASE_SUFFIXES: &[&str] = &["에서", "에게", "으로", "의", "을", "를", "이", "가", "로"];
 /// 주제 상속 쪽에서는 다의어(`나머지 반은`·`제1단은` 등) 오탐 위험이 있어 `AGENT_RX`에 넣지 않되,
-/// `-에는` 부사어 분절 판정에서는 단독 어절·병렬 조각(`소관 국에는`·`담당 과에는`·`실·국·과에는`)으로 쓰일 때
-/// 행정 조직 단위 대상을 나타내므로 분절에서 제외한다.
-const ORG_UNIT_1SYL_TARGETS: &[&str] = &["국", "과", "실", "팀", "반", "단"];
+/// `-에는` 부사어 분절 판정에서는 단독 어절·병렬 조각(`소관 국에는`·`담당 과에는`·`실·국·과에는`·
+/// `시·군·구에는`·`시·도에는`·`특별시에는`)으로 쓰일 때 행정 조직 단위 대상을 나타내므로 분절에서 제외한다.
+const ORG_UNIT_TARGETS: &[&str] = &[
+    "국",
+    "과",
+    "실",
+    "팀",
+    "반",
+    "단",
+    "시",
+    "군",
+    "구",
+    "도",
+    "특별시",
+    "광역시",
+    "특별자치시",
+    "자치시",
+    "특별자치도",
+    "자치도",
+];
+/// 대명사·대상 머리말 뒤에 수량·부분 표현이 끼어 끝 어절이 이 말이 된 `-에는` 구
+/// (`그들 모두에는`·`이들 중에는`·`당사자 모두에는`). 앞 어절까지 행위자·대상으로 본다.
+const QUANTIFIER_TAIL_WORDS: &[&str] = &[
+    "모두",
+    "전부",
+    "일부",
+    "중",
+    "대부분",
+    "전원",
+    "일동",
+    "각자",
+    "각각",
+];
 
 fn is_pronoun_or_honorific_target(no_deung: &str, head: &str) -> bool {
     matches!(no_deung, "이들" | "그들" | "저들")
@@ -470,6 +502,39 @@ fn is_pronoun_or_honorific_target(no_deung: &str, head: &str) -> bool {
 /// 단일 병렬 조각(`phrase`)의 머리말에 행위자, 1음절 조직 단위, 또는 대명사·호칭 대상(`이들`·`그들`·`저들`·
 /// `이분들`·`그분들`·`여러분`·`당신들`·`자신`·`상대방` 등)이 하나라도 들어 있는지 판정한다.
 /// 조각 전체 어절 수(`word_count`)를 보존하므로 `정기 검사`(2어절 비-행위자)와 `검사`(1어절 행위자)의 구분이 유지된다.
+fn part_has_agent_or_target(raw_part: &str, word_count: usize) -> bool {
+    let raw_part = raw_part.trim_matches(',');
+    let no_deung = raw_part
+        .strip_suffix("등")
+        .filter(|h| !h.is_empty())
+        .unwrap_or(raw_part);
+    let head = trim_head_suffixes(raw_part);
+    !head.is_empty()
+        && (is_pronoun_or_honorific_target(no_deung, head)
+            || ORG_UNIT_TARGETS.contains(&head)
+            || is_agent_head(head, word_count))
+}
+
+/// `/`·`·` 주위의 공백을 걷어 낸다. `당사자 /서류`·`당사자/ 서류`·`시장 · 군수` 처럼 한쪽에만
+/// 공백이 있으면 병렬 조각이 어절 경계에서 갈려 끝 어절 판정에서 빠지기 때문이다.
+fn glue_sep_whitespace(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if py::is_space(ch) {
+            let prev = chars[..i].iter().rev().find(|&&c| !py::is_space(c));
+            let next = chars[i + 1..].iter().find(|&&c| !py::is_space(c));
+            if prev.is_some_and(|&c| matches!(c, '/' | '·'))
+                || next.is_some_and(|&c| matches!(c, '/' | '·'))
+            {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn phrase_has_agent_or_target(phrase: &str) -> bool {
     let phrase = trim_spaced_deung(phrase);
     let unwrapped = strip_enclosing_brackets(phrase);
@@ -482,6 +547,7 @@ fn phrase_has_agent_or_target(phrase: &str) -> bool {
         .chars()
         .filter(|c| !matches!(c, '(' | ')' | '[' | ']'))
         .collect();
+    let flat = glue_sep_whitespace(&flat);
     let mut words = split_ws(&flat);
     if words.last() == Some(&"등") {
         words.pop();
@@ -493,18 +559,19 @@ fn phrase_has_agent_or_target(phrase: &str) -> bool {
         return false;
     };
     let word_count = words.len();
-    last.split(['·', '/']).any(|raw_part| {
-        let raw_part = raw_part.trim_matches(',');
-        let no_deung = raw_part
-            .strip_suffix("등")
-            .filter(|h| !h.is_empty())
-            .unwrap_or(raw_part);
-        let head = trim_head_suffixes(raw_part);
-        !head.is_empty()
-            && (is_pronoun_or_honorific_target(no_deung, head)
-                || ORG_UNIT_1SYL_TARGETS.contains(&head)
-                || is_agent_head(head, word_count))
-    })
+    if last
+        .split(['·', '/'])
+        .any(|raw_part| part_has_agent_or_target(raw_part, word_count))
+    {
+        return true;
+    }
+    QUANTIFIER_TAIL_WORDS.contains(&trim_head_suffixes(last.trim_matches(',')))
+        && word_count >= 2
+        && words[..word_count - 1].iter().any(|w| {
+            let w = w.trim_matches(',');
+            w.split(['·', '/'])
+                .any(|raw_part| part_has_agent_or_target(raw_part, word_count))
+        })
 }
 
 /// `-에는` 어간(`stem`)의 병렬 조각 가운데 하나라도 행위자·대상이면 `true` 를 돌려준다.
