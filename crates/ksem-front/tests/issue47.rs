@@ -4,14 +4,18 @@ use ksem_front::{handle, kterm, parse_ast_units_with_table, read_ast_units_jsonl
 use serde_json::{json, Value};
 
 fn clauses(t: &str) -> Vec<Value> {
-    let r: Value = serde_json::from_str(&handle(&json!({"op": "text", "text": t}).to_string())).unwrap();
+    let r: Value =
+        serde_json::from_str(&handle(&json!({"op": "text", "text": t}).to_string())).unwrap();
     r["out"].as_array().unwrap().clone()
 }
 
 #[test]
 fn inherited_subject_is_marked_with_source_clause() {
     let out = clauses("시장은 계획을 수립하고, 그 내용을 공고하며, 결과를 보고하여야 한다.");
-    assert!(out[0]["ir"][0].get("subj_from").is_none(), "원문에 있던 주체에는 표시가 없다");
+    assert!(
+        out[0]["ir"][0].get("subj_from").is_none(),
+        "원문에 있던 주체에는 표시가 없다"
+    );
     assert_eq!(out[2]["ir"][0]["subj"], "시장");
     assert_eq!(out[2]["ir"][0]["subj_from"], out[0]["clause"]);
     for ir in out[2]["ir"].as_array().unwrap() {
@@ -22,7 +26,8 @@ fn inherited_subject_is_marked_with_source_clause() {
 /// 앞 절의 ⟦R0⟧ 는 뒤 절에서 다른 참조를 가리키므로 원문으로 풀어 넣는다.
 #[test]
 fn reference_marks_are_resolved_before_crossing_clauses() {
-    let out = clauses("제1항에 따른 시장은 서류를 검토하여야 하며, 제2항에 따른 결과를 통지하여야 한다.");
+    let out =
+        clauses("제1항에 따른 시장은 서류를 검토하여야 하며, 제2항에 따른 결과를 통지하여야 한다.");
     assert_eq!(out[1]["refs"], json!(["제2항"]));
     assert_eq!(out[1]["ir"][0]["subj"], "제1항에 따른 시장");
 }
@@ -41,7 +46,10 @@ fn uncertain_topics_are_not_inherited() {
     ] {
         let out = clauses(t);
         let last = &out.last().unwrap()["ir"][0];
-        assert!(last["subj"].is_null() && last.get("subj_from").is_none(), "{t}: {last}");
+        assert!(
+            last["subj"].is_null() && last.get("subj_from").is_none(),
+            "{t}: {last}"
+        );
     }
 }
 
@@ -61,8 +69,54 @@ fn sentence_ir_v1_carries_only_written_subjects() {
     .map(|v| v.to_string())
     .join("\n");
     let (_, units) = read_ast_units_jsonl(&ast).unwrap();
-    let rows = serde_json::to_value(parse_ast_units_with_table(&units, &kterm::TABLE).unwrap().0).unwrap().to_string();
+    let rows = serde_json::to_value(parse_ast_units_with_table(&units, &kterm::TABLE).unwrap().0)
+        .unwrap()
+        .to_string();
     assert_eq!(rows.matches("\"subject\":\"군인등\"").count(), 1, "{rows}");
     assert_eq!(rows.matches("\"subject\":null").count(), 1, "{rows}");
     assert!(!rows.contains("subj_from"));
+}
+
+/// INV-10: `-에는` 부사어 분절(`다음에는`·`그 다음에는`)은 모든 IR 에 주제를 채우지만,
+/// 제3 행위자·대상(`위반하는 자에는`·`당사자에는`·`본인에는`·`시장에는`)은 분절로 오독하지 않고
+/// 중간 절에 끼어도 앞 주제가 뒤 절로 새지 않는다.
+#[test]
+fn inv10_eneun_adverbial_inherits_while_agent_target_stays_empty_and_blocks_carry() {
+    for pos in [
+        "사업자는 신고하여야 하며, 행정처분을 신청한 다음에는 하여야 한다.",
+        "사업자는 신고하여야 하며, 그 다음에는 결과를 보고하여야 한다.",
+        "사업자는 신고하여야 하며, 이전 또는 다음에는 결과를 보고하여야 한다.",
+    ] {
+        let out = clauses(pos);
+        for ir in out[1]["ir"].as_array().unwrap() {
+            assert_eq!(ir["subj"], "사업자", "{pos}: {ir}");
+            assert_eq!(ir["subj_from"], 0, "{pos}: {ir}");
+        }
+    }
+
+    for neg in [
+        "사업자는 안전기준을 준수하여야 하며, 이를 위반하는 자에는 등록을 취소할 수 있다.",
+        "신청인은 서류를 제출하여야 하며, 거짓으로 신청한 자에는 허가를 취소하여야 한다.",
+        "사업자는 신고하여야 하며, 그 위반자에는 시정을 명할 수 있다.",
+        "사업자는 신고하여야 하며, 당사자에는 청문을 실시하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 본인에는 심사 결과를 통지하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 자신에는 결과를 통지하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 상대방에는 결과를 통지하여야 한다.",
+        "사업자는 신고하여야 하며, 서류·당사자에는 기재하여야 한다.",
+        "사업자는 신고하여야 하며, 서류 또는 당사자에는 기재하여야 한다.",
+        "사업자는 신고하여야 하며, 서류 또는 당사자에는 통보하여야 하고, 결과를 공고하여야 한다.",
+        "사업자는 신고하여야 하며, 관계 기관에는 통보하여야 하고, 결과를 공고하여야 한다.",
+    ] {
+        let out = clauses(neg);
+        for cl in &out[1..] {
+            for ir in cl["ir"].as_array().unwrap() {
+                assert!(
+                    ir["subj"] != "사업자"
+                        && ir["subj"] != "신청인"
+                        && ir.get("subj_from").is_none(),
+                    "{neg}: {cl}"
+                );
+            }
+        }
+    }
 }

@@ -385,18 +385,30 @@ fn topic_of(r: &V) -> Option<Topic> {
     })
 }
 
-/// `-에는` 이 `-에`+`-는` 으로 쪼개져 생긴 주어인가.
+/// `-에는` 이 `-에`+`-는` 으로 쪼개져 생긴 비-행위자 부사어 분절 주어인가.
 /// 격자(`grammar::compute_tags`)는 `에는` 어절에 `DAT` 와 함께 `TOP` 읽기(`…에`)를 내고,
-/// 파서는 `다음에는`·`이후에는`·`후에는` 같은 시간 부사어를 `…에`+`는` 주제어로 읽어
+/// 파서는 `다음에는`·`이후에는`·`후에는` 같은 시간·상황 부사어를 `…에`+`는` 주제어로 읽어
 /// `subj="…에"` 인 IR을 하나 더 만든다. 원문에 `…에는` 어절이 있고 주어의 끝 어절이 그 `…에`
-/// 꼴이면 시간·대상 부사어가 주어 자리에 들어간 분절이라 주체가 빈 절로 본다.
+/// 꼴이며, 끝의 `에` 를 뗀 어간이 다른 행위자·처분 대상(`당사자`·`본인`·`위반하는 자`·
+/// `그 사업자`·`시장` 등)이 아닐 때만 부사어 분절로 보아 주체가 빈 절로 처리한다(fail-closed:
+/// 제3 행위자·대상이 `-에는` 으로 나오거나 어간이 비면 분절로 보지 않고 주제를 넘기지 않는다).
 fn is_eneun_split_subject(ir: &V, text: &str) -> bool {
     let subj = str_of(ir, "subj");
-    let words = split_ws(subj);
+    let clean = subj.trim_matches(['(', ')', '[', ']']);
+    let Some(stem) = clean.strip_suffix('에') else {
+        return false;
+    };
+    let words = split_ws(clean);
     let Some(last) = words.last() else {
         return false;
     };
-    if !last.ends_with('에') {
+    let stem_last = last.strip_suffix('에').unwrap_or("");
+    let stem_tail = stem_last.rsplit('·').next().unwrap_or("");
+    if stem_last.is_empty()
+        || matches!(stem_tail, "자신" | "상대방")
+        || agent_heads(stem).is_some()
+        || agent_heads(stem_tail).is_some()
+    {
         return false;
     }
     let surface = format!("{last}는");

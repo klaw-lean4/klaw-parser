@@ -95,3 +95,56 @@ fn wrong_values_and_broken_tables_are_rejected() {
     assert!(parse_table("0\t문장\tOBL\t주체\t목적어\n").is_err());
     assert!(parse_table("0\t문장\tOBL\t\t목적어\t하\n").is_err());
 }
+
+/// INV-10 내용 기반 앵커: 행번호 고정 대신 문장 리터럴로 `-에는` 부사어 분절 상속(양성)과
+/// 처분 가드·제3 행위자/대상 `-에는` 비분절 차단(음성) 대조 쌍이 표에 고정되어 있음을 검증한다.
+#[test]
+fn inv10_eneun_split_anchors_are_matched_by_content() {
+    let cases = parse_table(TABLE).expect("norm_values.tsv");
+    let find_case = |needle: &str| -> &Case {
+        cases
+            .iter()
+            .find(|c| c.text == needle)
+            .unwrap_or_else(|| panic!("표에서 문장 내용 앵커를 찾지 못함: {needle}"))
+    };
+
+    // 양성(부사어 `-에는` 분절 -> 앞 절 주제 상속): `다음에는` 및 지시어 결합 `그 다음에는`
+    for pos in [
+        "사업자는 신고하여야 하며, 행정처분을 신청한 다음에는 하여야 한다.",
+        "사업자는 신고하여야 하며, 그 다음에는 결과를 보고하여야 한다.",
+    ] {
+        let c = find_case(pos);
+        assert_eq!(
+            c.clauses.last().unwrap()[1],
+            "사업자",
+            "양성 앵커 기대값 불일치: {pos}"
+        );
+        assert_eq!(
+            read_values(pos).unwrap(),
+            c.clauses,
+            "양성 앵커 실측 불일치: {pos}"
+        );
+    }
+
+    // 음성(처분 가드 `징계를 명한 다음에는` 및 제3 행위자·대상 `-에는` 비분절 -> 뒤 절 주체 빈 값)
+    for neg in [
+        "사업자는 신고하여야 하며, 징계를 명한 다음에는 통지하여야 한다.",
+        "사업자는 안전기준을 준수하여야 하며, 이를 위반하는 자에는 등록을 취소할 수 있다.",
+        "신청인은 서류를 제출하여야 하며, 거짓으로 신청한 자에는 허가를 취소하여야 한다.",
+        "사업자는 신고하여야 하며, 당사자에는 청문을 실시하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 본인에는 심사 결과를 통지하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 상대방에는 결과를 통지하여야 한다.",
+    ] {
+        let c = find_case(neg);
+        assert_eq!(
+            c.clauses.last().unwrap()[1],
+            "-",
+            "음성 앵커 기대값 불일치: {neg}"
+        );
+        assert_eq!(
+            read_values(neg).unwrap(),
+            c.clauses,
+            "음성 앵커 실측 불일치: {neg}"
+        );
+    }
+}
