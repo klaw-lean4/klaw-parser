@@ -604,6 +604,39 @@ fn quoted_period_inside_anchor_sentence_keeps_full_parens() {
 /// 넘어 앞 문장의 진짜 괄호 `)`를 목록 번호로 밀어내 문장을 병합하지 않는다. 양성: 2·3문장 사슬이
 /// 각각 유지되고 주체가 남는다. 음성 대조: `가목3)까지` 사슬과 괄호 안 `제3호)까지`는 종전대로다.
 #[test]
+fn bracket_closed_sentence_end_keeps_subjects() {
+    // 양성: 닫는 낫표·겹낫표 바로 뒤 공백으로 다음 문장이 오면 문장 경계다.
+    for text in [
+        "시장은 서류(별표 2)부터 「제출하여야 한다.」 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)부터 『제출하여야 한다.』 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다.",
+    ] {
+        assert_eq!(sentences(text).len(), 3, "입력: {text}");
+        assert_eq!(parens_args(text).0, vec!["별표 2".to_string()], "입력: {text}");
+        assert_eq!(
+            norms(text).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+            vec!["시장", "군수", "도지사"],
+            "입력: {text}"
+        );
+    }
+    // 음성 대조 1: 인용 안 마침표는 경계가 아니어서 괄호가 온전하다.
+    let quoted = "시장은 별표1)부터 「제2조. 이하 같다」에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.";
+    assert_eq!(sentences(quoted).len(), 1, "입력: {quoted}");
+    assert_eq!(
+        parens_args(quoted).0.last().map(String::as_str),
+        Some("구청장, 2)와 군수를 포함하고 별표4"),
+        "입력: {quoted}"
+    );
+    // 음성 대조 2: 닫는 낫표 뒤에 조사가 붙으면(`」로 정한다`) 경계가 아니다.
+    let amend = "시장은 서류(별표 2)부터 「제출하여야 한다.」로 정한다. 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다.";
+    assert_eq!(sentences(amend).len(), 3, "입력: {amend}");
+    assert_eq!(
+        norms(amend).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+        vec!["시장", "군수", "도지사"],
+        "입력: {amend}"
+    );
+}
+
+#[test]
 fn headless_je_range_end_across_sentences_keeps_subjects() {
     let two = "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 제3)까지 보관하여야 한다.";
     assert_eq!(sentences(two).len(), 2, "입력: {two}");

@@ -386,7 +386,10 @@ pub fn sentences(text: &str) -> Vec<String> {
     };
     for m in SENT_END.find_iter(text) {
         let m = m.expect("정규식 실행");
-        if spans.contain(m.start()) {
+        // `…한다.」 군수는` 처럼 마침표 바로 뒤 닫는 낫표에서 구간이 끝나면 문장 경계다.
+        let bracket_closed = text[m.start()..].starts_with(".」") || text[m.start()..].starts_with(".』");
+        let closer_end = m.start() + 1 + '」'.len_utf8();
+        if spans.contain(m.start()) && !(bracket_closed && spans.closes_at(closer_end)) {
             continue;
         }
         push(&text[last..m.start()]);

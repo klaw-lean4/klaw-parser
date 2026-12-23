@@ -82,6 +82,15 @@ fn has_range_anchor(p: &str) -> bool {
             ')' | ']' | '」' | '』' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        // `…한다.」 군수는` 처럼 마침표 바로 뒤에 닫는 괄호류가 오고 그 뒤가 공백/끝이면
+        // 괄호 깊이 안이라도 문장 경계다. 인용 안 마침표(`「제2조. 이하」`)는 뒤가 공백이라 제외된다.
+        if ch == '.' && next.starts_with(['」', '』', ']', ')']) {
+            let rest = next.trim_start_matches(['」', '』', ']', ')']);
+            if rest.chars().next().map_or(true, is_space) {
+                sent_end = i;
+                break;
+            }
+        }
         if depth > 0 {
             continue;
         }
@@ -383,6 +392,11 @@ impl Spans {
 
     pub fn contain(&self, pos: usize) -> bool {
         self.0.get(self.0.partition_point(|p| p.1 <= pos)).is_some_and(|p| p.0 < pos)
+    }
+
+    /// 가장 바깥 괄호 구간이 정확히 `end` 에서 닫히는지.
+    pub fn closes_at(&self, end: usize) -> bool {
+        self.0.iter().any(|p| p.1 == end)
     }
 }
 
