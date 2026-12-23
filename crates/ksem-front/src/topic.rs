@@ -245,7 +245,7 @@ fn split_top_conj(s: &str) -> Vec<&str> {
                 i += ch.len_utf8();
             }
             _ if depth == 0 => {
-                if let Some(sep) = [" 또는 ", " 및 ", ", ", " / "]
+                if let Some(sep) = [" 또는 ", " 및 ", ", ", " / ", " · "]
                     .into_iter()
                     .find(|sep| s[i..].starts_with(sep))
                 {
@@ -296,6 +296,28 @@ fn collect_conjunct_phrases<'a>(s: &'a str, out: &mut Vec<&'a str>) {
                 collect_conjunct_phrases(&s[idx..], out);
                 return;
             }
+        }
+    }
+    let top = split_top_conj(s);
+    if top.len() > 1 {
+        let first_flat: String = top[0]
+            .chars()
+            .filter(|c| !matches!(c, '(' | ')' | '[' | ']'))
+            .collect();
+        let first_words = split_ws(&first_flat);
+        // `제1항 / 제2항에 따른 시장`처럼 앞 조각이 참조 자리표시자(`⟦R0⟧`)나 순수 조항 수식뿐이면
+        // 전체 구의 수식어 병렬이므로 쪼개지 않고, `제1항에 따른 서류 / 제2항에 따른 시장`·
+        // `시 소속 서류 · 군 소속 공무원`처럼 앞 조각 자체가 독립 명사구일 때만 조각별로 나눈다.
+        let is_modifier_only = first_words
+            .last()
+            .is_some_and(|w| w.starts_with('⟦') && w.ends_with('⟧'));
+        if !is_modifier_only {
+            for part in top {
+                if !part.is_empty() {
+                    out.push(part);
+                }
+            }
+            return;
         }
     }
     if !s.is_empty() {
@@ -373,6 +395,7 @@ fn agent_heads(subj: &str) -> Option<Vec<String>> {
             .chars()
             .filter(|c| !matches!(c, '(' | ')' | '[' | ']'))
             .collect();
+        let flat = glue_sep_whitespace(&flat);
         let mut words = split_ws(&flat);
         if words.last() == Some(&"등") {
             words.pop();
@@ -456,6 +479,11 @@ const ORG_UNIT_TARGETS: &[&str] = &[
     "군",
     "구",
     "도",
+    "읍",
+    "면",
+    "동",
+    "통",
+    "리",
     "특별시",
     "광역시",
     "특별자치시",
@@ -642,15 +670,12 @@ fn has_stripped_paren_agent_on_eneun(raw_text: &str) -> bool {
             Some(r)
         } else if let Some(r) = after_trim.strip_prefix([',', '·', '/']) {
             Some(r)
-        } else if let Some(r) = after
-            .strip_prefix("와 ")
-            .or_else(|| after.strip_prefix("과 "))
-            .or_else(|| after.strip_prefix("이나 "))
-            .or_else(|| after.strip_prefix("나 "))
-        {
-            Some(r)
         } else {
-            None
+            after
+                .strip_prefix("와 ")
+                .or_else(|| after.strip_prefix("과 "))
+                .or_else(|| after.strip_prefix("이나 "))
+                .or_else(|| after.strip_prefix("나 "))
         };
         let Some(rest) = conj_rest else {
             continue;
@@ -728,8 +753,10 @@ fn accepts(r: &V, topic: &Topic) -> bool {
     // 소유격(`위원의 직무를 정지할 수 있다`, `시장의 승인을 받아야 한다`), 복합·공동격(`사업자로부터`, `시장과 협의`),
     // 줄인 직함(`서울특별시장은 … 시장의 승인을 받아야 한다`), `위원 본인의 직무` 같은 본인 소유격도 같은 부류다.
     // `위원 등`·`시장·군수`·`(위원장 또는 위원)` 도 어느 한 머리말이 대상으로 다시 나오면 비워 둔다.
-    let becomes_target = split_ws(&text).iter().any(|w| {
-        let w = w.trim_end_matches([',', ')', ']']);
+    let glued_text = glue_sep_whitespace(&text);
+    let text_words = split_ws(&glued_text);
+    let becomes_target = text_words.iter().enumerate().any(|(wi, w)| {
+        let w = w.trim_matches(['(', ')', '[', ']']).trim_end_matches(',');
         [
             "으로부터",
             "로부터",
@@ -749,20 +776,35 @@ fn accepts(r: &V, topic: &Topic) -> bool {
         ]
         .iter()
         .any(|j| {
-            let Some(stem) = w.strip_suffix(j) else {
+            let Some(raw_stem) = w.strip_suffix(j) else {
                 return false;
             };
-            (matches!(trim_head_suffixes(stem), "본인" | "자신") && *j == "의")
-                || stem.split(['·', '/']).any(|raw_part| {
-                    let part = trim_head_suffixes(raw_part);
-                    topic.heads.iter().any(|h| {
+            let stem = if raw_stem == "등" && wi > 0 {
+                text_words[wi - 1]
+                    .trim_matches(['(', ')', '[', ']'])
+                    .trim_end_matches(',')
+            } else {
+                raw_stem
+            };
+            let allow_pronoun_target = !matches!(*j, "에" | "을" | "를" | "으로" | "로");
+            stem.split(['·', '/']).any(|raw_part| {
+                let raw_part = raw_part.trim_matches(',');
+                let no_deung = raw_part
+                    .strip_suffix("등")
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or(raw_part);
+                let part = trim_head_suffixes(raw_part);
+                (allow_pronoun_target
+                    && (matches!(part, "본인" | "자신" | "자기")
+                        || (*j != "의" && is_pronoun_or_honorific_target(no_deung, part))))
+                    || topic.heads.iter().any(|h| {
                         part == h
                             || (part.chars().count() >= 2
                                 && h.len() > part.len()
                                 && h.ends_with(part)
                                 && py::is_match(&TITLE_RX, part))
                     })
-                })
+            })
         })
     });
     // `사업자는 신고하여야 하며, 신고하지 아니한 경우에는 과태료를 부과할 수 있다`: 부과 주체는 행정청이다.
