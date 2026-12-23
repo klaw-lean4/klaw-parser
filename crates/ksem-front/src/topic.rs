@@ -13,7 +13,13 @@ use std::sync::LazyLock;
 static AGENT_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?:장|자|관|청|위원|공무원|직원|임원|교원|의원|회원|조합원|종업원|사원|선원|요원|교직원|인|주|사|감|회|국가|정부|국민|누구|사람",
-        r"|법원|병원|학원|대학원|기술원|연구원|감사원|인증원|평가원|진흥원|정보원|개발원|관리원|공단|재단|사업단|조합|단체|기관|부처|부서|업체|은행|은행원",
+        r"|법원|병원|학원|대학원|기술원|연구원|감사원|인증원|평가원|진흥원|정보원|개발원|관리원|교육원|연수원|보건원|의료원|조합|단체|기관|부처|부서|관서|관공서|경찰서|소방서|세무서|업체|은행|은행원",
+        r"|본부|사업부|집행부|사업소|사무소|연구소|영업소|출장소|보건소|검역소|관리소|상담소|진료소|검사소|관측소|등기소|파출소|교도소|구치소|분소|지소|지구대|본점|지점|지부|팀",
+        r"|공단|재단|사업단|추진단|기획단|지원단|조사단|점검단|평가단|자문단|실사단|심사단|검증단|연구단|운영단|관리단|대표단|사절단|선수단|봉사단|감시단|단속단|기동단|대책단|실무단|구조단",
+        r"|전담반|점검반|조사반|대책반|실무반|지원반|단속반|기동반|근무반|작업반|상황반|수사반|감시반|통제반|대응반|복구반|구조반|구호반|운영반|관리반",
+        r"|기획실|담당실|비서실|상황실|종합상황실|대변인실|감사관실|감사실|법무실|총무실|홍보실|보안실|안전실|관리실|운영실|행정실|지원실|조정실|정책실|심사실|조사실|분석실|전략실|혁신실",
+        r"|당사국|회원국|체약국|협약국|가맹국|참가국|수출국|수입국|출신국|상대국|이사국|의장국|주재국|접수국|파견국|사무국|기획국|총무국|행정국|재정국|관리국|운영국|조사국|심사국|감사국|수사국|정보국|보안국|안전국|방재국|우체국|방송국|약국|당국",
+        r"|총무과|기획과|행정과|인사과|재무과|회계과|세무과|법무과|민원과|감사과|조사과|수사과|보안과|안전과|관리과|운영과|지원과|지도과|감독과|시설과|건축과|토목과|환경과|위생과|복지과|문화과|교육과|교무과|담당과|소관과|관계과|주무과",
         r"|군수|총리|대통령|선장|경찰|군인|학교|대학|거래소|금고|센터|기업|담당|서기|관리)$"
     ))
 });
@@ -24,7 +30,7 @@ static NOT_AGENT_RX: LazyLock<Regex> = LazyLock::new(|| {
         r"|투자|출자|융자|하자|문자|전자|이자|격자|의자|상자|숫자|한자|증자|감자|물자",
         r"|정관|보관|이관|주관|소관|신청|요청|시청|청구|공청회|설명회|기회|대회|품평회|승인|확인|할인|원인|날인|부인|용인|공인|요인",
         r"|조사|심사|행사|공사|기사|검사|감사|종사|농사|의사|인사|유사|봉사|답사|수사|군사|제사|복사|고사|등사",
-        r"|경감|삭감|마감|주주|거주|이주|발주|수주|상주|우주|제주|음주|납부서|교부서|송부서|배부서|환부서|첨부서)$"
+        r"|경감|삭감|마감|주주|거주|이주|발주|수주|상주|우주|제주|음주|납부서|교부서|송부서|배부서|환부서|첨부서|버팀|스팀)$"
     ))
 });
 /// 위의 말 가운데 홀로 쓰이면 사람이나 기관인 것.
@@ -238,7 +244,7 @@ fn split_top_conj(s: &str) -> Vec<&str> {
                 i += ch.len_utf8();
             }
             _ if depth == 0 => {
-                if let Some(sep) = [" 또는 ", " 및 ", ", "]
+                if let Some(sep) = [" 또는 ", " 및 ", ", ", " / "]
                     .into_iter()
                     .find(|sep| s[i..].starts_with(sep))
                 {
@@ -371,7 +377,7 @@ fn agent_heads(subj: &str) -> Option<Vec<String>> {
         }
         let last = *words.last()?;
         let word_count = words.len();
-        for raw_part in last.split('·') {
+        for raw_part in last.split(['·', '/']) {
             let head = trim_head_suffixes(raw_part);
             if head.is_empty() || !is_agent_head(head, word_count) {
                 return None;
@@ -430,13 +436,45 @@ fn topic_of(r: &V) -> Option<Topic> {
     })
 }
 
-/// 단일 병렬 조각(`phrase`)의 머리말에 행위자나 대명사 대상(`자신`·`상대방`, 복수 `들`·포괄 `등` 포함)이
-/// 하나라도 들어 있는지 판정한다. 조각 전체 어절 수(`word_count`)를 보존하므로 `정기 검사`(2어절 비-행위자)와
-/// `검사`(1어절 행위자)의 구분이 유지된다.
+const ADVERBIAL_BOUND_HEADS: &[&str] = &[
+    "다음", "이후", "후", "뒤", "전", "때", "경우", "바", "이상",
+];
+const CLAUSE_CASE_SUFFIXES: &[&str] = &["에서", "에게", "으로", "의", "을", "를", "이", "가", "로"];
+/// 주제 상속 쪽에서는 다의어(`나머지 반은`·`제1단은` 등) 오탐 위험이 있어 `AGENT_RX`에 넣지 않되,
+/// `-에는` 부사어 분절 판정에서는 단독 어절·병렬 조각(`소관 국에는`·`담당 과에는`·`실·국·과에는`)으로 쓰일 때
+/// 행정 조직 단위 대상을 나타내므로 분절에서 제외한다.
+const ORG_UNIT_1SYL_TARGETS: &[&str] = &["국", "과", "실", "팀", "반", "단"];
+
+fn is_pronoun_or_honorific_target(no_deung: &str, head: &str) -> bool {
+    matches!(no_deung, "이들" | "그들" | "저들")
+        || matches!(
+            head,
+            "자신"
+                | "상대방"
+                | "상대편"
+                | "상대측"
+                | "양측"
+                | "쌍방"
+                | "타방"
+                | "자기"
+                | "당신"
+                | "여러분"
+                | "이분"
+                | "그분"
+                | "저분"
+                | "우리"
+                | "저희"
+        )
+}
+
+/// 단일 병렬 조각(`phrase`)의 머리말에 행위자, 1음절 조직 단위, 또는 대명사·호칭 대상(`이들`·`그들`·`저들`·
+/// `이분들`·`그분들`·`여러분`·`당신들`·`자신`·`상대방` 등)이 하나라도 들어 있는지 판정한다.
+/// 조각 전체 어절 수(`word_count`)를 보존하므로 `정기 검사`(2어절 비-행위자)와 `검사`(1어절 행위자)의 구분이 유지된다.
 fn phrase_has_agent_or_target(phrase: &str) -> bool {
     let phrase = trim_spaced_deung(phrase);
-    if let Some(inner) = strip_enclosing_parens(phrase) {
-        return split_top_conj(inner)
+    let unwrapped = strip_enclosing_brackets(phrase);
+    if unwrapped.len() < phrase.len() {
+        return split_top_conj(unwrapped)
             .into_iter()
             .any(phrase_has_agent_or_target);
     }
@@ -448,14 +486,24 @@ fn phrase_has_agent_or_target(phrase: &str) -> bool {
     if words.last() == Some(&"등") {
         words.pop();
     }
+    while words.first().is_some_and(|w| matches!(*w, "," | "·" | "/")) {
+        words.remove(0);
+    }
     let Some(&last) = words.last() else {
         return false;
     };
     let word_count = words.len();
-    last.split('·').any(|raw_part| {
+    last.split(['·', '/']).any(|raw_part| {
+        let raw_part = raw_part.trim_matches(',');
+        let no_deung = raw_part
+            .strip_suffix("등")
+            .filter(|h| !h.is_empty())
+            .unwrap_or(raw_part);
         let head = trim_head_suffixes(raw_part);
         !head.is_empty()
-            && (matches!(head, "자신" | "상대방") || is_agent_head(head, word_count))
+            && (is_pronoun_or_honorific_target(no_deung, head)
+                || ORG_UNIT_1SYL_TARGETS.contains(&head)
+                || is_agent_head(head, word_count))
     })
 }
 
@@ -464,10 +512,6 @@ fn phrase_has_agent_or_target(phrase: &str) -> bool {
 /// 묶은 대안 트리처럼 마지막 조각이 관형절을 거느린 시간·상황 의존명사(`다음`·`이후`·`후`·`뒤`·`전`·`때`·
 /// `경우`·`바`·`이상`)이고 첫 어절에 관형·논항 격조사가 붙은 경우에는 마지막 조각을 기준으로 판정한다.
 fn stem_has_any_agent_or_target(stem: &str) -> bool {
-    const ADVERBIAL_BOUND_HEADS: &[&str] = &[
-        "다음", "이후", "후", "뒤", "전", "때", "경우", "바", "이상",
-    ];
-    const CLAUSE_CASE_SUFFIXES: &[&str] = &["에서", "에게", "으로", "의", "을", "를", "이", "가", "로"];
     let parts = split_top_conj(stem);
     if parts.len() > 1 {
         let last_flat: String = parts[parts.len() - 1]
@@ -489,15 +533,100 @@ fn stem_has_any_agent_or_target(stem: &str) -> bool {
     parts.into_iter().any(phrase_has_agent_or_target)
 }
 
+/// `lex_refs` 가 걷어 낸 일반 괄호 조각(`kinds == ["other"]`, 예: `(당사자) 또는 서류에는`, `서류(당사자)에는`)이
+/// 원문에서 `-에는` 명사구에 직접 붙거나 병렬 접속으로 이어져 있으면서 행위자·대상을 담고 있는지 검사한다.
+/// `(제1항의 경우) 그 다음에는`(접속 표지 없음), `서류(당사자가 제출한 서류를 말한다)에는`(`define` 주석),
+/// `(당사자) 또는 서류를 제출한 다음에는`(관형절 논항 격조사 개입 + 시간 의존명사)은 오탐하지 않는다.
+fn has_stripped_paren_agent_on_eneun(raw_text: &str) -> bool {
+    if !raw_text.contains('(') {
+        return false;
+    }
+    let stripped = crate::brackets::strip_brackets(raw_text, None);
+    for note in &stripped.notes {
+        if note.open != '(' || note.kinds.as_slice() != ["other"] || note.end > raw_text.len() {
+            continue;
+        }
+        let inner = raw_text[note.start + 1..note.end - 1].trim();
+        if inner.is_empty() || !stem_has_any_agent_or_target(inner) {
+            continue;
+        }
+        let after_raw = &raw_text[note.end..];
+        let after_trim_deung = after_raw.trim_start();
+        let after = if let Some(rest_d) = after_trim_deung.strip_prefix("등") {
+            if rest_d.starts_with("에는")
+                || rest_d.starts_with(char::is_whitespace)
+                || rest_d.starts_with([',', '·', '/'])
+            {
+                rest_d
+            } else {
+                after_raw
+            }
+        } else {
+            after_raw
+        };
+        if after.trim_start().starts_with("에는") && after.trim_start() == after.trim_start_matches(' ') && (after_raw.starts_with("에는") || after != after_raw) {
+            return true;
+        }
+        let after_trim = after.trim_start();
+        let conj_rest = if let Some(r) = after_trim
+            .strip_prefix("또는 ")
+            .or_else(|| after_trim.strip_prefix("및 "))
+        {
+            Some(r)
+        } else if let Some(r) = after_trim.strip_prefix([',', '·', '/']) {
+            Some(r)
+        } else if let Some(r) = after
+            .strip_prefix("와 ")
+            .or_else(|| after.strip_prefix("과 "))
+            .or_else(|| after.strip_prefix("이나 "))
+            .or_else(|| after.strip_prefix("나 "))
+        {
+            Some(r)
+        } else {
+            None
+        };
+        let Some(rest) = conj_rest else {
+            continue;
+        };
+        let rest_clean = crate::brackets::strip_brackets(rest, None).s;
+        let words = split_ws(&rest_clean);
+        let Some(eneun_idx) = words.iter().position(|w| {
+            w.trim_matches(['(', ')', '[', ']', ',', '.', ';'])
+                .ends_with("에는")
+        }) else {
+            continue;
+        };
+        let eneun_stem = words[eneun_idx]
+            .trim_matches(['(', ')', '[', ']', ',', '.', ';'])
+            .strip_suffix("에는")
+            .unwrap_or("");
+        let prior_words = &words[..eneun_idx];
+        let has_clausal_arg = prior_words.iter().any(|w| {
+            let w = w.trim_matches([',', '(', ')', '[', ']']);
+            !matches!(w, "" | "또는" | "및")
+                && (CLAUSE_CASE_SUFFIXES.iter().any(|sfx| w.ends_with(sfx))
+                    || w.ends_with("은")
+                    || w.ends_with("는"))
+        });
+        if has_clausal_arg {
+            continue;
+        }
+        if !prior_words.is_empty() && ADVERBIAL_BOUND_HEADS.contains(&eneun_stem) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// `-에는` 이 `-에`+`-는` 으로 쪼개져 생긴 비-행위자 부사어 분절 주어인가.
 /// 격자(`grammar::compute_tags`)는 `에는` 어절에 `DAT` 와 함께 `TOP` 읽기(`…에`)를 내고,
 /// 파서는 `다음에는`·`이후에는`·`후에는` 같은 시간·상황 부사어를 `…에`+`는` 주제어로 읽어
 /// `subj="…에"` 인 IR을 하나 더 만든다. 원문에 `…에는` 어절이 있고 주어의 끝 어절이 그 `…에`
-/// 꼴이며, 끝의 `에` 를 뗀 어간의 병렬 조각 중 어느 것도 다른 행위자·처분 대상(`당사자`·`본인`·
-/// `위반하는 자`·`그 사업자`·`시장`·`당사자·서류`·`당사자들`·`관계 부처` 등)이 아닐 때만
-/// 부사어 분절로 보아 주체가 빈 절로 처리한다(fail-closed: 제3 행위자·대상이 하나라도
-/// `-에는` 에 섞이거나 어간이 비면 분절로 보지 않고 주제를 넘기지 않는다).
-fn is_eneun_split_subject(ir: &V, text: &str) -> bool {
+/// 꼴이며, 끝의 `에` 를 뗀 어간의 병렬 조각(및 `lex_refs` 가 걷어 낸 단일 괄호 병렬 조각) 중
+/// 어느 것도 다른 행위자·처분 대상(`당사자`·`본인`·`이들`·`당사자/서류`·`(당사자) 또는 서류`·
+/// `관계 본부`·`소관 국` 등)이 아닐 때만 부사어 분절로 보아 주체가 빈 절로 처리한다.
+fn is_eneun_split_subject(ir: &V, text: &str, raw_text: &str) -> bool {
     let subj = str_of(ir, "subj");
     let unwrapped = strip_enclosing_brackets(subj);
     let Some(stem_raw) = unwrapped.strip_suffix('에') else {
@@ -510,7 +639,11 @@ fn is_eneun_split_subject(ir: &V, text: &str) -> bool {
     let last = raw_last.trim_matches(['(', ')', '[', ']']);
     let stem_last = last.strip_suffix('에').unwrap_or("");
     let stem = strip_enclosing_brackets(stem_raw);
-    if stem_last.is_empty() || stem.is_empty() || stem_has_any_agent_or_target(stem) {
+    if stem_last.is_empty()
+        || stem.is_empty()
+        || stem_has_any_agent_or_target(stem)
+        || has_stripped_paren_agent_on_eneun(raw_text)
+    {
         return false;
     }
     let surface = format!("{last}는");
@@ -522,7 +655,8 @@ fn is_eneun_split_subject(ir: &V, text: &str) -> bool {
 /// 주체가 비었고 행위자를 주체로 받을 수 있는 규범 절인가.
 fn accepts(r: &V, topic: &Topic) -> bool {
     let list = irs(r);
-    let text = lex_refs(str_of(r, "text"), None).s;
+    let raw_text = str_of(r, "text");
+    let text = lex_refs(raw_text, None).s;
     // `사업자는 …하여야 하며, …하지 아니하는 사업자에 대하여는 …회수할 수 있다`: 주제가 대상으로 바뀌면 행위자가 다르다.
     // 소유격(`위원의 직무를 정지할 수 있다`, `시장의 승인을 받아야 한다`), 복합·공동격(`사업자로부터`, `시장과 협의`),
     // 줄인 직함(`서울특별시장은 … 시장의 승인을 받아야 한다`), `위원 본인의 직무` 같은 본인 소유격도 같은 부류다.
@@ -552,7 +686,7 @@ fn accepts(r: &V, topic: &Topic) -> bool {
                 return false;
             };
             (matches!(trim_head_suffixes(stem), "본인" | "자신") && *j == "의")
-                || stem.split('·').any(|raw_part| {
+                || stem.split(['·', '/']).any(|raw_part| {
                     let part = trim_head_suffixes(raw_part);
                     topic.heads.iter().any(|h| {
                         part == h
@@ -574,7 +708,7 @@ fn accepts(r: &V, topic: &Topic) -> bool {
         "OBL" | "PERM" | "PERM_NEG" | "PROH" | "NOPOWER"
     ) && !list.is_empty()
         && list.iter().all(|ir| {
-            (str_of(ir, "subj").is_empty() || is_eneun_split_subject(ir, &text))
+            (str_of(ir, "subj").is_empty() || is_eneun_split_subject(ir, &text, raw_text))
                 && !has_other_subject(ir)
         })
         && !becomes_target
@@ -597,9 +731,10 @@ pub(crate) fn inherit(recs: &mut [V]) {
             carry = None;
             continue;
         }
-        let text = lex_refs(str_of(r, "text"), None).s;
+        let raw_text = str_of(r, "text");
+        let text = lex_refs(raw_text, None).s;
         let own = irs(r).iter().any(|ir| {
-            (!str_of(ir, "subj").is_empty() && !is_eneun_split_subject(ir, &text))
+            (!str_of(ir, "subj").is_empty() && !is_eneun_split_subject(ir, &text, raw_text))
                 || has_other_subject(ir)
         });
         if own {
