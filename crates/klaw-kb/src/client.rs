@@ -863,7 +863,10 @@ fn scope_items<'a>(scope: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 }
 
 fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) -> Result<(), String> {
-    for a in e.attributes().flatten() {
+    for a in e.attributes() {
+        // 중복 속성·따옴표 없는 값 같은 속성 파싱 오류를 flatten()으로 삼키지 않고
+        // 호출자로 전파한다(fail-closed). 삼키면 뒤 속성값이 침묵 유실된다.
+        let a = a.map_err(|er| format!("XML 속성 파싱 실패: {er}"))?;
         let name = local_name(a.key.as_ref());
         if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml") {
             continue;

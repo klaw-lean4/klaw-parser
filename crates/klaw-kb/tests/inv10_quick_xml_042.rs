@@ -153,3 +153,46 @@ fn inv10_xml_attribute_entity_errors_fail_closed() {
     let nested_article = r#"<LstrmRltJoService><검색결과개수>1</검색결과개수><법령용어><법령용어명>연구</법령용어명><연계조문 비고="참고 &bogus; 확인"><법령명>과학기술법</법령명><조문번호>2</조문번호><조문내용>내용</조문내용></연계조문></법령용어></LstrmRltJoService>"#;
     assert!(parse_article_relations(nested_article, "lstrmRltJo", "기본값").is_err());
 }
+
+#[test]
+fn inv10_xml_attribute_parse_errors_fail_closed() {
+    // 양성 대조: 정상 단일 속성과 서로 다른 복수 속성은 그대로 보존된다.
+    let single = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고="유일"><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    let page = parse_lstrm_ai(single).expect("valid single attribute");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].note, "유일");
+    let distinct = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 동음이의어존재여부="N" 비고="참고"><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    let page = parse_lstrm_ai(distinct).expect("valid distinct attributes");
+    assert_eq!(page.items[0].note, "참고");
+
+    // 음성 대조(주 파서): 중복 속성은 첫 값만 남기고 침묵 유실하지 않고 Err로 실패한다.
+    let dup = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고="첫째" 비고="둘째"><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    let err = parse_lstrm_ai(dup).expect_err("duplicate attribute must fail closed");
+    assert!(
+        err.contains("XML 속성 파싱 실패"),
+        "unexpected error: {err}"
+    );
+
+    // 음성 대조(다른 속성 오류 종류): 따옴표 없는 값과 = 없는 속성도 삼키지 않는다.
+    let unquoted = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고=값><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    let err = parse_lstrm_ai(unquoted).expect_err("unquoted attribute value must fail closed");
+    assert!(
+        err.contains("XML 속성 파싱 실패"),
+        "unexpected error: {err}"
+    );
+    let no_eq = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어 법령용어ID="42" 비고><법령용어명>토지</법령용어명></법령용어></LsTrmSearch>"#;
+    let err = parse_lstrm_ai(no_eq).expect_err("attribute without = must fail closed");
+    assert!(
+        err.contains("XML 속성 파싱 실패"),
+        "unexpected error: {err}"
+    );
+
+    // 음성 대조(중첩 파서): 자식 요소의 중복 속성도 Err로 전파된다.
+    let nested_dup = r#"<LstrmRltService><검색결과개수>1</검색결과개수><법령용어><법령용어명>토지</법령용어명><연계용어 연계용어ID="101" 비고="첫째" 비고="둘째"><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#;
+    let err = parse_term_relations(nested_dup, "lstrmRlt", "기본값")
+        .expect_err("nested duplicate attribute must fail closed");
+    assert!(
+        err.contains("XML 속성 파싱 실패"),
+        "unexpected error: {err}"
+    );
+}
