@@ -562,3 +562,77 @@ fn range_anchor_across_three_sentence_chain_keeps_all_sentences_and_subjects() {
         "입력: {four}"
     );
 }
+
+/// 적대 리뷰 validNB-1(7978689183): `has_range_anchor`의 문장 끝 탐지가 `「」`·`『』`·`[]`·따옴표 안의
+/// 마침표·`!`를 문장 경계로 오인하면 같은 문장 안 `3)까지`가 범위를 닫은 것을 보지 못해 `별표4)까지`가
+/// 반복 범위 끝으로 오인되고 앞의 `(구청장, 2)`가 조기 종료된다. 양성(인용 마침표 guard): 인용 속 마침표가
+/// 있어도 문장 끝이 아직 아니므로 뒤쪽 `3)까지`가 앵커를 닫아 괄호가 온전히 남는다.
+#[test]
+fn quoted_period_inside_anchor_sentence_keeps_full_parens() {
+    const FULL: &str = "구청장, 2)와 군수를 포함하고 별표4";
+    for text in [
+        "시장은 별표1)부터 「제2조. 이하 같다」에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.",
+        "시장은 별표1)부터 『제2조. 이하 같다』에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.",
+        "시장은 별표1)부터 [제2조. 이하 같다]에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.",
+        "시장은 별표1)부터 \"제2조. 이하 같다\"에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.",
+        "시장은 별표1)부터 '제2조. 이하 같다'에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.",
+        "시장은 별표1)부터 「주의! 이하 같다」에 따른 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.",
+    ] {
+        assert_eq!(sentences(text).len(), 1, "입력: {text}");
+        let (parens, subj, _) = parens_args(text);
+        assert_eq!(parens.last().map(String::as_str), Some(FULL), "입력: {text} -> {parens:?}");
+        assert_eq!(subj, "시장", "입력: {text}");
+        let ns = norms(text);
+        assert_eq!(ns.len(), 1, "입력: {text} -> {ns:?}");
+        assert_eq!((ns[0].0.as_str(), ns[0].1.as_str()), ("OBL", "시장"), "입력: {text}");
+    }
+    // 음성 대조 1: 인용 없는 완결 범위 뒤의 `(구청장, 2)`와 `별표4)까지`도 괄호가 온전하다.
+    let plain = "시장은 별표1)부터 3)까지의 시설과 (구청장, 2)와 군수를 포함하고 별표4)까지의 자료를 점검하여야 한다.";
+    assert_eq!(parens_args(plain).0.last().map(String::as_str), Some(FULL), "입력: {plain}");
+    // 음성 대조 2: 인용 마침표가 있는 첫 문장 뒤 고아 사슬도 문장 경계가 살아 3문장·주체가 유지된다.
+    let quoted_chain = "시장은 서류(별표 2)부터 「제2조. 이하 같다」에 따라 제출하여야 한다. 군수는 별표 3)까지 보관하여야 한다. 도지사는 별표 4)까지 보관하여야 한다.";
+    assert_eq!(sentences(quoted_chain).len(), 3, "입력: {quoted_chain}");
+    assert_eq!(parens_args(quoted_chain).0, vec!["별표 2".to_string()], "입력: {quoted_chain}");
+    assert_eq!(
+        norms(quoted_chain).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+        vec!["시장", "군수", "도지사"],
+        "입력: {quoted_chain}"
+    );
+}
+
+/// 적대 리뷰 validNB-2(7978689183): 머리명사 없는 `제N호)까지`·`제N)까지`·`N)까지` 고아가 문장 경계를
+/// 넘어 앞 문장의 진짜 괄호 `)`를 목록 번호로 밀어내 문장을 병합하지 않는다. 양성: 2·3문장 사슬이
+/// 각각 유지되고 주체가 남는다. 음성 대조: `가목3)까지` 사슬과 괄호 안 `제3호)까지`는 종전대로다.
+#[test]
+fn headless_je_range_end_across_sentences_keeps_subjects() {
+    let two = "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 제3)까지 보관하여야 한다.";
+    assert_eq!(sentences(two).len(), 2, "입력: {two}");
+    assert_eq!(parens_args(two).0, vec!["별표 2".to_string()], "입력: {two}");
+    assert_eq!(norms(two), vec![t("OBL", "시장", "-"), t("OBL", "군수", "-")], "입력: {two}");
+    for three in [
+        "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 제3호)까지 보관하여야 한다. 도지사는 제4호)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 제3)까지 보관하여야 한다. 도지사는 제4)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 3)까지 보관하여야 한다. 도지사는 4)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 3호)까지 보관하여야 한다. 도지사는 4호)까지 보관하여야 한다.",
+        "시장은 서류(별표 2)부터 제출하여야 한다.\r\n군수는 제3호)까지 보관하여야 한다.\r\n도지사는 제4호)까지 보관하여야 한다.",
+    ] {
+        assert_eq!(sentences(three).len(), 3, "입력: {three}");
+        assert_eq!(parens_args(three).0, vec!["별표 2".to_string()], "입력: {three}");
+        let ns = norms(three);
+        assert_eq!(
+            ns,
+            vec![t("OBL", "시장", "-"), t("OBL", "군수", "-"), t("OBL", "도지사", "-")],
+            "입력: {three} -> {ns:?}"
+        );
+    }
+    // 음성 대조: 머리명사 있는 `가목3)까지` 사슬과 괄호 안 `제3호)까지`는 종전과 같다.
+    let gamok = "시장은 서류(별표 2)부터 제출하여야 한다. 군수는 가목3)까지 보관하여야 한다. 도지사는 가목4)까지 보관하여야 한다.";
+    assert_eq!(sentences(gamok).len(), 3, "입력: {gamok}");
+    assert_eq!(parens_args(gamok).0, vec!["별표 2".to_string()], "입력: {gamok}");
+    let inside = "시장(별표1)부터 제3호)까지의 시설을 포함한다)은 시설의 사용을 허가하여야 한다.";
+    assert_eq!(
+        parens_args(inside).0,
+        vec!["별표1)부터 제3호)까지의 시설을 포함한다".to_string()],
+        "입력: {inside}"
+    );
+}

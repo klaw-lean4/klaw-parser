@@ -49,6 +49,15 @@ fn ends_with_range_sep(s: &str) -> bool {
     s.ends_with("부터") || s.ends_with("내지")
 }
 
+/// 여는 따옴표에 대응하는 닫는 따옴표. 곧은 따옴표(`"`·`'`)는 여닫는 글자가 같다.
+fn closing_quote(open: char) -> char {
+    match open {
+        '“' => '”',
+        '‘' => '’',
+        c => c,
+    }
+}
+
 /// 범위 시작 조사(`부터`·`내지`)가 자기 문장 안에서 범위 끝(`까지`)으로 닫히지 않은 구간이 있는지.
 /// 괄호가 닫히지 않은 채 남아 있으면 지금 괄호 안이므로 범위 시작으로 보지 않으며,
 /// 문장 종결 부호 뒤까지 이어져도 뒤의 반복 머리명사 `…까지` 고아를 `Range`로 삼켜
@@ -61,25 +70,49 @@ fn has_range_anchor(p: &str) -> bool {
         return false;
     };
     let tail = &p[pos..];
-    // 범위 시작이 놓인 문장의 끝까지. 괄호 안 마침표와 소수점(`1.5`)은 문장 경계가 아니다.
+    // 범위 시작이 놓인 문장의 끝까지. 괄호(`( )`·`[ ]`·`「 」`·`『 』`)와 따옴표(`"…"`·`'…'`) 안의
+    // 마침표·`!`·`?`·줄바꿈은 문장 경계가 아니고, 소수점(`1.5`)도 문장 경계가 아니다.
     let mut depth = 0usize;
+    let mut quote: Option<char> = None;
     let mut sent_end = tail.len();
     for (i, ch) in tail.char_indices() {
+        let next = &tail[i + ch.len_utf8()..];
         match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            '!' | '?' | '\n' if depth == 0 => {
-                sent_end = i;
-                break;
-            }
-            '.' if depth == 0 => {
-                let rest = tail[i + 1..].trim_start_matches(['"', '\'', '”', '’', '」', '』']);
-                if rest.chars().next().map_or(true, is_space) {
-                    sent_end = i;
-                    break;
-                }
-            }
+            '(' | '[' | '「' | '『' => depth += 1,
+            ')' | ']' | '」' | '』' => depth = depth.saturating_sub(1),
             _ => {}
+        }
+        if depth > 0 {
+            continue;
+        }
+        match quote {
+            None if matches!(ch, '"' | '\'' | '“' | '‘') => quote = Some(ch),
+            Some(q) if ch == closing_quote(q) => quote = None,
+            _ => {}
+        }
+        if quote.is_none() && matches!(ch, '!' | '?' | '\n') {
+            sent_end = i;
+            break;
+        }
+        if ch == '.' {
+            match quote {
+                None => {
+                    let rest = next.trim_start_matches(['"', '\'', '”', '’', '」', '』']);
+                    if rest.chars().next().map_or(true, is_space) {
+                        sent_end = i;
+                        break;
+                    }
+                }
+                // `…한다." 군수는` 처럼 마침표 바로 뒤에 닫는 따옴표가 오고 그 뒤가 문장 끝이면 경계다.
+                Some(q) if next.starts_with(closing_quote(q)) => {
+                    let after_quote = &next[closing_quote(q).len_utf8()..];
+                    if after_quote.chars().next().map_or(true, is_space) {
+                        sent_end = i;
+                        break;
+                    }
+                }
+                Some(_) => {}
+            }
         }
     }
     if tail[..sent_end].contains("까지") {
@@ -91,15 +124,19 @@ fn has_range_anchor(p: &str) -> bool {
     }
 }
 
-/// 반복 부속서 머리명사(`별표1)부터 같은 조 별표3)까지`)나 `제3)까지` 꼴의 범위 끝인지.
+/// 반복 부속서 머리명사(`별표1)부터 같은 조 별표3)까지`)나 머리명사 없는 `제3)까지`·`3)까지`·`제3호)까지` 꼴의
+/// 범위 끝인지. 앞선 범위 시작(`부터`·`내지`)이 아직 `까지`로 닫히지 않았으면(앵커가 있으면) 머리명사 없이 숫자만
+/// 붙은 고아도 반복 범위 끝으로 본다(#52 적대리뷰 validNB-2).
 fn is_repeated_range_lead(lead: &str) -> bool {
     let no_je = lead.strip_suffix('제').map_or(lead, |p| p.trim_end_matches(is_space));
     let stem = RANGE_HEADS
         .iter()
         .find_map(|h| no_je.strip_suffix(h))
         .map(|p| p.trim_end_matches(is_space));
-    stem.is_some_and(|p| ends_with_range_sep(p) || has_range_anchor(p))
-        || (no_je.len() < lead.len() && ends_with_range_sep(no_je))
+    if let Some(p) = stem {
+        return ends_with_range_sep(p) || has_range_anchor(p);
+    }
+    ends_with_range_sep(no_je) || has_range_anchor(no_je)
 }
 
 /// `head`(현재 `)` 앞까지)가 아직 닫히지 않은 `(` 안인지.
