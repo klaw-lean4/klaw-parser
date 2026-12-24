@@ -204,6 +204,27 @@ fn wrong_values_and_broken_tables_are_rejected() {
     assert!(parse_table("0\t문장\tOBL\t\t목적어\t하\n").is_err());
 }
 
+/// 음성 앵커: 마지막 절 첫 읽기(`ir[0]`)의 주체는 `-`이고, 동점 전건(`ir[0..readings]`) 어디에도
+/// 앞 절 주제(`lead = clauses[0][0][1]`)가 상속되어 있지 않아야 한다(상속 주체 부재).
+/// 위반 사유가 있으면 그 메시지를, 충족하면 `None`을 돌려준다.
+fn negative_anchor_violation(neg: &str, clauses: &[ClauseReadings]) -> Option<String> {
+    let Some(last) = clauses.last() else {
+        return Some(format!("음성 앵커에 절이 없음: {neg}"));
+    };
+    if last[0][1] != "-" {
+        return Some(format!(
+            "음성 앵커 기대값 불일치: {neg} (동점 전건 {last:?})"
+        ));
+    }
+    let lead = &clauses[0][0][1];
+    if !last.iter().all(|r| r[1] != *lead) {
+        return Some(format!(
+            "음성 앵커 상속 주체 부재 위반: {neg} (앞 절 주제 {lead}, 동점 전건 {last:?})"
+        ));
+    }
+    None
+}
+
 /// INV-10 내용 기반 앵커: 행번호 고정 대신 문장 리터럴로 `-에는` 부사어 분절 상속(양성)과
 /// 처분 가드·제3 행위자/대상 `-에는` 비분절 차단(음성) 대조 쌍이 표에 고정되어 있음을 검증한다.
 #[test]
@@ -421,12 +442,9 @@ fn inv10_eneun_split_anchors_are_matched_by_content() {
         "시 소속 서류 · 군 소속 공무원은 직무를 수행하여야 하며, 결과를 보고하여야 한다.",
     ] {
         let c = find_case(neg);
-        let last = c.clauses.last().unwrap();
-        assert_eq!(
-            last[0][1],
-            "-",
-            "음성 앵커 기대값 불일치: {neg} (동점 전건 {last:?})"
-        );
+        if let Some(violation) = negative_anchor_violation(neg, &c.clauses) {
+            panic!("{violation}");
+        }
         assert_eq!(
             read_values(neg).unwrap(),
             c.clauses,
@@ -475,6 +493,24 @@ fn inv10_tied_best_readings_oracle_checks_all_top_candidates_and_fails_closed() 
     let single_with_extra =
         parse_table("43\t누구든지 신고를 하여야 한다.\tOBL\t누구 | -\t신고\t하\n").unwrap();
     assert_eq!(mismatches(&single_with_extra).len(), 1);
+
+    // 음성 앵커 합성 음성 대조: 동점 2번째 후보(`ir[1]`)에만 앞 절 주제(`lead`)를 심으면 전건
+    // 검사가 거절한다(`last[0]`만 보던 이전 대조는 통과하던 validNB-1 사각지대).
+    let neg_table = |last_subj: &str| {
+        format!(
+            "47\t사업자는 신고하여야 하며, 당사자에는 청문을 실시하여야 한다.\tOBL\t사업자\t신고\t하\n47\t사업자는 신고하여야 하며, 당사자에는 청문을 실시하여야 한다.\tOBL\t{last_subj}\t청문\t실시하\n"
+        )
+    };
+    let leaked = parse_table(&neg_table("- | 사업자")).unwrap();
+    assert!(
+        negative_anchor_violation(&leaked[0].text, &leaked[0].clauses).is_some(),
+        "동점 2번째 후보의 상속 주체 누수를 음성 앵커 전건 검사가 거절하지 않음"
+    );
+    let dash_mixed = parse_table(&neg_table("- | 당사자에는")).unwrap();
+    assert!(
+        negative_anchor_violation(&dash_mixed[0].text, &dash_mixed[0].clauses).is_none(),
+        "정상 dash-혼합 동점 음성 앵커를 오거절함"
+    );
 
     // 다열 동점 표기 양성·음성 대조 및 빈 동점 조각 거절.
     let aligned = parse_table("0\t문장\tOBL | PERM\t시장 | 군수\t신고\t하\n").unwrap();
