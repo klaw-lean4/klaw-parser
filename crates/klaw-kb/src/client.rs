@@ -862,20 +862,26 @@ fn scope_items<'a>(scope: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     fallback
 }
 
-fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) {
-    for a in e.attributes().flatten() {
+fn collect_attrs(e: &BytesStart, rec: &mut BTreeMap<String, String>) -> Result<(), String> {
+    for a in e.attributes() {
+        // 중복 속성·따옴표 없는 값 같은 속성 파싱 오류를 flatten()으로 삼키지 않고
+        // 호출자로 전파한다(fail-closed). 삼키면 뒤 속성값이 침묵 유실된다.
+        let a = a.map_err(|er| format!("XML 속성 파싱 실패: {er}"))?;
         let name = local_name(a.key.as_ref());
         if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml") {
             continue;
         }
+        // 잘못된 엔티티·문자 참조가 있는 속성값은 빈 값으로 삼키지 않고 실패시킨다.
         let value = a
-            .unescape_value()
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default();
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))?
+            .trim()
+            .to_string();
         if !value.is_empty() {
             insert_field(rec, &name, &value);
         }
     }
+    Ok(())
 }
 
 /// 같은 필드 태그가 반복되면 문서 순서대로 이어 붙인다(뒤 값이 앞 값을 지우지 않는다).
@@ -899,12 +905,17 @@ fn insert_field(rec: &mut BTreeMap<String, String>, name: &str, value: &str) {
 // ---------------------------------------------------------------------------
 
 /// 이름공간 접두어를 떼어 낸 태그·속성 이름.
-fn local_name(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    match s.rsplit_once(':') {
-        Some((_, local)) => local.to_string(),
-        None => s.to_string(),
-    }
+fn local_name(raw: &str) -> String {
+    raw.rsplit_once(':')
+        .map(|(_, local)| local.to_string())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn resolve_xml_reference(raw: &str) -> Result<String, String> {
+    let reference = format!("&{raw};");
+    quick_xml::escape::unescape(&reference)
+        .map(|value| value.into_owned())
+        .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))
 }
 
 fn is_allowed_xml_root(root: &str, allowed_roots: &[&str]) -> bool {
@@ -997,7 +1008,7 @@ fn parse_xml_records(
                     out.raw_rows += 1;
                     item_depth = Some(depth);
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     cur_record = Some(rec);
                     field_tag = None;
                     field_buf.clear();
@@ -1013,7 +1024,7 @@ fn parse_xml_records(
                         field_tag = Some((depth, name.clone()));
                         field_buf.clear();
                         if let Some(rec) = cur_record.as_mut() {
-                            collect_attrs(&e, rec);
+                            collect_attrs(&e, rec)?;
                         }
                     }
                 } else if depth >= 2 {
@@ -1037,7 +1048,7 @@ fn parse_xml_records(
                 } else if item_depth.is_none() && item_tags.contains(&name.as_str()) {
                     out.raw_rows += 1;
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     if rec.is_empty() {
                         out.skip("빈 항목");
                     } else {
@@ -1050,7 +1061,7 @@ fn parse_xml_records(
                         out.skip("항목 안 중첩 항목");
                     } else if depth == id {
                         let mut vals = BTreeMap::new();
-                        collect_attrs(&e, &mut vals);
+                        collect_attrs(&e, &mut vals)?;
                         if let Some(rec) = cur_record.as_mut() {
                             if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
                                 insert_field(rec, &name, &v);
@@ -1062,7 +1073,7 @@ fn parse_xml_records(
                     }
                 } else if depth >= 1 {
                     let mut vals = BTreeMap::new();
-                    collect_attrs(&e, &mut vals);
+                    collect_attrs(&e, &mut vals)?;
                     if let Some(v) = vals.remove("value").or_else(|| vals.remove("val")) {
                         if TOTAL_KEYS.contains(&name.as_str()) {
                             let parsed = total_from_value(&name, &Value::String(v.clone()))?;
@@ -1083,9 +1094,21 @@ fn parse_xml_records(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e
-                    .unescape()
-                    .map_err(|er| format!("XML 엔티티 디코딩 실패: {er}"))?;
+                let text = e.as_ref();
+                if nested_skip.is_some() {
+                    // 중첩 항목 내부 텍스트는 버린다.
+                } else if field_tag.is_some() {
+                    field_buf.push_str(text);
+                } else if top_tag.is_some() {
+                    top_buf.push_str(text);
+                } else if depth == 1 {
+                    root_text.push_str(text);
+                } else if depth == 0 && root_closed && !text.trim().is_empty() {
+                    return Err("XML 루트 뒤에 본문 텍스트가 있습니다".to_string());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let text = resolve_xml_reference(e.as_ref())?;
                 if nested_skip.is_some() {
                     // 중첩 항목 내부 텍스트는 버린다.
                 } else if field_tag.is_some() {
@@ -1099,8 +1122,7 @@ fn parse_xml_records(
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = std::str::from_utf8(e.as_ref())
-                    .map_err(|er| format!("XML CDATA UTF-8 오류: {er}"))?;
+                let text = e.as_ref();
                 if nested_skip.is_some() {
                     // 중첩 항목 내부 텍스트는 버린다.
                 } else if field_tag.is_some() {
@@ -1109,6 +1131,9 @@ fn parse_xml_records(
                     top_buf.push_str(text);
                 } else if depth == 1 {
                     root_text.push_str(text);
+                } else if depth == 0 && root_closed {
+                    // XML Misc(루트 밖)에는 CDATA 섹션이 허용되지 않는다 — 본문이 비었거나 공백뿐이어도 침묵 수용하지 않는다.
+                    return Err("XML 루트 뒤에 CDATA 섹션이 있습니다".to_string());
                 }
             }
             Ok(Event::End(e)) => {
@@ -1544,46 +1569,57 @@ fn relation_from_map(
     });
 }
 
-pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
+pub(crate) fn parse_lstrm_dict_body_checked(body: &str) -> Result<Option<LegalTerm>, String> {
     let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("lstrm 빈 응답 본문".to_string());
+    }
     if !trimmed.starts_with('<') {
-        return None;
+        return Err("lstrm XML 응답이 아닙니다".to_string());
     }
     let page = parse_xml_records(
         trimmed,
         LSTRM_ENVELOPES,
         &["LsTrmService", "lstrm", "법령용어"],
-    )
-    .ok()?;
-    let r = page.items.first()?;
+    )?;
+    let Some(r) = page.items.first() else {
+        return Ok(None);
+    };
     let name = map_str(r, &["법령용어명_한글", "법령용어명", "lstrmNm"]);
     if name.is_empty() || !name.chars().any(|c| ('가'..='힣').contains(&c)) {
-        return None;
+        return Ok(None);
     }
     let term_id = map_str(r, &["법령용어일련번호", "법령용어ID", "법령용어id", "id"]);
     let note = map_str(r, &["법령용어코드명", "사전구분명"]);
-    Some(LegalTerm {
+    Ok(Some(LegalTerm {
         term_id,
         name,
         homonym: false,
         note,
         term_rel_link: String::new(),
         article_rel_link: String::new(),
-    })
+    }))
 }
+
+pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
+    parse_lstrm_dict_body_checked(body).ok().flatten()
+}
+
+type XmlRecordPair = (BTreeMap<String, String>, BTreeMap<String, String>);
 
 fn parse_nested_xml_children(
     xml: &str,
     parent_tags: &[&str],
     child_tags: &[&str],
-) -> Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+) -> Result<Vec<XmlRecordPair>, String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut parent_rec: Option<BTreeMap<String, String>> = None;
     let mut child_rec: Option<BTreeMap<String, String>> = None;
-    let mut cur_tag = String::new();
+    // 필드 태그 스택: 혼합 콘텐츠(필드 안 자식 요소)에서도 바깥 필드 버퍼를 잃지 않는다.
+    let mut field_stack: Vec<(String, String)> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1591,22 +1627,22 @@ fn parse_nested_xml_children(
                 let name = local_name(e.name().as_ref());
                 if child_tags.contains(&name.as_str()) {
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     child_rec = Some(rec);
-                    cur_tag.clear();
+                    field_stack.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     let mut rec = BTreeMap::new();
-                    collect_attrs(&e, &mut rec);
+                    collect_attrs(&e, &mut rec)?;
                     parent_rec = Some(rec);
-                    cur_tag.clear();
+                    field_stack.clear();
                 } else {
-                    cur_tag = name;
+                    field_stack.push((name, String::new()));
                 }
             }
             Ok(Event::Empty(e)) => {
                 let name = local_name(e.name().as_ref());
                 let mut vals = BTreeMap::new();
-                collect_attrs(&e, &mut vals);
+                collect_attrs(&e, &mut vals)?;
                 if child_tags.contains(&name.as_str()) {
                     if !vals.is_empty() {
                         out.push((parent_rec.clone().unwrap_or_default(), vals));
@@ -1621,23 +1657,19 @@ fn parse_nested_xml_children(
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().trim().to_string();
-                if !text.is_empty() && !cur_tag.is_empty() {
-                    if let Some(ch) = &mut child_rec {
-                        insert_field(ch, &cur_tag, &text);
-                    } else if let Some(pr) = &mut parent_rec {
-                        insert_field(pr, &cur_tag, &text);
-                    }
+                if let Some((_, buf)) = field_stack.last_mut() {
+                    buf.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let resolved = resolve_xml_reference(e.as_ref())?;
+                if let Some((_, buf)) = field_stack.last_mut() {
+                    buf.push_str(&resolved);
                 }
             }
             Ok(Event::CData(e)) => {
-                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                if !text.is_empty() && !cur_tag.is_empty() {
-                    if let Some(ch) = &mut child_rec {
-                        insert_field(ch, &cur_tag, &text);
-                    } else if let Some(pr) = &mut parent_rec {
-                        insert_field(pr, &cur_tag, &text);
-                    }
+                if let Some((_, buf)) = field_stack.last_mut() {
+                    buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::End(e)) => {
@@ -1648,20 +1680,36 @@ fn parse_nested_xml_children(
                             out.push((parent_rec.clone().unwrap_or_default(), ch));
                         }
                     }
+                    field_stack.clear();
                 } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
                     parent_rec = None;
+                    field_stack.clear();
+                } else if field_stack.last().is_some_and(|(tag, _)| tag == &name) {
+                    let (tag, buf) = field_stack.pop().unwrap();
+                    // 같은 이름의 바깥 필드가 있으면 그 값의 일부이므로 따로 기록하지 않는다.
+                    if !field_stack.iter().any(|(outer, _)| outer == &tag) {
+                        let val = buf.trim();
+                        if !val.is_empty() {
+                            if let Some(ch) = &mut child_rec {
+                                insert_field(ch, &tag, val);
+                            } else if let Some(pr) = &mut parent_rec {
+                                insert_field(pr, &tag, val);
+                            }
+                        }
+                    }
+                    // 혼합 콘텐츠: 자식 요소 텍스트도 바깥 필드 값에 문서 순서대로 잇는다.
+                    if let Some((_, outer_buf)) = field_stack.last_mut() {
+                        outer_buf.push_str(&buf);
+                    }
                 }
-                cur_tag.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-    out
+    Ok(out)
 }
-
-type XmlRecordPair = (BTreeMap<String, String>, BTreeMap<String, String>);
 
 pub fn parse_term_relations(
     body: &str,
@@ -1678,7 +1726,7 @@ pub fn parse_term_relations(
             trimmed,
             &["법령용어", "일상용어"],
             &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
-        );
+        )?;
         let (pairs, mut out): (Vec<XmlRecordPair>, PageOutcome<TermRelation>) =
             if !nested.is_empty() {
             let page = parse_xml_records(
@@ -1901,7 +1949,7 @@ pub fn parse_article_relations(
                 "joRltLstrm",
                 "item",
             ],
-        );
+        )?;
         let (pairs, mut out): (Vec<XmlRecordPair>, PageOutcome<ArticleRelation>) =
             if !nested.is_empty() {
             let page = parse_xml_records(

@@ -363,14 +363,16 @@ fn resolve_bare_library_via_os_loader(
     unsafe {
         let lib = libloading::Library::new(bare_lib).map_err(|e| {
             format!(
-                "단독 파일명 라이브러리를 OS 동적 로더로 적재할 수 없어 실제 경로를 확정하지 못함 ({}): {e}",
-                bare_lib.display()
+                "단독 파일명 라이브러리를 OS 동적 로더로 적재할 수 없어 실제 경로를 확정하지 못함 ({}): {}",
+                bare_lib.display(),
+                crate::kiwi::format_libloading_error(&e)
             )
         })?;
         let sym: libloading::Symbol<*const std::ffi::c_void> = lib.get(symbol_nul).map_err(|e| {
             format!(
-                "적재된 라이브러리에서 심볼을 찾을 수 없어 경로를 확정하지 못함 ({}): {e}",
-                bare_lib.display()
+                "적재된 라이브러리에서 심볼을 찾을 수 없어 경로를 확정하지 못함 ({}): {}",
+                bare_lib.display(),
+                crate::kiwi::format_libloading_error(&e)
             )
         })?;
         let resolved = crate::kiwi::loaded_library_path_from_sym(*sym).ok_or_else(|| {
