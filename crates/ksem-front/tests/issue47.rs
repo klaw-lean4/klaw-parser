@@ -126,6 +126,46 @@ fn inv10_daman_paren_clause_does_not_inherit_topic() {
     }
 }
 
+/// INV-10(적대 리뷰 validNB-1 6형): 괄호 안 `다만` 뒤에 닫는 구두점(`;`·`.`·`:`)이 붙은
+/// `(다만;)`·`(다만.)`·`(다만:)` 와 중괄호·겹화살괄호·따옴표로 싼 `{다만}`·`【다만】`·`"다만"` 도
+/// 앞 절의 주제를 이어받지 않는다. 반면 같은 괄호종 안에 서술 문구가 오는 경우와 표지 없는 절은
+/// 앞 절의 주제를 그대로 이어받는다.
+#[test]
+fn inv10_daman_closing_punct_and_bracket_variants_do_not_inherit_topic() {
+    for t in [
+        "신청인은 서류를 제출하여야 하며, (다만;) 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, (다만.) 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, (다만:) 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, {다만} 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 【다만】 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, \"다만\" 이를 심사하여야 한다.",
+    ] {
+        let out = clauses(t);
+        assert_eq!(out.len(), 2, "{t}");
+        assert_eq!(out[0]["ir"][0]["subj"], "신청인", "{t}");
+        for ir in out[1]["ir"].as_array().unwrap() {
+            assert!(
+                ir["subj"].is_null() && ir.get("subj_from").is_none(),
+                "{t}: {ir}"
+            );
+        }
+    }
+    for t in [
+        "신청인은 서류를 제출하여야 하며, (다만 사유가 있는 경우) 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, {다만 사유가 있는 경우} 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 【다만 사유가 있는 경우】 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, \"다만 사유가 있는 경우\" 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, 이를 심사하여야 한다.",
+    ] {
+        let out = clauses(t);
+        assert_eq!(out.len(), 2, "{t}");
+        for ir in out[1]["ir"].as_array().unwrap() {
+            assert_eq!(ir["subj"], "신청인", "{t}: {ir}");
+            assert_eq!(ir["subj_from"], 0, "{t}: {ir}");
+        }
+    }
+}
+
 /// 동결된 sentence_ir v1 에는 구분할 칸이 없으므로 이어받은 주체를 싣지 않는다.
 #[test]
 fn sentence_ir_v1_carries_only_written_subjects() {
