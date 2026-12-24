@@ -746,7 +746,7 @@ fn is_eneun_split_subject(ir: &V, text: &str, raw_text: &str) -> bool {
 
 /// 선행 양보 표지(`다만`·`다만,`·`(다만)`·`( 다만, )`·`((다만))`·`[다만]`)로 시작하는 절인가.
 /// 괄호로 연 경우에는 여는 괄호를 반복해 벗겨 낸 뒤 `다만` 이 오고, 그 뒤에는
-/// 선택적 쉼표(공백 허용)와 닫는 괄호만 남아야 한다
+/// 선택적 쉼표(반복·공백 허용)와 닫는 괄호만 남아야 한다
 /// (`(다만 사유…)` 같은 서술 문구는 표지로 보지 않는다).
 /// `lex_refs` 는 괄호를 걷어 내므로 괄호가 남은 원문(`raw_text`)과 걷어 낸 글(`text`)을
 /// 모두 본다(원문의 `(다만)` 과 괄호 뒤에 드러난 `다만` 을 둘 다 잡는다).
@@ -761,8 +761,7 @@ fn starts_with_daman(text: &str) -> bool {
         return cur.starts_with("다만");
     }
     cur.strip_prefix("다만").is_some_and(|rest| {
-        let rest = rest.trim_start();
-        let rest = rest.strip_prefix(',').map_or(rest, str::trim_start);
+        let rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
         rest.starts_with(')') || rest.starts_with(']')
     })
 }
