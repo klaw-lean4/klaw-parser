@@ -201,13 +201,11 @@ where
                         break;
                     }
                     let end = (start + 64).min(files.len());
+                    // 이 파일이 처리 순서(collect_settled_xmls 의 inode 순)와 무관하게 오류 선택이
+                    // 사전순 최소 경로로 수렴하도록 모든 오류를 record_earliest_err 로 접는다.
+                    // ("이미 최소 오류를 찾았으니 p >= best 는 건너뛴다"는 단축은 처리 순서가
+                    //  사전순일 때에만 comparator 를 우회해 순서 의존을 가렸으므로 사용하지 않는다.)
                     for p in &files[start..end] {
-                        if first_err
-                            .as_ref()
-                            .is_some_and(|(best_p, _)| p.as_path() >= best_p.as_path())
-                        {
-                            continue;
-                        }
                         let raw = match fs::read(p) {
                             Ok(raw) => raw,
                             Err(e) => {

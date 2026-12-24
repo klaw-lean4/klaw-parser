@@ -17,6 +17,35 @@ fn inv10_xml_entities_positive_negative_pairs() {
 }
 
 #[test]
+fn inv10_xml_cdata_after_root_fails_closed() {
+    // 양성 대조: 루트 내부 필드의 CDATA 는 기존처럼 텍스트로 보존된다.
+    let valid = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명><![CDATA[토지 & 건물]]></법령용어명></법령용어></LsTrmSearch>"#;
+    let page = parse_lstrm_ai(valid).expect("루트 내부 CDATA 는 허용");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].name, "토지 & 건물");
+
+    // 음성 대조 1: 루트가 닫힌 뒤의 CDATA 는 내용 여부·공백 여부와 무관하게 침묵 수용하지 않는다.
+    for bad in [
+        r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명>용어</법령용어명></법령용어></LsTrmSearch><![CDATA[루트 뒤 몰래 붙은 CDATA]]>"#,
+        r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명>용어</법령용어명></법령용어></LsTrmSearch><![CDATA[   ]]>"#,
+    ] {
+        let err = parse_lstrm_ai(bad).expect_err("루트 뒤 CDATA 는 Err 여야 함");
+        assert!(err.contains("CDATA"), "unexpected error: {err}");
+    }
+
+    // 음성 대조 2 (기존 동작 대조): 루트 뒤 본문 텍스트·참조도 동일하게 Err 로 닫힌다.
+    let trailing_text = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명>용어</법령용어명></법령용어></LsTrmSearch>루트 뒤 텍스트"#;
+    assert!(parse_lstrm_ai(trailing_text).is_err());
+    let trailing_ref = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명>용어</법령용어명></법령용어></LsTrmSearch>&amp;"#;
+    assert!(parse_lstrm_ai(trailing_ref).is_err());
+
+    // 양성 대조 2: 루트 뒤 주석·공백만 있는 정상 XML Misc 는 계속 허용된다.
+    let trailing_comment = r#"<LsTrmSearch><검색결과개수>1</검색결과개수><법령용어><법령용어명>용어</법령용어명></법령용어></LsTrmSearch>  <!-- ok -->"#;
+    assert!(parse_lstrm_ai(trailing_comment).is_ok());
+}
+
+#[test]
 fn inv10_nested_xml_entities_preserve_adjacent_text_without_spurious_spaces() {
     // 양성 대조 1 (parse_term_relations 중첩 경로):
     // 부모(<법령용어>)/자식(<연계용어>) 양쪽의 무공백 엔티티·문자참조·CDATA 경계에 공백이 삽입되지 않고,
@@ -309,19 +338,52 @@ fn inv10_import_snap_fails_closed_on_malformed_xml_without_clobbering_cache() {
     }
 
     // 음성 대조 3: 다중 워커(jobs=1 vs jobs=4)에서도 복수 오류 파일 중 사전순 첫 파일 오류를 결정적으로 반환한다.
+    // 파일을 역순으로 생성해 파일시스템 inode 순서가 사전순과 어긋나는 경우(collect_settled_xmls 의
+    // 처리 순서는 inode 순)에도 결과가 사전순 최소 경로로 수렴함을 고정한다.
+    let corrupt_page = r#"<LsTrmAISearch><법령용어 id="1" id="2"><법령용어명>깨짐</법령용어명></법령용어></LsTrmAISearch>"#;
     let snap_multi = root.join("snap_multi");
     fs::create_dir_all(snap_multi.join("lstrmAI/list")).unwrap();
-    for i in 1..=8 {
+    for i in (1..=8).rev() {
         fs::write(
             snap_multi.join(format!("lstrmAI/list/page_{i:05}.xml")),
-            r#"<LsTrmAISearch><법령용어 id="1" id="2"><법령용어명>깨짐</법령용어명></법령용어></LsTrmAISearch>"#,
+            corrupt_page,
         )
         .unwrap();
     }
     let err_j1 = import_snapshot_to_cache(&snap_multi, &cache, 1, 0).unwrap_err();
+    let err_j2 = import_snapshot_to_cache(&snap_multi, &cache, 2, 0).unwrap_err();
     let err_j4 = import_snapshot_to_cache(&snap_multi, &cache, 4, 0).unwrap_err();
     assert!(err_j1.contains("page_00001.xml"), "unexpected j1: {err_j1}");
-    assert_eq!(err_j1, err_j4, "워커 수에 따라 오류 파일이 흔들리면 안 됨");
+    assert_eq!(
+        err_j1, err_j2,
+        "워커 수에 따라 오류 파일이 흔들리면 안 됨 (j2)"
+    );
+    assert_eq!(
+        err_j1, err_j4,
+        "워커 수에 따라 오류 파일이 흔들리면 안 됨 (j4)"
+    );
+
+    // 음성 대조 3b: 파일 수가 청크(64)를 넘어 복수 워커가 각자 오류를 내는 경우에도
+    // 워커 병합 결과가 사전순 최소 경로(page_00001.xml)로 수렴한다.
+    let snap_many = root.join("snap_many");
+    fs::create_dir_all(snap_many.join("lstrmAI/list")).unwrap();
+    for i in (1..=130).rev() {
+        fs::write(
+            snap_many.join(format!("lstrmAI/list/page_{i:05}.xml")),
+            corrupt_page,
+        )
+        .unwrap();
+    }
+    let err_many_j1 = import_snapshot_to_cache(&snap_many, &cache, 1, 0).unwrap_err();
+    let err_many_j4 = import_snapshot_to_cache(&snap_many, &cache, 4, 0).unwrap_err();
+    assert!(
+        err_many_j1.contains("page_00001.xml"),
+        "unexpected many j1: {err_many_j1}"
+    );
+    assert_eq!(
+        err_many_j1, err_many_j4,
+        "복수 워커 병합에서도 사전순 첫 오류여야 함"
+    );
 
     // 음성 대조 4: 타깃 디렉터리 자리에 일반 파일이 있으면 빈 디렉터리로 오인하지 않고 거부한다.
     let snap_not_dir = root.join("snap_not_dir");

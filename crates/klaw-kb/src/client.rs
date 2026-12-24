@@ -1131,6 +1131,9 @@ fn parse_xml_records(
                     top_buf.push_str(text);
                 } else if depth == 1 {
                     root_text.push_str(text);
+                } else if depth == 0 && root_closed {
+                    // XML Misc(루트 밖)에는 CDATA 섹션이 허용되지 않는다 — 본문이 비었거나 공백뿐이어도 침묵 수용하지 않는다.
+                    return Err("XML 루트 뒤에 CDATA 섹션이 있습니다".to_string());
                 }
             }
             Ok(Event::End(e)) => {
