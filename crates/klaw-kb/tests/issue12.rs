@@ -32,79 +32,60 @@ fn tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
-fn locate_built_kb_bin() -> Option<PathBuf> {
-    let bin_name = format!("klaw-kb{}", std::env::consts::EXE_SUFFIX);
-    if let Some(p) = option_env!("CARGO_BIN_EXE_klaw-kb").map(PathBuf::from) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_klaw-kb").map(PathBuf::from) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            let cand = dir.join(&bin_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-            cur = dir.parent();
-        }
-    }
-    None
+fn kb_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_klaw-kb"))
 }
 
-fn kb_bin() -> &'static Path {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        if let Some(p) = locate_built_kb_bin() {
-            return p;
+fn try_run_kb_bin(
+    bin: &Path,
+    args: &[&str],
+    suite: &str,
+) -> Result<(i32, String, String), String> {
+    let out = Command::new(bin).args(args).output().map_err(|e| {
+        format!(
+            "klaw-kb 실행 실패 (경로: {}, 오류: {e}; `cargo test -p klaw-kb --test {suite}` 로 실행하세요)",
+            bin.display()
+        )
+    })?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn fail_kb_spawn_no_panic(msg: &str) -> ! {
+    static EXIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = EXIT_LOCK.lock();
+    let line = format!("assertion failed: {msg}\n");
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn write(
+                fd: std::os::raw::c_int,
+                buf: *const std::os::raw::c_void,
+                count: usize,
+            ) -> isize;
         }
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("workspace root");
-        let mut cmd = Command::new(cargo);
-        cmd.current_dir(workspace_root)
-            .args(["build", "--locked", "-p", "klaw-kb", "--bin", "klaw-kb"]);
-        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(target_dir) = exe
-                    .ancestors()
-                    .find(|d| {
-                        matches!(
-                            d.file_name().and_then(|n| n.to_str()),
-                            Some("deps" | "build")
-                        )
-                    })
-                    .and_then(|d| d.parent())
-                    .and_then(|profile| profile.parent())
-                {
-                    cmd.env("CARGO_TARGET_DIR", target_dir);
-                }
-            }
-        }
-        let status = cmd.status().expect("cargo build --bin klaw-kb 실행 실패");
-        assert!(status.success(), "cargo build --bin klaw-kb 실패: {status}");
-        locate_built_kb_bin().expect("빌드 후 klaw-kb 실행 파일을 찾지 못함")
-    })
-    .as_path()
+        // SAFETY: fd 2(표준 에러)로 유효한 바이트 버퍼를 직접 기록해 `--nocapture` 없는 직접 실행에서도 진단을 출력한다.
+        let _ = unsafe { write(2, line.as_ptr().cast(), line.len()) };
+    }
+    #[cfg(not(unix))]
+    {
+        eprint!("{line}");
+    }
+    std::process::exit(1);
+}
+
+fn run_kb_with_bin(bin: &Path, args: &[&str], suite: &str) -> (i32, String, String) {
+    match try_run_kb_bin(bin, args, suite) {
+        Ok(res) => res,
+        Err(msg) => fail_kb_spawn_no_panic(&msg),
+    }
 }
 
 fn run_kb(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(kb_bin())
-        .args(args)
-        .output()
-        .expect("klaw-kb 실행 실패");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    )
+    run_kb_with_bin(kb_bin(), args, "issue12")
 }
 
 fn write_shard(path: &Path, lines: &[&str]) {
@@ -1180,6 +1161,60 @@ fn cli_unknown_help_dash_text_bom_partial_overlap_and_atomic_gate_staging() {
             "{stale} 삭제 실패 뒤 manifest 가 쓰이면 안 됨"
         );
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inv10_kb_bin_single_source_and_missing_binary_diagnostics_issue12() {
+    if let Some(missing) = std::env::var_os("KLAW_KB_TEST_PROBE_MISSING_BIN_12") {
+        let _ = run_kb_with_bin(Path::new(&missing), &["fetch", "--help"], "issue12");
+        return;
+    }
+
+    let expected_name = format!("klaw-kb{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(kb_bin(), Path::new(env!("CARGO_BIN_EXE_klaw-kb")));
+    assert!(kb_bin().is_file(), "baked klaw-kb binary must exist");
+    match try_run_kb_bin(kb_bin(), &["fetch", "--help"], "issue12") {
+        Ok((rc, _, _)) => assert_eq!(rc, 0),
+        Err(e) => panic!("expected ok spawn from baked kb_bin, got: {e}"),
+    }
+
+    let root = tmpdir("kb-bin-no-fallback-12");
+    let fake_debug_dir = root.join("target/debug");
+    let fake_release_dir = root.join("target/release");
+    fs::create_dir_all(&fake_debug_dir).unwrap();
+    fs::create_dir_all(&fake_release_dir).unwrap();
+    fs::copy(kb_bin(), fake_debug_dir.join(&expected_name)).unwrap();
+    let missing_release_bin = fake_release_dir.join(&expected_name);
+
+    let err = match try_run_kb_bin(&missing_release_bin, &["fetch", "--help"], "issue12") {
+        Ok(res) => panic!("missing target binary must not fall back to sibling profile: {res:?}"),
+        Err(e) => e,
+    };
+    let missing_str = missing_release_bin.display().to_string();
+    assert!(
+        err.contains(&missing_str) && err.contains("cargo test -p klaw-kb --test issue12"),
+        "unexpected diagnostic: {err}"
+    );
+
+    let self_exe = std::env::current_exe().unwrap();
+    let child = Command::new(&self_exe)
+        .args([
+            "--exact",
+            "inv10_kb_bin_single_source_and_missing_binary_diagnostics_issue12",
+        ])
+        .env("KLAW_KB_TEST_PROBE_MISSING_BIN_12", &missing_release_bin)
+        .output()
+        .unwrap();
+    let child_out = String::from_utf8_lossy(&child.stdout);
+    let child_err = String::from_utf8_lossy(&child.stderr);
+    assert_eq!(child.status.code(), Some(1));
+    assert!(!child_out.contains("panicked") && !child_err.contains("panicked"));
+    assert!(
+        child_err.contains(&missing_str)
+            && child_err.contains("cargo test -p klaw-kb --test issue12")
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

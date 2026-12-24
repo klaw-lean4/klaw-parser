@@ -332,3 +332,165 @@ fn inv10_import_snap_fails_closed_on_malformed_xml_without_clobbering_cache() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn inv10_import_snap_follows_xml_symlinks_dedups_targets_and_fails_closed_on_broken_or_loop_links() {
+    use klaw_kb::import_snap::import_snapshot_to_cache;
+    use klaw_kb::store::KbStore;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "klaw_kb_inv10_symlink_snap42_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let ext = root.join("external_store");
+    let nested_dir = ext.join("nested_dir");
+    let snap_pos = root.join("snap_pos");
+    let cache = root.join("cache");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::create_dir_all(snap_pos.join("lstrmAI/list")).unwrap();
+
+    let real_xml = snap_pos.join("lstrmAI/list/01_real.xml");
+    fs::write(
+        &real_xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id="1"><법령용어명>실파일용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+
+    let ext_xml = ext.join("target_term.xml");
+    fs::write(
+        &ext_xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id="2"><법령용어명>외부심볼릭용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    symlink(&ext_xml, snap_pos.join("lstrmAI/list/02_sym_valid.xml")).unwrap();
+
+    let ext_noext = ext.join("raw_xml_payload_blob");
+    fs::write(
+        &ext_noext,
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id="3"><법령용어명>무확장자타깃용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    symlink(&ext_noext, snap_pos.join("lstrmAI/list/03_sym_noext.xml")).unwrap();
+
+    // 동일 타깃 중복 링크 2건: canonical target dedup 정책에 의해 lstrm_ai_pages 는 5가 아니라 정확히 3이어야 한다.
+    symlink(&real_xml, snap_pos.join("lstrmAI/list/04_dup_of_real.xml")).unwrap();
+    symlink(&ext_xml, snap_pos.join("lstrmAI/list/05_dup_of_ext.xml")).unwrap();
+
+    // 비-.xml 링크는 타깃이 유효 XML 이어도 수집하지 않아야 한다.
+    let txt_target = ext.join("unlinked_extra.xml");
+    fs::write(
+        &txt_target,
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id="99"><법령용어명>텍스트링크제외용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    symlink(&txt_target, snap_pos.join("lstrmAI/list/06_note.txt")).unwrap();
+
+    // 디렉터리 심볼릭 링크(`.xml` 이름 포함) 및 자기 자신 디렉터리 링크는 재귀 진입하지 않아야 한다.
+    fs::write(
+        nested_dir.join("nested_inside.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id="98"><법령용어명>하위디렉터리미진입용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    symlink(&nested_dir, snap_pos.join("lstrmAI/list/07_dir_link.xml")).unwrap();
+    symlink(
+        snap_pos.join("lstrmAI/list"),
+        snap_pos.join("lstrmAI/list/sub_cycle_dir"),
+    )
+    .unwrap();
+
+    let rep = import_snapshot_to_cache(&snap_pos, &cache, 2, 0)
+        .expect("유효 심볼릭 링크 스냅샷 적재 성공");
+    assert_eq!(
+        rep.lstrm_ai_pages, 3,
+        "동일 타깃 중복 링크는 canonical target dedup 으로 1회만 집계되어야 함"
+    );
+    assert_eq!(rep.legal_terms, 3);
+
+    let store = KbStore::open(&cache).unwrap();
+    let (seeded_terms, _) = store.verify_and_read_for_gate().unwrap();
+    let names: Vec<&str> = seeded_terms.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["실파일용어", "외부심볼릭용어", "무확장자타깃용어"]
+    );
+
+    // 음성 대조 A: 깨진(dangling) `.xml` 심볼릭 링크 -> 경로 명시 fail-closed Err.
+    let snap_dangling = root.join("snap_dangling");
+    fs::create_dir_all(snap_dangling.join("lstrmAI/list")).unwrap();
+    fs::write(
+        snap_dangling.join("lstrmAI/list/good.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>1</검색결과개수><법령용어 id="1"><법령용어명>정상용어</법령용어명></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    symlink(
+        ext.join("missing_target.xml"),
+        snap_dangling.join("lstrmAI/list/dangling_broken.xml"),
+    )
+    .unwrap();
+    let err_dangling = import_snapshot_to_cache(&snap_dangling, &cache, 2, 0)
+        .expect_err("깨진 심볼릭 링크 .xml 은 침묵 스킵 없이 실패해야 함");
+    assert!(
+        err_dangling.contains("dangling_broken.xml"),
+        "깨진 링크 경로가 오류에 포함되어야 함: {err_dangling}"
+    );
+
+    // 음성 대조 B: 순환(loop) `.xml` 심볼릭 링크(A -> B -> A) -> 무한 루프 없이 경로 명시 Err.
+    let snap_loop = root.join("snap_loop");
+    fs::create_dir_all(snap_loop.join("lstrmAI/list")).unwrap();
+    let loop_a = snap_loop.join("lstrmAI/list/loop_a.xml");
+    let loop_b = snap_loop.join("lstrmAI/list/loop_b.xml");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    let err_loop = import_snapshot_to_cache(&snap_loop, &cache, 2, 0)
+        .expect_err("순환 심볼릭 링크 .xml 은 fail-closed Err 여야 함");
+    assert!(
+        err_loop.contains("loop_a.xml") || err_loop.contains("loop_b.xml"),
+        "순환 링크 경로가 오류에 포함되어야 함: {err_loop}"
+    );
+
+    // 음성 대조 C: 심볼릭 링크 뒤의 손상 XML -> 링크 경로와 파싱 오류 반환.
+    let snap_bad_target = root.join("snap_bad_target");
+    fs::create_dir_all(snap_bad_target.join("lstrmAI/list")).unwrap();
+    let corrupt_ext = ext.join("corrupt_target.xml");
+    fs::write(
+        &corrupt_ext,
+        r#"<LsTrmAISearch><법령용어 id="1" 비고="첫째" 비고="둘째"><법령용어명>손상</법령용어명></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    symlink(
+        &corrupt_ext,
+        snap_bad_target.join("lstrmAI/list/corrupt_link.xml"),
+    )
+    .unwrap();
+    let err_bad_target = import_snapshot_to_cache(&snap_bad_target, &cache, 2, 0)
+        .expect_err("심볼릭 링크 뒤 손상 XML 도 fail-closed Err 여야 함");
+    assert!(
+        err_bad_target.contains("corrupt_link.xml")
+            && err_bad_target.contains("XML 속성 파싱 실패"),
+        "unexpected bad-target symlink error: {err_bad_target}"
+    );
+
+    // 음성 대조 D: 타깃 디렉터리 자체가 깨진 심볼릭 링크 -> fail-closed Err.
+    let snap_bad_dir_link = root.join("snap_bad_dir_link");
+    fs::create_dir_all(snap_bad_dir_link.join("lstrmAI")).unwrap();
+    symlink(
+        ext.join("nonexistent_dir"),
+        snap_bad_dir_link.join("lstrmAI/list"),
+    )
+    .unwrap();
+    let err_bad_dir = import_snapshot_to_cache(&snap_bad_dir_link, &cache, 1, 0)
+        .expect_err("깨진 디렉터리 심볼릭 링크도 fail-closed Err 여야 함");
+    assert!(
+        err_bad_dir.contains("lstrmAI/list"),
+        "unexpected broken dir symlink error: {err_bad_dir}"
+    );
+
+    let (after_terms, _) = store.verify_and_read_for_gate().unwrap();
+    assert_eq!(after_terms, seeded_terms);
+
+    let _ = fs::remove_dir_all(&root);
+}

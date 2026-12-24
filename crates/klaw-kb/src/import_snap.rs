@@ -34,7 +34,21 @@ pub struct SnapImportReport {
 
 fn collect_settled_xmls(dir: &Path, limit: usize) -> Result<Vec<PathBuf>, String> {
     match fs::metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::symlink_metadata(dir) {
+            Err(le) if le.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Ok(_) => {
+                return Err(format!(
+                    "깨진 스냅샷 디렉터리 심볼릭 링크 ({}): {e}",
+                    dir.display()
+                ))
+            }
+            Err(le) => {
+                return Err(format!(
+                    "스냅샷 디렉터리를 확인할 수 없습니다 ({}): {le}",
+                    dir.display()
+                ))
+            }
+        },
         Err(e) => {
             return Err(format!(
                 "스냅샷 디렉터리를 확인할 수 없습니다 ({}): {e}",
@@ -55,7 +69,7 @@ fn collect_settled_xmls(dir: &Path, limit: usize) -> Result<Vec<PathBuf>, String
             dir.display()
         )
     })?;
-    let mut entries: Vec<(u64, PathBuf)> = Vec::new();
+    let mut raw_entries: Vec<(PathBuf, fs::Metadata)> = Vec::new();
     for entry in rd {
         let e = entry.map_err(|er| {
             format!(
@@ -72,36 +86,71 @@ fn collect_settled_xmls(dir: &Path, limit: usize) -> Result<Vec<PathBuf>, String
         {
             continue;
         }
-        let ft = match e.file_type() {
-            Ok(ft) => ft,
-            Err(er) if er.kind() == std::io::ErrorKind::NotFound => continue,
+        let path = e.path();
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(er) if er.kind() == std::io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&path) {
+                    Err(le) if le.kind() == std::io::ErrorKind::NotFound => continue,
+                    Ok(_) => {
+                        return Err(format!(
+                            "깨진 스냅샷 심볼릭 링크 ({}): {er}",
+                            path.display()
+                        ))
+                    }
+                    Err(le) => {
+                        return Err(format!(
+                            "스냅샷 파일 메타데이터를 확인할 수 없습니다 ({}): {le}",
+                            path.display()
+                        ))
+                    }
+                }
+            }
             Err(er) => {
                 return Err(format!(
                     "스냅샷 파일 메타데이터를 확인할 수 없습니다 ({}): {er}",
-                    e.path().display()
+                    path.display()
                 ))
             }
         };
-        if !ft.is_file() {
+        if !meta.is_file() {
+            // 하위 디렉터리 및 디렉터리 심볼릭 링크에는 재귀 진입하지 않는다.
             continue;
         }
+        raw_entries.push((path, meta));
+    }
+    // 파일명 사전순으로 먼저 정렬해 동일 타깃을 가리키는 실파일+심볼릭 링크가 공존할 때도
+    // 결정적으로 첫 경로만 선택(canonical target dedup)하고 limit 부분집합도 일관되게 유지한다.
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    #[cfg(unix)]
+    let mut seen_targets: BTreeSet<(u64, u64)> = BTreeSet::new();
+    #[cfg(not(unix))]
+    let mut seen_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut entries: Vec<(u64, PathBuf)> = Vec::with_capacity(raw_entries.len());
+    for (path, meta) in raw_entries {
         #[cfg(unix)]
         let ino = {
-            use std::os::unix::fs::DirEntryExt;
-            e.ino()
+            use std::os::unix::fs::MetadataExt;
+            if !seen_targets.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            meta.ino()
         };
         #[cfg(not(unix))]
-        let ino = 0u64;
-        entries.push((ino, e.path()));
+        let ino = {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_targets.insert(canon) {
+                continue;
+            }
+            let _ = meta;
+            0u64
+        };
+        entries.push((ino, path));
     }
-    if limit > 0 {
-        // limit 지정 시 파일명 사전순으로 결정적 부분집합을 먼저 선택한 뒤 inode 순으로 읽는다.
-        entries.sort_by(|a, b| a.1.cmp(&b.1));
-        if entries.len() > limit {
-            entries.truncate(limit);
-        }
+    if limit > 0 && entries.len() > limit {
+        entries.truncate(limit);
     }
-    // HDD 랜덤 seek 병목 방지를 위해 inode(물리 블록 배치) 순으로 디스크를 읽는다 (출력은 BTreeSet 으로 100% 정렬 결정적).
+    // HDD 랜덤 seek 병목 방지를 위해 타깃 inode(물리 블록 배치) 순으로 디스크를 읽는다 (출력은 BTreeSet 으로 100% 정렬 결정적).
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(entries.into_iter().map(|(_, p)| p).collect())
 }
