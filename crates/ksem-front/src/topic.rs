@@ -744,6 +744,25 @@ fn is_eneun_split_subject(ir: &V, text: &str, raw_text: &str) -> bool {
         .any(|w| w.trim_matches(['(', ')', '[', ']', ',', '.', ';']) == surface)
 }
 
+/// 선행 양보 표지(`다만`·`다만,`·`(다만)`·`( 다만 )`·`[다만]`)로 시작하는 절인가.
+/// 괄호로 연 경우에는 `다만` 뒤(공백 허용)에 닫는 괄호가 바로 와야 한다
+/// (`(다만 사유…)` 같은 서술 문구는 표지로 보지 않는다).
+/// `lex_refs` 는 괄호를 걷어 내므로 괄호가 남은 원문(`raw_text`)과 걷어 낸 글(`text`)을
+/// 모두 본다(원문의 `(다만)` 과 괄호 뒤에 드러난 `다만` 을 둘 다 잡는다).
+fn starts_with_daman(text: &str) -> bool {
+    let t = text.trim_start();
+    match t.strip_prefix('(').or_else(|| t.strip_prefix('[')) {
+        Some(inner) => {
+            let inner = inner.trim_start();
+            inner.strip_prefix("다만").is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.starts_with(')') || rest.starts_with(']')
+            })
+        }
+        None => t.starts_with("다만"),
+    }
+}
+
 /// 주체가 비었고 행위자를 주체로 받을 수 있는 규범 절인가.
 fn accepts(r: &V, topic: &Topic) -> bool {
     let list = irs(r);
@@ -822,7 +841,8 @@ fn accepts(r: &V, topic: &Topic) -> bool {
         })
         && !becomes_target
         && !disposition_by_other
-        && !text.starts_with("다만")
+        && !starts_with_daman(&raw_text)
+        && !starts_with_daman(&text)
         && !py::is_match(&STATE_PRED_RX, &text)
 }
 

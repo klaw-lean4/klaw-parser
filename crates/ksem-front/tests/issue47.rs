@@ -83,6 +83,25 @@ fn inv10_daman_clause_does_not_inherit_topic() {
     }
 }
 
+/// INV-10: `(다만)`·`( 다만 )`·`[다만]` 처럼 괄호에 싼 `다만` 도 앞 절의 주제를 이어받지 않는다.
+#[test]
+fn inv10_daman_paren_clause_does_not_inherit_topic() {
+    for t in [
+        "신청인은 서류를 제출하여야 하며, (다만) 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, ( 다만 ) 이를 심사하여야 한다.",
+        "신청인은 서류를 제출하여야 하며, [다만] 이를 심사하여야 한다.",
+    ] {
+        let out = clauses(t);
+        assert_eq!(out.len(), 2, "{t}");
+        for ir in out[1]["ir"].as_array().unwrap() {
+            assert!(
+                ir["subj"].is_null() && ir.get("subj_from").is_none(),
+                "{t}: {ir}"
+            );
+        }
+    }
+}
+
 /// 동결된 sentence_ir v1 에는 구분할 칸이 없으므로 이어받은 주체를 싣지 않는다.
 #[test]
 fn sentence_ir_v1_carries_only_written_subjects() {
