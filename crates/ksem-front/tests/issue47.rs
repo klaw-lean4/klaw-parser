@@ -53,6 +53,36 @@ fn uncertain_topics_are_not_inherited() {
     }
 }
 
+/// INV-10(`validNB-2` T1): 주제 표지는 `은`·`는`(또는 `누구든지`)뿐이다. `도`가 붙은 주제는
+/// 표지가 없어 뒤 절로 상속하지 않는다. `marked` 가드가 없으면 `사업자`/`subj_from=0` 이 새어 나온다.
+#[test]
+fn inv10_non_marker_subject_does_not_inherit_into_do_clause() {
+    let out = clauses("사업자도 신고하여야 하며, 이를 심사하여야 한다.");
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["ir"][0]["subj"], "사업자");
+    for ir in out[1]["ir"].as_array().unwrap() {
+        assert!(
+            ir["subj"].is_null() && ir.get("subj_from").is_none(),
+            "{ir}"
+        );
+    }
+}
+
+/// INV-10(`validNB-2` T2): `다만` 으로 시작하는 절은 앞 절의 주제를 이어받지 않는다.
+/// `다만` 가드가 없으면 `신청인`/`subj_from=0` 이 새어 나온다.
+#[test]
+fn inv10_daman_clause_does_not_inherit_topic() {
+    let out = clauses("신청인은 서류를 제출하여야 하며, 다만 이를 심사하여야 한다.");
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["ir"][0]["subj"], "신청인");
+    for ir in out[1]["ir"].as_array().unwrap() {
+        assert!(
+            ir["subj"].is_null() && ir.get("subj_from").is_none(),
+            "{ir}"
+        );
+    }
+}
+
 /// 동결된 sentence_ir v1 에는 구분할 칸이 없으므로 이어받은 주체를 싣지 않는다.
 #[test]
 fn sentence_ir_v1_carries_only_written_subjects() {
