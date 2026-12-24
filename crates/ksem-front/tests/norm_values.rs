@@ -494,23 +494,31 @@ fn inv10_tied_best_readings_oracle_checks_all_top_candidates_and_fails_closed() 
         parse_table("43\t누구든지 신고를 하여야 한다.\tOBL\t누구 | -\t신고\t하\n").unwrap();
     assert_eq!(mismatches(&single_with_extra).len(), 1);
 
-    // 음성 앵커 합성 음성 대조: 동점 2번째 후보(`ir[1]`)에만 앞 절 주제(`lead`)를 심으면 전건
-    // 검사가 거절한다(`last[0]`만 보던 이전 대조는 통과하던 validNB-1 사각지대).
+    // 음성 앵커 합성 음성 대조: 동점 2번째(`ir[1]`)뿐 아니라 3번째 이후(`ir[2]`, arity3/arity4)에 앞 절 주제(`lead`)를
+    // 심어도 전건 검사가 모두 거절한다(`last[0]` 또는 `last.get(1)`만 보던 약화 변이 사살).
     let neg_table = |last_subj: &str| {
         format!(
             "47\t사업자는 신고하여야 하며, 당사자에는 청문을 실시하여야 한다.\tOBL\t사업자\t신고\t하\n47\t사업자는 신고하여야 하며, 당사자에는 청문을 실시하여야 한다.\tOBL\t{last_subj}\t청문\t실시하\n"
         )
     };
-    let leaked = parse_table(&neg_table("- | 사업자")).unwrap();
-    assert!(
-        negative_anchor_violation(&leaked[0].text, &leaked[0].clauses).is_some(),
-        "동점 2번째 후보의 상속 주체 누수를 음성 앵커 전건 검사가 거절하지 않음"
-    );
-    let dash_mixed = parse_table(&neg_table("- | 당사자에는")).unwrap();
-    assert!(
-        negative_anchor_violation(&dash_mixed[0].text, &dash_mixed[0].clauses).is_none(),
-        "정상 dash-혼합 동점 음성 앵커를 오거절함"
-    );
+    for leaked_subj in [
+        "- | 사업자",
+        "- | 당사자에는 | 사업자",
+        "- | 당사자에는 | 사업자 | 청문인에는",
+    ] {
+        let leaked = parse_table(&neg_table(leaked_subj)).unwrap();
+        assert!(
+            negative_anchor_violation(&leaked[0].text, &leaked[0].clauses).is_some(),
+            "동점 후보({leaked_subj})의 상속 주체 누수를 음성 앵커 전건 검사가 거절하지 않음"
+        );
+    }
+    for clean_subj in ["- | 당사자에는", "- | 당사자에는 | 청문인에는"] {
+        let dash_mixed = parse_table(&neg_table(clean_subj)).unwrap();
+        assert!(
+            negative_anchor_violation(&dash_mixed[0].text, &dash_mixed[0].clauses).is_none(),
+            "정상 dash-혼합 동점 음성 앵커({clean_subj})를 오거절함"
+        );
+    }
 
     // 다열 동점 표기 양성·음성 대조 및 빈 동점 조각 거절.
     let aligned = parse_table("0\t문장\tOBL | PERM\t시장 | 군수\t신고\t하\n").unwrap();

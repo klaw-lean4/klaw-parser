@@ -826,6 +826,27 @@ fn accepts(r: &V, topic: &Topic) -> bool {
         && !py::is_match(&STATE_PRED_RX, &text)
 }
 
+/// `analyze.rs` 1차 dedup 과 동일한 8개 의미 필드(`mod`, `subj`, `obj`, `verb`, `conds`, `excs`, `args`, `deleg`)의
+/// 무손실 JSON 배열 키를 만든다. `inherit` 가 `subj` 를 채운 뒤 완전히 같아지는 동점 후보만 첫 순서를 유지한 채 접는다.
+const IR_DEDUP_FIELDS: [&str; 8] = [
+    "mod", "subj", "obj", "verb", "conds", "excs", "args", "deleg",
+];
+
+fn ir_dedup_key(ir: &V) -> String {
+    let mut out = String::from("[");
+    for (i, field) in IR_DEDUP_FIELDS.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match ir.get(field) {
+            Some(v) => v.dumps(&mut out),
+            None => out.push_str("null"),
+        }
+    }
+    out.push(']');
+    out
+}
+
 /// 절 결과를 원문 차례로 훑어, 같은 문장 앞 절의 주제를 주체가 빈 규범 절에 채운다.
 pub(crate) fn inherit(recs: &mut [V]) {
     let mut carry: Option<Topic> = None;
@@ -855,13 +876,20 @@ pub(crate) fn inherit(recs: &mut [V]) {
         if !accepts(r, t) {
             continue;
         }
+        let mut new_readings = None;
         if let V::Dict(kvs) = r {
             if let Some((_, V::List(list))) = kvs.iter_mut().find(|(k, _)| k == "ir") {
-                for ir in list {
+                for ir in list.iter_mut() {
                     ir.set("subj", V::s(&t.subj));
                     ir.set(FROM_KEY, t.clause.clone());
                 }
+                let mut seen = std::collections::HashSet::with_capacity(list.len());
+                list.retain(|ir| seen.insert(ir_dedup_key(ir)));
+                new_readings = Some(list.len() as i64);
             }
+        }
+        if let Some(n) = new_readings {
+            r.set("readings", V::i(n));
         }
     }
 }

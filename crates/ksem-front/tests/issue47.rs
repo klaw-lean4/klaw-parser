@@ -322,3 +322,42 @@ fn inv10_eneun_adverbial_inherits_while_agent_target_stays_empty_and_blocks_carr
         }
     }
 }
+
+/// INV-10(`validNB-2`): `topic::inherit` 가 주체를 채운 뒤 8개 의미 필드(`mod`, `subj`, `obj`, `verb`,
+/// `conds`, `excs`, `args`, `deleg`)가 완전히 같아지는 동점 읽기는 첫 순서만 남기고 `readings` 를 함께
+/// 갱신하되, 4열(`mod`·`subj`·`obj`·`verb`)이 같더라도 `args`(`DAT:` 부사어)가 다른 동점 읽기는 보존한다.
+#[test]
+fn inv10_post_inherit_re_dedups_exact_8_fields_while_preserving_distinct_args() {
+    let exact_dup = clauses(
+        "사업자는 신고하여야 하며, 당사자 또는 관계인의 신청을 받은 다음에는 통보하여야 한다.",
+    );
+    let cl = &exact_dup[1];
+    let irs = cl["ir"].as_array().unwrap();
+    assert_eq!(cl["readings"], 4, "8필드 완전 중복 6읽기 -> 4고유 읽기");
+    assert_eq!(irs.len(), 4, "readings == ir.len() 불변식");
+    let keys: std::collections::HashSet<Value> = irs
+        .iter()
+        .map(|r| {
+            json!([
+                r["mod"], r["subj"], r["obj"], r["verb"], r["conds"], r["excs"], r["args"],
+                r["deleg"]
+            ])
+        })
+        .collect();
+    assert_eq!(keys.len(), 4, "4개 읽기 모두 8필드 고유여야 함");
+    assert_eq!(irs[0]["subj"], "사업자");
+    assert_eq!(irs[0]["subj_from"], 0);
+    assert_eq!(
+        irs[0]["args"],
+        json!(["DAT:(당사자 또는 관계인의 신청)을 받은 다음"])
+    );
+    assert_eq!(irs[3]["args"], json!([]));
+
+    // 음성 대조(과잉 4-튜플 dedup 방지): 4열이 같아도 `args` 가 다른 동점 읽기는 그대로 2건 보존된다.
+    let distinct_args = clauses("사업자는 신고하여야 하며, 정기 검사에는 자료를 제출하여야 한다.");
+    let cl2 = &distinct_args[1];
+    let irs2 = cl2["ir"].as_array().unwrap();
+    assert_eq!(cl2["readings"], 2);
+    assert_eq!(irs2.len(), 2);
+    assert_ne!(irs2[0]["args"], irs2[1]["args"]);
+}
