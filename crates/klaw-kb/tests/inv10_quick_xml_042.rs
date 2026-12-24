@@ -196,3 +196,139 @@ fn inv10_xml_attribute_parse_errors_fail_closed() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn inv10_import_snap_fails_closed_on_malformed_xml_without_clobbering_cache() {
+    use klaw_kb::import_snap::import_snapshot_to_cache;
+    use klaw_kb::store::KbStore;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("klaw_kb_inv10_snap42_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let snap_ok = root.join("snap_ok");
+    let cache = root.join("cache");
+
+    for sub in [
+        "lstrmAI/list",
+        "lstrm/body",
+        "dlytrm/list",
+        "lstrmRlt/body",
+        "dlytrmRlt/body",
+        "lstrmRltJo/body",
+    ] {
+        fs::create_dir_all(snap_ok.join(sub)).unwrap();
+    }
+
+    // 양성 대조: 정상 2개 용어 페이지 + 0건 정상 봉투 + 비한글 사전 항목 + 기록 중인 .part/.tmp 무시
+    fs::write(
+        snap_ok.join("lstrmAI/list/page_00001.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>2</검색결과개수><법령용어 id="1"><법령용어명>첫째용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어><법령용어 id="2"><법령용어명>둘째용어</법령용어명><동음이의어존재여부>N</동음이의어존재여부></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    fs::write(
+        snap_ok.join("lstrm/body/latin_only.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmService><법령용어일련번호>9</법령용어일련번호><법령용어명_한글>FTA</법령용어명_한글></LsTrmService>"#,
+    )
+    .unwrap();
+    fs::write(
+        snap_ok.join("dlytrm/list/empty_ok.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><DlytrmSearch><검색결과개수>0</검색결과개수></DlytrmSearch>"#,
+    )
+    .unwrap();
+    fs::write(
+        snap_ok.join("lstrmRlt/body/empty_ok.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><LstrmRltService/>"#,
+    )
+    .unwrap();
+    fs::write(snap_ok.join("lstrmAI/list/inflight.xml.part"), b"<broken").unwrap();
+    fs::write(snap_ok.join("lstrmAI/list/inflight.xml.tmp"), b"<broken").unwrap();
+
+    let rep = import_snapshot_to_cache(&snap_ok, &cache, 2, 0).expect("정상 스냅샷 적재 성공");
+    assert_eq!(rep.legal_terms, 2);
+    assert_eq!(rep.daily_terms, 0);
+    assert_eq!(rep.lstrm_relations, 0);
+    let store = KbStore::open(&cache).unwrap();
+    let (before_terms, _) = store.verify_and_read_for_gate().unwrap();
+    assert_eq!(before_terms.len(), 2);
+
+    // 음성 대조 1 (Hanbin5 재현 케이스): 2개 용어 페이지 중 속성 1건이 중복/오류일 때
+    // 종료 코드 0으로 파일 전체를 버리지 않고 즉시 Err로 실패하며, 기존 유효 캐시를 덮어쓰지 않는다.
+    let snap_bad_attr = root.join("snap_bad_attr");
+    fs::create_dir_all(snap_bad_attr.join("lstrmAI/list")).unwrap();
+    fs::write(
+        snap_bad_attr.join("lstrmAI/list/page_00001.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmAISearch><검색결과개수>2</검색결과개수><법령용어 id="1" 비고="첫째" 비고="둘째"><법령용어명>첫째용어</법령용어명></법령용어><법령용어 id="2"><법령용어명>둘째용어</법령용어명></법령용어></LsTrmAISearch>"#,
+    )
+    .unwrap();
+    let err = import_snapshot_to_cache(&snap_bad_attr, &cache, 2, 0)
+        .expect_err("잘못된 속성이 있는 스냅샷 페이지를 침묵 건너뛰면 안 됨");
+    assert!(
+        err.contains("page_00001.xml") && err.contains("XML 속성 파싱 실패"),
+        "unexpected error: {err}"
+    );
+    let (after_terms, _) = store
+        .verify_and_read_for_gate()
+        .expect("실패한 import-snap 이 기존 캐시나 manifest 를 훼손하면 안 됨");
+    assert_eq!(after_terms.len(), 2);
+
+    // 음성 대조 2: 나머지 5개 타깃 디렉터리의 손상 XML 도 모두 fail-closed 로 거부된다.
+    let target_cases = [
+        (
+            "lstrm/body",
+            "bad_dict.xml",
+            r#"<LsTrmService><법령용어일련번호 비고="A &bogus; B">100</법령용어일련번호><법령용어명_한글>사전용어</법령용어명_한글></LsTrmService>"#,
+        ),
+        (
+            "dlytrm/list",
+            "bad_dly.xml",
+            r#"<DlytrmSearch><일상용어 id="1" id="2"><일상용어명>일상</일상용어명></일상용어></DlytrmSearch>"#,
+        ),
+        (
+            "lstrmRlt/body",
+            "bad_lrlt.xml",
+            r#"<LstrmRltService><법령용어><법령용어명>법령</법령용어명><연계용어 비고="&bogus;"><일상용어명>일상</일상용어명></연계용어></법령용어></LstrmRltService>"#,
+        ),
+        (
+            "dlytrmRlt/body",
+            "bad_drlt.xml",
+            r#"<DlytrmRltService><일상용어><일상용어명>일상</일상용어명><연계용어 id=1><법령용어명>법령</법령용어명></연계용어></일상용어></DlytrmRltService>"#,
+        ),
+        (
+            "lstrmRltJo/body",
+            "bad_jo.xml",
+            r#"<LstrmRltJoService><법령용어><법령용어명>법령</법령용어명><연계법령><법령명>민법</법령명><조번호>1</조번호></법령용어>"#,
+        ),
+    ];
+    for (idx, (sub, fname, payload)) in target_cases.iter().enumerate() {
+        let sdir = root.join(format!("snap_target_{idx}"));
+        fs::create_dir_all(sdir.join(sub)).unwrap();
+        fs::write(sdir.join(sub).join(fname), payload).unwrap();
+        let e = import_snapshot_to_cache(&sdir, &cache, 2, 0)
+            .expect_err("손상된 스냅샷 XML 은 모든 타깃에서 거부되어야 함");
+        assert!(e.contains(fname), "{sub}/{fname} 경로 누락: {e}");
+    }
+
+    // 음성 대조 3: 다중 워커(jobs=1 vs jobs=4)에서도 복수 오류 파일 중 사전순 첫 파일 오류를 결정적으로 반환한다.
+    let snap_multi = root.join("snap_multi");
+    fs::create_dir_all(snap_multi.join("lstrmAI/list")).unwrap();
+    for i in 1..=8 {
+        fs::write(
+            snap_multi.join(format!("lstrmAI/list/page_{i:05}.xml")),
+            r#"<LsTrmAISearch><법령용어 id="1" id="2"><법령용어명>깨짐</법령용어명></법령용어></LsTrmAISearch>"#,
+        )
+        .unwrap();
+    }
+    let err_j1 = import_snapshot_to_cache(&snap_multi, &cache, 1, 0).unwrap_err();
+    let err_j4 = import_snapshot_to_cache(&snap_multi, &cache, 4, 0).unwrap_err();
+    assert!(err_j1.contains("page_00001.xml"), "unexpected j1: {err_j1}");
+    assert_eq!(err_j1, err_j4, "워커 수에 따라 오류 파일이 흔들리면 안 됨");
+
+    // 음성 대조 4: 타깃 디렉터리 자리에 일반 파일이 있으면 빈 디렉터리로 오인하지 않고 거부한다.
+    let snap_not_dir = root.join("snap_not_dir");
+    fs::create_dir_all(snap_not_dir.join("lstrmAI")).unwrap();
+    fs::write(snap_not_dir.join("lstrmAI/list"), b"not-a-dir").unwrap();
+    let err_nd = import_snapshot_to_cache(&snap_not_dir, &cache, 1, 0).unwrap_err();
+    assert!(err_nd.contains("디렉터리가 아닙니다"), "unexpected: {err_nd}");
+
+    let _ = fs::remove_dir_all(&root);
+}

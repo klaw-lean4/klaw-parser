@@ -23,8 +23,71 @@ fn tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
+fn locate_built_kb_bin() -> Option<PathBuf> {
+    let bin_name = format!("klaw-kb{}", std::env::consts::EXE_SUFFIX);
+    if let Some(p) = option_env!("CARGO_BIN_EXE_klaw-kb").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_klaw-kb").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            let cand = dir.join(&bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn kb_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(p) = locate_built_kb_bin() {
+            return p;
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root");
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(workspace_root)
+            .args(["build", "--locked", "-p", "klaw-kb", "--bin", "klaw-kb"]);
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(target_dir) = exe
+                    .ancestors()
+                    .find(|d| {
+                        matches!(
+                            d.file_name().and_then(|n| n.to_str()),
+                            Some("deps" | "build")
+                        )
+                    })
+                    .and_then(|d| d.parent())
+                    .and_then(|profile| profile.parent())
+                {
+                    cmd.env("CARGO_TARGET_DIR", target_dir);
+                }
+            }
+        }
+        let status = cmd.status().expect("cargo build --bin klaw-kb 실행 실패");
+        assert!(status.success(), "cargo build --bin klaw-kb 실패: {status}");
+        locate_built_kb_bin().expect("빌드 후 klaw-kb 실행 파일을 찾지 못함")
+    })
+    .as_path()
+}
+
 fn run_kb(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_klaw-kb"))
+    let out = Command::new(kb_bin())
         .args(args)
         .output()
         .expect("klaw-kb 실행 실패");

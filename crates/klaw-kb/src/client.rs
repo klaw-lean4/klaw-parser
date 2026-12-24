@@ -1566,32 +1566,40 @@ fn relation_from_map(
     });
 }
 
-pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
+pub(crate) fn parse_lstrm_dict_body_checked(body: &str) -> Result<Option<LegalTerm>, String> {
     let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("lstrm 빈 응답 본문".to_string());
+    }
     if !trimmed.starts_with('<') {
-        return None;
+        return Err("lstrm XML 응답이 아닙니다".to_string());
     }
     let page = parse_xml_records(
         trimmed,
         LSTRM_ENVELOPES,
         &["LsTrmService", "lstrm", "법령용어"],
-    )
-    .ok()?;
-    let r = page.items.first()?;
+    )?;
+    let Some(r) = page.items.first() else {
+        return Ok(None);
+    };
     let name = map_str(r, &["법령용어명_한글", "법령용어명", "lstrmNm"]);
     if name.is_empty() || !name.chars().any(|c| ('가'..='힣').contains(&c)) {
-        return None;
+        return Ok(None);
     }
     let term_id = map_str(r, &["법령용어일련번호", "법령용어ID", "법령용어id", "id"]);
     let note = map_str(r, &["법령용어코드명", "사전구분명"]);
-    Some(LegalTerm {
+    Ok(Some(LegalTerm {
         term_id,
         name,
         homonym: false,
         note,
         term_rel_link: String::new(),
         article_rel_link: String::new(),
-    })
+    }))
+}
+
+pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
+    parse_lstrm_dict_body_checked(body).ok().flatten()
 }
 
 type XmlRecordPair = (BTreeMap<String, String>, BTreeMap<String, String>);

@@ -6,7 +6,7 @@
 //! - XML 내부 링크에 포함된 `OC=...` 인증키는 `redact_oc_param`으로 100% `<REDACTED>` 마스킹한다.
 
 use crate::client::{
-    parse_article_relations, parse_dlytrm, parse_lstrm_ai, parse_lstrm_dict_body,
+    parse_article_relations, parse_dlytrm, parse_lstrm_ai, parse_lstrm_dict_body_checked,
     parse_term_relations,
 };
 use crate::model::{ArticleRelation, DailyTerm, LegalTerm, TermRelation};
@@ -32,35 +32,68 @@ pub struct SnapImportReport {
     pub article_relations: usize,
 }
 
-fn collect_settled_xmls(dir: &Path, limit: usize) -> Vec<PathBuf> {
-    if !dir.is_dir() {
-        return Vec::new();
+fn collect_settled_xmls(dir: &Path, limit: usize) -> Result<Vec<PathBuf>, String> {
+    match fs::metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "스냅샷 디렉터리를 확인할 수 없습니다 ({}): {e}",
+                dir.display()
+            ))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "스냅샷 타깃 경로가 디렉터리가 아닙니다: {}",
+                dir.display()
+            ))
+        }
+        Ok(_) => {}
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(u64, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let fname = e.file_name();
-            let s = fname.to_str()?;
-            if s.starts_with('.') || s.ends_with(".part") || s.ends_with(".tmp") || !s.ends_with(".xml") {
-                return None;
+    let rd = fs::read_dir(dir).map_err(|e| {
+        format!(
+            "스냅샷 디렉터리를 읽지 못했습니다 ({}): {e}",
+            dir.display()
+        )
+    })?;
+    let mut entries: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in rd {
+        let e = entry.map_err(|er| {
+            format!(
+                "스냅샷 디렉터리 항목을 읽지 못했습니다 ({}): {er}",
+                dir.display()
+            )
+        })?;
+        let fname = e.file_name();
+        let bytes = fname.as_encoded_bytes();
+        if bytes.starts_with(b".")
+            || bytes.ends_with(b".part")
+            || bytes.ends_with(b".tmp")
+            || !bytes.ends_with(b".xml")
+        {
+            continue;
+        }
+        let ft = match e.file_type() {
+            Ok(ft) => ft,
+            Err(er) if er.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(er) => {
+                return Err(format!(
+                    "스냅샷 파일 메타데이터를 확인할 수 없습니다 ({}): {er}",
+                    e.path().display()
+                ))
             }
-            let ft = e.file_type().ok()?;
-            if !ft.is_file() {
-                return None;
-            }
-            #[cfg(unix)]
-            let ino = {
-                use std::os::unix::fs::DirEntryExt;
-                e.ino()
-            };
-            #[cfg(not(unix))]
-            let ino = 0u64;
-            Some((ino, e.path()))
-        })
-        .collect();
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::DirEntryExt;
+            e.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        entries.push((ino, e.path()));
+    }
     if limit > 0 {
         // limit 지정 시 파일명 사전순으로 결정적 부분집합을 먼저 선택한 뒤 inode 순으로 읽는다.
         entries.sort_by(|a, b| a.1.cmp(&b.1));
@@ -70,7 +103,7 @@ fn collect_settled_xmls(dir: &Path, limit: usize) -> Vec<PathBuf> {
     }
     // HDD 랜덤 seek 병목 방지를 위해 inode(물리 블록 배치) 순으로 디스크를 읽는다 (출력은 BTreeSet 으로 100% 정렬 결정적).
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    entries.into_iter().map(|(_, p)| p).collect()
+    Ok(entries.into_iter().map(|(_, p)| p).collect())
 }
 
 fn decode_xml_lossless(raw: &[u8]) -> String {
@@ -83,23 +116,36 @@ fn decode_xml_lossless(raw: &[u8]) -> String {
     }
 }
 
-fn par_parse_files<T, F>(files: &[PathBuf], jobs: usize, parse_fn: F) -> BTreeSet<T>
+type WorkerOutcome<T> = (BTreeSet<T>, Option<(PathBuf, String)>);
+
+fn record_earliest_err(slot: &mut Option<(PathBuf, String)>, path: &Path, err: String) {
+    let replace = match slot {
+        None => true,
+        Some((best_p, _)) => path < best_p.as_path(),
+    };
+    if replace {
+        *slot = Some((path.to_path_buf(), err));
+    }
+}
+
+fn par_parse_files<T, F>(files: &[PathBuf], jobs: usize, parse_fn: F) -> Result<BTreeSet<T>, String>
 where
     T: Ord + Send,
-    F: Fn(&Path, &str) -> Vec<T> + Sync,
+    F: Fn(&str) -> Result<Vec<T>, String> + Sync,
 {
     if files.is_empty() {
-        return BTreeSet::new();
+        return Ok(BTreeSet::new());
     }
     let workers = jobs.max(1).min(files.len());
     let cursor = AtomicUsize::new(0);
-    let partials: Vec<BTreeSet<T>> = std::thread::scope(|s| {
+    let partials: Vec<WorkerOutcome<T>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
         let cursor_ref = &cursor;
         let parse_ref = &parse_fn;
         for _ in 0..workers {
             handles.push(s.spawn(move || {
                 let mut local = BTreeSet::new();
+                let mut first_err: Option<(PathBuf, String)> = None;
                 loop {
                     let start = cursor_ref.fetch_add(64, Ordering::Relaxed);
                     if start >= files.len() {
@@ -107,24 +153,59 @@ where
                     }
                     let end = (start + 64).min(files.len());
                     for p in &files[start..end] {
-                        if let Ok(raw) = fs::read(p) {
-                            let xml = decode_xml_lossless(&raw);
-                            for item in parse_ref(p, &xml) {
-                                local.insert(item);
+                        if first_err
+                            .as_ref()
+                            .is_some_and(|(best_p, _)| p.as_path() >= best_p.as_path())
+                        {
+                            continue;
+                        }
+                        let raw = match fs::read(p) {
+                            Ok(raw) => raw,
+                            Err(e) => {
+                                record_earliest_err(
+                                    &mut first_err,
+                                    p,
+                                    format!("스냅샷 XML 읽기 실패 ({}): {e}", p.display()),
+                                );
+                                continue;
+                            }
+                        };
+                        let xml = decode_xml_lossless(&raw);
+                        match parse_ref(&xml) {
+                            Ok(items) => {
+                                for item in items {
+                                    local.insert(item);
+                                }
+                            }
+                            Err(e) => {
+                                record_earliest_err(
+                                    &mut first_err,
+                                    p,
+                                    format!("스냅샷 XML 파싱 실패 ({}): {e}", p.display()),
+                                );
                             }
                         }
                     }
                 }
-                local
+                (local, first_err)
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    let mut best_err: Option<(PathBuf, String)> = None;
     let mut merged = BTreeSet::new();
-    for part in partials {
-        merged.extend(part);
+    for (part, err) in partials {
+        if let Some((p, msg)) = err {
+            record_earliest_err(&mut best_err, &p, msg);
+        }
+        if best_err.is_none() {
+            merged.extend(part);
+        }
     }
-    merged
+    if let Some((_, msg)) = best_err {
+        return Err(msg);
+    }
+    Ok(merged)
 }
 
 fn write_sorted_jsonl_atomic<T: Serialize>(dst: &Path, items: &BTreeSet<T>) -> Result<(), String> {
@@ -146,19 +227,19 @@ pub fn import_snapshot_to_cache(
     let store = KbStore::open(cache_dir)?;
     let _lock = store.lock()?;
 
-    let lstrm_ai_files = collect_settled_xmls(&snap_dir.join("lstrmAI/list"), limit);
-    let lstrm_body_files = collect_settled_xmls(&snap_dir.join("lstrm/body"), limit);
-    let dlytrm_files = collect_settled_xmls(&snap_dir.join("dlytrm/list"), limit);
-    let lstrm_rlt_files = collect_settled_xmls(&snap_dir.join("lstrmRlt/body"), limit);
-    let dlytrm_rlt_files = collect_settled_xmls(&snap_dir.join("dlytrmRlt/body"), limit);
-    let lstrm_rlt_jo_files = collect_settled_xmls(&snap_dir.join("lstrmRltJo/body"), limit);
+    let lstrm_ai_files = collect_settled_xmls(&snap_dir.join("lstrmAI/list"), limit)?;
+    let lstrm_body_files = collect_settled_xmls(&snap_dir.join("lstrm/body"), limit)?;
+    let dlytrm_files = collect_settled_xmls(&snap_dir.join("dlytrm/list"), limit)?;
+    let lstrm_rlt_files = collect_settled_xmls(&snap_dir.join("lstrmRlt/body"), limit)?;
+    let dlytrm_rlt_files = collect_settled_xmls(&snap_dir.join("dlytrmRlt/body"), limit)?;
+    let lstrm_rlt_jo_files = collect_settled_xmls(&snap_dir.join("lstrmRltJo/body"), limit)?;
 
-    let mut legal_terms: BTreeSet<LegalTerm> = par_parse_files(&lstrm_ai_files, jobs, |_, xml| {
-        parse_lstrm_ai(xml).map(|o| o.items).unwrap_or_default()
-    });
-    let dict_terms: BTreeSet<LegalTerm> = par_parse_files(&lstrm_body_files, jobs, |_, xml| {
-        parse_lstrm_dict_body(xml).into_iter().collect()
-    });
+    let mut legal_terms: BTreeSet<LegalTerm> = par_parse_files(&lstrm_ai_files, jobs, |xml| {
+        parse_lstrm_ai(xml).map(|o| o.items)
+    })?;
+    let dict_terms: BTreeSet<LegalTerm> = par_parse_files(&lstrm_body_files, jobs, |xml| {
+        parse_lstrm_dict_body_checked(xml).map(|opt| opt.into_iter().collect())
+    })?;
     // lstrmAI 에 이미 동일 용어명이 있으면 유지하고, 없는 사전 용어만 보충한다.
     let existing_names: BTreeSet<String> = legal_terms.iter().map(|t| t.name.clone()).collect();
     for dt in dict_terms {
@@ -167,30 +248,30 @@ pub fn import_snapshot_to_cache(
         }
     }
 
-    let daily_terms: BTreeSet<DailyTerm> = par_parse_files(&dlytrm_files, jobs, |_, xml| {
-        parse_dlytrm(xml).map(|o| o.items).unwrap_or_default()
-    });
+    let daily_terms: BTreeSet<DailyTerm> = par_parse_files(&dlytrm_files, jobs, |xml| {
+        parse_dlytrm(xml).map(|o| o.items)
+    })?;
 
     let lstrm_relations: BTreeSet<TermRelation> =
-        par_parse_files(&lstrm_rlt_files, jobs, |_, xml| {
-            parse_term_relations(xml, "lstrmRlt", "").map(|o| o.items).unwrap_or_default()
-        });
+        par_parse_files(&lstrm_rlt_files, jobs, |xml| {
+            parse_term_relations(xml, "lstrmRlt", "").map(|o| o.items)
+        })?;
 
     let dlytrm_relations: BTreeSet<TermRelation> =
-        par_parse_files(&dlytrm_rlt_files, jobs, |_, xml| {
-            parse_term_relations(xml, "dlytrmRlt", "").map(|o| o.items).unwrap_or_default()
-        });
+        par_parse_files(&dlytrm_rlt_files, jobs, |xml| {
+            parse_term_relations(xml, "dlytrmRlt", "").map(|o| o.items)
+        })?;
 
     let article_relations: BTreeSet<ArticleRelation> =
-        par_parse_files(&lstrm_rlt_jo_files, jobs, |_, xml| {
-            let mut rels = parse_article_relations(xml, "lstrmRltJo", "").map(|o| o.items).unwrap_or_default();
+        par_parse_files(&lstrm_rlt_jo_files, jobs, |xml| {
+            let mut rels = parse_article_relations(xml, "lstrmRltJo", "")?.items;
             for ar in &mut rels {
                 if ar.content.chars().count() > 240 {
                     ar.content = ar.content.chars().take(240).collect();
                 }
             }
-            rels
-        });
+            Ok(rels)
+        })?;
 
     write_sorted_jsonl_atomic(&store.path("lstrm_ai.jsonl"), &legal_terms)?;
     write_sorted_jsonl_atomic(&store.path("dlytrm.jsonl"), &daily_terms)?;

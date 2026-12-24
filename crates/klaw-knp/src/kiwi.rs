@@ -134,10 +134,33 @@ pub fn model_path(arg: Option<&str>) -> Option<PathBuf> {
         })
 }
 
+/// `libloading 0.9`는 `Display`에 일반 문구(`dlopen failed`, `dlsym failed` 등)만 출력하고
+/// OS 동적 로더의 상세 원인(`dlerror` / Win32 오류)은 `Error::source()`에 분리한다.
+/// 진단 정보 유실을 막기 위해 `source()` 체인을 함께 이어 붙인다.
+pub(crate) fn format_libloading_error(err: &libloading::Error) -> String {
+    use std::error::Error as _;
+    let mut msg = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let detail = src.to_string();
+        if !detail.is_empty() && !msg.contains(&detail) {
+            msg.push_str(": ");
+            msg.push_str(&detail);
+        }
+        cur = src.source();
+    }
+    msg
+}
+
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    lib.get::<T>(name)
-        .map(|s| *s)
-        .map_err(|e| format!("libkiwi: {} 없음: {e}", String::from_utf8_lossy(name)))
+    let display_name = name.strip_suffix(b"\0").unwrap_or(name);
+    lib.get::<T>(name).map(|s| *s).map_err(|e| {
+        format!(
+            "libkiwi: {} 없음: {}",
+            String::from_utf8_lossy(display_name),
+            format_libloading_error(&e)
+        )
+    })
 }
 
 /// 동적 적재된 심볼 주소로부터 OS 커널·동적 로더가 실제 매핑한 공유 라이브러리 파일 경로를 조회한다 (#26).
@@ -225,8 +248,13 @@ impl Kiwi {
     /// libkiwi 를 불러오고 모델을 적재한다. 판이 0.25.0 이 아니면 실패한다(분석 결과가 판에 따라 다르다).
     pub fn load(lib: &Path, model: &Path) -> Result<Kiwi, String> {
         unsafe {
-            let l = Library::new(lib)
-                .map_err(|e| format!("libkiwi 를 불러오지 못함 ({}): {e}", lib.display()))?;
+            let l = Library::new(lib).map_err(|e| {
+                format!(
+                    "libkiwi 를 불러오지 못함 ({}): {}",
+                    lib.display(),
+                    format_libloading_error(&e)
+                )
+            })?;
             let version: FnVersion = sym(&l, b"kiwi_version\0")?;
             let loaded_path = loaded_library_path_from_sym(version as *const c_void)
                 .or_else(|| {
@@ -612,6 +640,103 @@ mod tests {
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         if let Some(p) = loaded_library_path_from_sym(sym_ptr) {
             assert!(p.is_file());
+        }
+    }
+
+    #[test]
+    fn inv10_libloading_09_preserves_os_loader_detail_on_dlopen_and_dlsym_failures() {
+        let missing = std::env::temp_dir().join(format!(
+            "klaw_knp_missing_libkiwi_{}.so",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let model_dir = std::env::temp_dir();
+
+        let err_missing = match Kiwi::load(&missing, &model_dir) {
+            Ok(_) => panic!("없는 라이브러리 경로는 반드시 실패해야 함"),
+            Err(e) => e,
+        };
+        assert!(
+            err_missing.contains("libkiwi 를 불러오지 못함"),
+            "접두어 누락: {err_missing}"
+        );
+        #[cfg(unix)]
+        {
+            let (_, after) = err_missing
+                .split_once("dlopen failed: ")
+                .unwrap_or_else(|| panic!("dlopen failed 뒤 OS dlerror 상세가 보존되어야 함: {err_missing}"));
+            assert!(
+                !after.trim().is_empty(),
+                "OS dlerror 상세가 비어 있으면 안 됨: {err_missing}"
+            );
+
+            // 음성 대조 2: 존재하지만 유효한 공유 객체가 아닌 파일은 missing 과 다른 dlerror 원인을 담는다.
+            let invalid_so = std::env::temp_dir().join(format!(
+                "klaw_knp_invalid_elf_{}.so",
+                std::process::id()
+            ));
+            std::fs::write(&invalid_so, b"not-an-elf-shared-object").unwrap();
+            let err_invalid = match Kiwi::load(&invalid_so, &model_dir) {
+                Ok(_) => panic!("비정상 공유 객체 파일은 반드시 실패해야 함"),
+                Err(e) => e,
+            };
+            let _ = std::fs::remove_file(&invalid_so);
+            let (_, after_invalid) = err_invalid
+                .split_once("dlopen failed: ")
+                .unwrap_or_else(|| panic!("비정상 파일에서도 dlerror 상세가 보존되어야 함: {err_invalid}"));
+            assert!(!after_invalid.trim().is_empty());
+            assert_ne!(
+                after.trim(),
+                after_invalid.trim(),
+                "부재 파일과 손상 파일의 OS dlerror 상세가 구분되어야 함"
+            );
+
+            // 음성 대조 2b: 디렉터리 경로 적재 시도 시에도 generic 문구 뒤에 OS dlerror 상세가 보존된다.
+            let err_dir = match Kiwi::load(&model_dir, &model_dir) {
+                Ok(_) => panic!("디렉터리 경로는 반드시 실패해야 함"),
+                Err(e) => e,
+            };
+            let (_, after_dir) = err_dir
+                .split_once("dlopen failed: ")
+                .unwrap_or_else(|| panic!("디렉터리 경로에서도 dlerror 상세가 보존되어야 함: {err_dir}"));
+            assert!(!after_dir.trim().is_empty());
+
+            // 음성 대조 2c: dlsym 실패(sym 헬퍼)도 후행 NUL 제거 및 OS dlerror 상세를 보존한다.
+            let self_lib: Library = libloading::os::unix::Library::this().into();
+            let err_sym = match unsafe { sym::<FnVersion>(&self_lib, b"klaw_nonexistent_sym_inv10\0") } {
+                Ok(_) => panic!("없는 심볼 조회는 반드시 실패해야 함"),
+                Err(e) => e,
+            };
+            assert!(
+                err_sym.contains("libkiwi: klaw_nonexistent_sym_inv10 없음:") && !err_sym.contains('\0'),
+                "심볼 오류 접두어 또는 NUL 제거 누락: {err_sym}"
+            );
+            let (_, after_sym) = err_sym
+                .split_once("dlsym failed: ")
+                .unwrap_or_else(|| panic!("dlsym failed 뒤 OS dlerror 상세가 보존되어야 함: {err_sym}"));
+            assert!(!after_sym.trim().is_empty(), "dlsym OS 상세 누락: {err_sym}");
+        }
+        #[cfg(windows)]
+        {
+            let (_, after) = err_missing
+                .split_once("LoadLibraryExW failed: ")
+                .unwrap_or_else(|| panic!("LoadLibraryExW failed 뒤 OS 오류 상세가 보존되어야 함: {err_missing}"));
+            assert!(!after.trim().is_empty());
+        }
+
+        // 음성 대조 3: 내부 NUL 바이트 경로(source() == None)는 빈 콜론 없이 깔끔히 포맷된다.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let nul_path = Path::new(std::ffi::OsStr::from_bytes(b"bad\0lib.so"));
+            let err_nul = match Kiwi::load(nul_path, &model_dir) {
+                Ok(_) => panic!("내부 NUL 경로는 실패해야 함"),
+                Err(e) => e,
+            };
+            assert!(
+                err_nul.contains("interior zero element") && !err_nul.ends_with(": "),
+                "예상치 못한 NUL 경로 오류 포맷: {err_nul}"
+            );
         }
     }
 }
