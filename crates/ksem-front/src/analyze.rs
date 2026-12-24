@@ -1,5 +1,6 @@
 //! ksem.py IR 단계: `arith_of`, `ir_from_elems`, `analyze_clause`, `analyze_item`, `rank`, `analyze_text`.
 //! 결과는 파이썬 dict 와 키·키 순서·값·형이 같은 `V` 입니다.
+use crate::brackets::{self, Spans};
 use crate::dict;
 use crate::eval::{self, Kw, Parse, Pooled, Store, Vid, CV};
 use crate::grammar::compute_tags;
@@ -112,13 +113,18 @@ struct Ir {
     deleg: Option<String>,
     n: usize,
     cost: i64,
+    caus: bool,
 }
 
 impl Ir {
     fn to_v(&self) -> V {
-        dict! {"mod" => V::s(&self.mode), "subj" => V::opt_s(&self.subj), "obj" => V::opt_s(&self.obj), "verb" => V::s(&self.verb),
+        let mut d = dict! {"mod" => V::s(&self.mode), "subj" => V::opt_s(&self.subj), "obj" => V::opt_s(&self.obj), "verb" => V::s(&self.verb),
             "conds" => V::strs(&self.conds), "excs" => V::strs(&self.excs), "args" => V::strs(&self.args),
-            "deleg" => V::opt_s(&self.deleg), "n" => V::i(self.n as i64), "cost" => V::i(self.cost)}
+            "deleg" => V::opt_s(&self.deleg), "n" => V::i(self.n as i64), "cost" => V::i(self.cost)};
+        if self.caus {
+            d.set("caus", V::Bool(true));
+        }
+        d
     }
 }
 
@@ -126,7 +132,7 @@ impl Ir {
 fn ir_from_elems(st: &mut Store, k: &Kw, elems: Vid, mode: &str, verb: &str, deleg: &Option<String>) -> Ir {
     let es = st.elems(elems).expect("Elems 는 튜플").to_vec();
     let mut ir = Ir { mode: mode.into(), subj: None, obj: None, verb: verb.into(), conds: vec![], excs: vec![], args: vec![],
-        deleg: deleg.clone(), n: es.len(), cost: 0 };
+        deleg: deleg.clone(), n: es.len(), cost: 0, caus: false };
     for e in es {
         let kv = st.elems(e).expect("요소는 (꼬리표, 값)").to_vec();
         assert_eq!(kv.len(), 2, "요소는 (꼬리표, 값)");
@@ -454,7 +460,8 @@ fn extract_boundary_tokens(lexed: &str) -> Vec<&'static str> {
 }
 
 fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
-    let verb_ok = verb.is_empty() || py::is_match(&PRED_STEM_RX, verb);
+    // `복사할 수 있`, `충돌하지 아니하` 처럼 여러 어절인 서술어(#49)도 앞의 `또는` 과 묶는다.
+    let verb_ok = verb.is_empty() || verb.contains(' ') || py::is_match(&PRED_STEM_RX, verb);
     if !verb_ok || words.is_empty() {
         return (words, verb.to_string());
     }
@@ -525,6 +532,9 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
         ("paren_excl".into(), V::strs(&lx.excl)),
         ("paren_incl".into(), V::strs(&lx.incl)),
     ];
+    if !lx.notes.is_empty() {
+        base.push(("parens".into(), brackets::notes_v(clause, &lx.notes)));
+    }
     base.extend(arith_of(clause, s, &arith));
     let Some(p) = lex_pred(s) else {
         let sp = split_ws(s);
@@ -734,6 +744,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
     let mut seen = HashSet::new();
     for CV { cost, vid } in vals {
         let mut ir = ir_from_elems(st, k, vid, p.mode, &verb, &p.deleg);
+        ir.caus = p.caus;
         let trunc_subj_penalty = if ir
             .subj
             .as_deref()
@@ -909,6 +920,33 @@ pub(crate) fn is_deleted_only(cleaned: &str) -> bool {
 }
 
 pub(crate) fn analyze_cleaned_item_with_table(s: &str, table: &kterm::TermTable) -> (bool, V) {
+    let (ok, mut res) = analyze_item_retrying(s, table);
+    set_item_parens(&mut res, s);
+    (ok, res)
+}
+
+/// 호·목 결과의 `parens` 는 호 전체에서 한 번에 모은다. 위치는 정규화한 호·목 글에서 센다.
+/// 여러 문장인 호의 나머지 절(`extra_clauses`)에는 따로 두지 않는다(#48).
+fn set_item_parens(res: &mut V, s: &str) {
+    if let V::Dict(kvs) = res {
+        kvs.retain(|(k, _)| k != "parens");
+        for (_, v) in kvs.iter_mut().filter(|(k, _)| k == "extra_clauses") {
+            if let V::List(xs) = v {
+                for x in xs {
+                    if let V::Dict(kv) = x {
+                        kv.retain(|(k, _)| k != "parens");
+                    }
+                }
+            }
+        }
+    }
+    let notes = lex_refs(s, None).notes;
+    if !notes.is_empty() {
+        res.set("parens", brackets::notes_v(s, &notes));
+    }
+}
+
+fn analyze_item_retrying(s: &str, table: &kterm::TermTable) -> (bool, V) {
     static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
     let (ok, res) = analyze_item_inner(s, &EMPTY);
     if ok {
@@ -1193,7 +1231,18 @@ fn split_comma_chunks(cl: &str, max_words: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
-    for seg in cl.split([',', ';']) {
+    // 짝이 맞는 괄호 안의 쉼표에서는 나누지 않는다(#48).
+    let spans = Spans::of(cl);
+    let mut segs = Vec::new();
+    let mut last = 0usize;
+    for (i, c) in cl.char_indices() {
+        if matches!(c, ',' | ';') && !spans.contain(i) {
+            segs.push(&cl[last..i]);
+            last = i + 1;
+        }
+    }
+    segs.push(&cl[last..]);
+    for seg in segs {
         let seg = strip(seg);
         if seg.is_empty() {
             continue;
@@ -1236,6 +1285,8 @@ fn analyze_long_piece(part: &str, si: usize, role: &str, table: &kterm::TermTabl
     }
     let (ok2, mut res2) = analyze_item_with_table(part, table);
     if ok2 {
+        // 위치는 `text` 로 내는 글에서 센다. 앞의 번호를 벗긴 글에서 센 것을 바꾼다.
+        set_item_parens(&mut res2, part);
         res2.set("sent", V::i(si as i64));
         res2.set("role", V::s(role));
         res2.set("text", V::s(part));

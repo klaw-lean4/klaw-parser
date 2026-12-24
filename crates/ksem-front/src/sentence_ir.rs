@@ -587,6 +587,10 @@ fn ir_dict_to_clause_reading(
             }
             if let Some(vb) = verb {
                 pieces.push(vb.to_string());
+                if matches!(ir.get("caus"), Some(V::Bool(true))) {
+                    // 시키는 꼴은 스키마에 칸이 없으므로 글에 드러낸다(#49).
+                    pieces.push("(하게 함)".to_string());
+                }
             }
             let consequence = if !pieces.is_empty() {
                 pieces.join(" ")

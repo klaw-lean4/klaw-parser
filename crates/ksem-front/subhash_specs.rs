@@ -24,6 +24,7 @@ pub const COMMON_META_WITH_EARLEY: &[&str] = &[
 pub const LEX_PRED_PREFIX: &str = "KSEM_L1_LEX";
 pub const LEX_PRED_FILES: &[&str] = &[
     "src/lexer.rs",
+    "src/brackets.rs",
     "src/karith.rs",
     "src/py.rs",
     "src/pytables.rs",
@@ -80,6 +81,7 @@ pub const EVAL_IR_FILES: &[&str] = &[
     "src/gpu_client.rs",
     "src/grammar.rs",
     "src/lexer.rs",
+    "src/brackets.rs",
     "src/karith.rs",
     "src/py.rs",
     "src/pytables.rs",

@@ -1,5 +1,5 @@
 //! ksem.py 1~4단계: clean, sentences·clauses, lex_refs(인용·괄호), lex_pred(문형 규칙표).
-use crate::karith;
+use crate::brackets::{strip_brackets, ParenNote, Spans, Stripped};
 use crate::py::{self, decimal_value, is_space, join_ws, re, strip};
 use fancy_regex::Regex;
 use std::sync::LazyLock;
@@ -169,92 +169,6 @@ fn strip_mok_no(s: &str) -> &str {
         }
     }
     s
-}
-
-/// 괄호 안쪽부터 한 겹씩 벗기던 반복 치환(#910)을 괄호 나무 한 번의 훑기로 옮긴다.
-///
-/// 원래는 `\([^()]*\)` 를 바뀌지 않을 때까지 전역 치환해서, 패스마다 가장 안쪽 괄호 한 겹만
-/// 처리하고 문자열 전체를 다시 만들었다(깊이 k 에서 O(k·n)). 여기서는 짝지어진 괄호를 나무로
-/// 세우고, 패스에서 처리되던 순서(안쪽 높이 1 부터, 같은 높이면 왼쪽부터)대로 한 번씩 평가한다.
-/// 결과 문자열·`excl`/`incl`/산술 식의 순서는 예전 반복 치환과 같다.
-fn strip_paren_groups(
-    s: &str,
-    excl: &mut Vec<String>,
-    incl: &mut Vec<String>,
-    mut arith: Option<&mut Vec<String>>,
-) -> String {
-    struct Node {
-        start: usize,
-        end: usize,
-        parent_open: Option<usize>,
-        children: Vec<usize>,
-        height: usize,
-    }
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut stack: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (i, b) in s.bytes().enumerate() {
-        if b == b'(' {
-            stack.push((i, Vec::new()));
-        } else if b == b')' {
-            if let Some((open, children)) = stack.pop() {
-                let height = 1 + children.iter().map(|c| nodes[*c].height).max().unwrap_or(0);
-                let parent_open = stack.last().map(|f| f.0);
-                let id = nodes.len();
-                nodes.push(Node { start: open, end: i + 1, parent_open, children, height });
-                if let Some(frame) = stack.last_mut() {
-                    frame.1.push(id);
-                }
-            }
-        }
-    }
-    if nodes.is_empty() {
-        return s.to_string();
-    }
-    // 짝이 맞은 괄호의 시작 위치. 이 안에 든 조각은 바깥 조각으로 접힌다.
-    let matched_opens: std::collections::HashSet<usize> = nodes.iter().map(|n| n.start).collect();
-    let mut order: Vec<usize> = (0..nodes.len()).collect();
-    order.sort_by_key(|&id| (nodes[id].height, nodes[id].start));
-    let mut repl: Vec<String> = vec![String::new(); nodes.len()];
-    for id in order {
-        let node = &nodes[id];
-        let mut body = String::new();
-        let mut last = node.start + 1;
-        for &ch in &node.children {
-            let cn = &nodes[ch];
-            body.push_str(&s[last..cn.start]);
-            body.push_str(&repl[ch]);
-            last = cn.end;
-        }
-        body.push_str(&s[last..node.end - 1]);
-        let body = strip(&body);
-        let mut rep = String::new();
-        if py::is_match(&EXCL_RX, body) {
-            excl.push(strip(&py::sub(&EXCL_RX, body, "", 0)).to_string());
-        } else if py::is_match(&INCL_RX, body) {
-            incl.push(strip(&py::sub(&INCL_RX, body, "", 0)).to_string());
-        } else if let Some(a) = arith.as_deref_mut() {
-            if karith::is_arith(body) {
-                a.push(body.to_string());
-                rep = format!("⟦E{}⟧", a.len() - 1);
-            }
-        }
-        repl[id] = rep;
-    }
-    // 가장 바깥(짝 없는 괄호 안의 조각 포함)부터 원문 구간을 치환한다.
-    let mut outer: Vec<usize> = (0..nodes.len())
-        .filter(|&id| nodes[id].parent_open.map_or(true, |p| !matched_opens.contains(&p)))
-        .collect();
-    outer.sort_by_key(|&id| nodes[id].start);
-    let mut out = String::with_capacity(s.len());
-    let mut last = 0usize;
-    for id in outer {
-        let n = &nodes[id];
-        out.push_str(&s[last..n.start]);
-        out.push_str(&repl[id]);
-        last = n.end;
-    }
-    out.push_str(&s[last..]);
-    out
 }
 
 fn ascii_tag_at(hay: &str, pat: &str) -> bool {
@@ -457,10 +371,17 @@ pub fn clean(s: &str, article: bool) -> String {
 }
 
 // ================================================================ 2. split
-static SENT_END: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<=[다음함임됨라])\.(?:["'”’」』])?(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
+// 마침표 뒤 닫는 괄호류(`」`·`』`·`]`·`)`, 중첩 포함)가 이어지거나, 닫는 괄호류 뒤에
+// 마침표가 오는 꼴(`「한다」.`)도 문장 종결로 본다. 뒤에 조사(`」로`)가 붙으면 종결이 아니다.
+static SENT_END: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<=[다음함임됨라])\.(?:["'”’」』\])])*(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
+// 닫는 괄호류 뒤 마침표(`「한다」.`) 후보. 괄호 앞 글자가 종결 어미인지는 코드에서 가린다
+// (look-behind 가변 길이를 정규식이 허용하지 않는다).
+static SENT_END_AFTER_CLOSER: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?<=[」』\])])\.(?:\s+(?=\S)|(?=다만|[가-하]\.\s))"#));
 
-/// `ksem.sentences(text)`.
+/// `ksem.sentences(text)`. 짝이 맞는 괄호 안의 마침표에서는 자르지 않는다(#45).
 pub fn sentences(text: &str) -> Vec<String> {
+    let spans = Spans::of(text);
     let mut out = Vec::new();
     let mut last = 0;
     let mut push = |p: &str| {
@@ -469,10 +390,41 @@ pub fn sentences(text: &str) -> Vec<String> {
             out.push(p.to_string());
         }
     };
-    for m in SENT_END.find_iter(text) {
+    let mut ends: Vec<(usize, usize, bool)> = SENT_END
+        .find_iter(text)
+        .map(|m| {
+            let m = m.expect("정규식 실행");
+            (m.start(), m.end(), false)
+        })
+        .collect();
+    for m in SENT_END_AFTER_CLOSER.find_iter(text) {
         let m = m.expect("정규식 실행");
-        push(&text[last..m.start()]);
-        last = m.end();
+        // 괄호 묶음 바로 앞 글자가 종결 어미(`한다」.`)일 때만 문장 종결이다.
+        let stem = text[..m.start()].trim_end_matches(['」', '』', ']', ')']);
+        if stem.chars().last().is_some_and(|c| "다음함임됨라".contains(c)) {
+            ends.push((m.start(), m.end(), true));
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    for (m_start, end, after_closer) in ends {
+        // `…한다.」 군수는`·`…한다.] 군수는`·`…한다.」』 군수는` 처럼 마침표 바로 뒤
+        // 닫는 괄호류(중첩 포함)에서 가장 바깥 구간이 끝나면 문장 경계다.
+        let after_period = &text[m_start + 1..];
+        let closers_len =
+            after_period.len() - after_period.trim_start_matches(['」', '』', ']', ')']).len();
+        let bracket_closed = closers_len > 0 && spans.closes_at(m_start + 1 + closers_len);
+        if spans.contain(m_start) && !bracket_closed {
+            continue;
+        }
+        // `「한다」.` 꼴은 닫는 괄호가 문장 끝에 남아 서술어 판정을 막으므로 떼어 낸다.
+        let seg = &text[last..m_start];
+        push(if after_closer {
+            seg.trim_end_matches(['」', '』', ']', ')'])
+        } else {
+            seg
+        });
+        last = end;
     }
     push(&text[last..]);
     out
@@ -552,29 +504,31 @@ fn clause_end_fix(p: &str) -> String {
     p.to_string()
 }
 
-/// `ksem.clauses(sent)`.
+/// 절을 종결형으로 바꾸고, 연결 어미와 쉼표 사이에 낀 괄호(`하며(군수만 해당한다),`)를 뒤에 붙인다(#48).
+fn closed_clause(piece: &str, cut: &str) -> String {
+    let mut out = clause_end_fix(strip(piece).trim_end_matches('.'));
+    out.push_str(cut.trim_matches(|c: char| c == ',' || is_space(c)));
+    out
+}
+
+/// `ksem.clauses(sent)`. 짝이 맞는 괄호 안의 연결 어미에서는 자르지 않는다(#45).
 pub fn clauses(sent: &str) -> Vec<String> {
     if !sent.contains(',') {
         return vec![strip(sent).trim_end_matches('.').to_string()];
     }
-    let mut parts = Vec::new();
+    let spans = Spans::of(sent);
+    let mut out = Vec::new();
     let mut last = 0;
     for c in CLAUSE_SPLIT.captures_iter(sent) {
         let c = c.expect("정규식 실행");
-        parts.push(&sent[last..c.get(1).unwrap().end()]);
-        last = c.get(0).unwrap().end();
-    }
-    parts.push(&sent[last..]);
-    let np = parts.len();
-    let mut out = Vec::with_capacity(np);
-    for (i, p) in parts.into_iter().enumerate() {
-        let p = strip(p).trim_end_matches('.');
-        if i < np - 1 {
-            out.push(clause_end_fix(p));
-        } else {
-            out.push(p.to_string());
+        if spans.contain(c.get(1).unwrap().start()) {
+            continue;
         }
+        let (end, next) = (c.get(1).unwrap().end(), c.get(0).unwrap().end());
+        out.push(closed_clause(&sent[last..end], &sent[end..next]));
+        last = next;
     }
+    out.push(strip(&sent[last..]).trim_end_matches('.').to_string());
     out
 }
 
@@ -590,11 +544,15 @@ static CLAUSE_SPLIT_LOOSE: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(?:\([^()]{1,40}\))?\s+")));
 
 /// 90어절 초과 장문(`tooLong`) 실패 복구 전용: 무쉼표 연결어미 경계에서 절을 분할한다.
-/// 기존 90어절 이하 문장의 `clauses()` 결과에는 영향을 주지 않는다.
+/// 기존 90어절 이하 문장의 `clauses()` 결과에는 영향을 주지 않는다. 짝이 맞는 괄호 안에서는 자르지 않는다(#45).
 pub fn clauses_long(sent: &str) -> Vec<String> {
+    let spans = Spans::of(sent);
     let mut cuts: Vec<(usize, usize)> = Vec::new();
     for c in CLAUSE_SPLIT_LOOSE.captures_iter(sent) {
         let c = c.expect("정규식 실행");
+        if spans.contain(c.get(1).unwrap().start()) {
+            continue;
+        }
         cuts.push((c.get(1).unwrap().end(), c.get(0).unwrap().end()));
     }
     if cuts.is_empty() {
@@ -611,31 +569,27 @@ pub fn clauses_long(sent: &str) -> Vec<String> {
         if wc <= 80 {
             prev_cut = Some((end, next));
             if wc >= 45 {
-                let piece = strip(&sent[start..end]).trim_end_matches('.');
-                out.push(clause_end_fix(piece));
+                out.push(closed_clause(&sent[start..end], &sent[end..next]));
                 start = next;
                 prev_cut = None;
             }
         } else if let Some((pe, pn)) = prev_cut {
-            let piece = strip(&sent[start..pe]).trim_end_matches('.');
-            out.push(clause_end_fix(piece));
+            out.push(closed_clause(&sent[start..pe], &sent[pe..pn]));
             start = pn;
             prev_cut = None;
             let wc2 = sent[start..end].split_whitespace().count();
-            if wc2 >= 10 && wc2 <= 80 {
+            if (10..=80).contains(&wc2) {
                 prev_cut = Some((end, next));
             }
         } else {
-            let piece = strip(&sent[start..end]).trim_end_matches('.');
-            out.push(clause_end_fix(piece));
+            out.push(closed_clause(&sent[start..end], &sent[end..next]));
             start = next;
         }
     }
     if let Some((pe, pn)) = prev_cut {
         let rem_wc = sent[start..].split_whitespace().count();
         if rem_wc > 85 {
-            let piece = strip(&sent[start..pe]).trim_end_matches('.');
-            out.push(clause_end_fix(piece));
+            out.push(closed_clause(&sent[start..pe], &sent[pe..pn]));
             start = pn;
         }
     }
@@ -654,10 +608,6 @@ static CITE_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|(?:제\d+항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|제\d+호(?:의\d+)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|(?<![가-힣])[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목(?=[에의을를은는부까및또\s·,]|$))",
     r"(?:\s*(?:본문|단서|전단|후단))?(?:\s*(?:및|또는|·|,|부터|까지)\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목))*",
     r"|「[^」]{1,80}」")));
-static ALIAS_RX: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"\(\s*이하\s*(?:이\s*(?:조|항|장|절)에서\s*)?"?([^"()]{1,30})"?\s*(?:이)?라\s*한다\s*\)"#));
-static EXCL_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:은|는|을|를)?\s*제외(?:한다|하며|한)\s*$"));
-static INCL_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:을|를)?\s*포함(?:한다|하며|한)\s*$"));
 static REF_JOSA_RX: LazyLock<Regex> = LazyLock::new(|| re(r"⟧\s+(?=[에의을를은는이가와과로으도만부까])"));
 
 pub struct Lexed {
@@ -666,25 +616,13 @@ pub struct Lexed {
     pub aliases: Vec<String>,
     pub excl: Vec<String>,
     pub incl: Vec<String>,
+    /// 짝이 맞는 모든 괄호의 갈래와 위치(#48). 위치는 `lex_refs` 에 넘긴 글에서 센다.
+    pub notes: Vec<ParenNote>,
 }
 
 /// `ksem.lex_refs(s, arith)`. `arith` 가 Some 이면 산술 괄호를 ⟦Ek⟧ 로 남기고 본문을 쌓는다.
 pub fn lex_refs(s: &str, arith: Option<&mut Vec<String>>) -> Lexed {
-    let mut s = s.to_string();
-    let mut aliases = Vec::new();
-    if s.contains("이하") && s.contains('(') {
-        for c in ALIAS_RX.captures_iter(&s) {
-            let c = c.expect("정규식 실행");
-            aliases.push(strip(c.get(1).unwrap().as_str()).to_string());
-        }
-        if !aliases.is_empty() {
-            s = py::sub(&ALIAS_RX, &s, "", 0);
-        }
-    }
-    let (mut excl, mut incl) = (Vec::new(), Vec::new());
-    if s.contains('(') {
-        s = strip_paren_groups(&s, &mut excl, &mut incl, arith);
-    }
+    let Stripped { mut s, aliases, excl, incl, notes } = strip_brackets(s, arith);
     let mut refs: Vec<String> = Vec::new();
     s = py::sub_m(&CITE_RX, &s, 0, |m| {
         refs.push(strip(m.as_str()).to_string());
@@ -693,7 +631,7 @@ pub fn lex_refs(s: &str, arith: Option<&mut Vec<String>>) -> Lexed {
     if !refs.is_empty() {
         s = py::sub(&REF_JOSA_RX, &s, "⟧", 0);
     }
-    Lexed { s: join_ws(&s), refs, aliases, excl, incl }
+    Lexed { s: join_ws(&s), refs, aliases, excl, incl, notes }
 }
 
 // ================================================================ 4. lex-pred
@@ -724,9 +662,9 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("deem", r"(?P<v>)(?:으로|로)\s*(?:본다|봅니다)$".into(), "DEEM"),
         ("presume", r"(?P<v>)(?:으로|로)?\s*추정(?:한다|합니다)$".into(), "PRESUME"),
         ("penalty", r"(?P<v>)에\s*처(?:한다|합니다)$".into(), "PENALTY"),
-        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
+        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:(?:감경|면제)하거나\s*(?:이를\s*)?|(?:감경|면제)\s*또는\s*)?(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
         ("fine", r"(?P<v>)과태료를\s*부과(?:한다|합니다|·징수(?:한다|합니다))$".into(), "SANCTION"),
-        ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*(?:된다|됩니다)$"), "PROH"),
+        ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*(?:아니|안)\s*(?:된다|됩니다)$"), "PROH"),
         ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*(?:못한다|못합니다)$"), "PROH"),
         ("obl_thing", r"(?<=것)(?P<v>이)어야\s*(?:한다|합니다)$".into(), "OBL"),
         ("obl", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:한다|합니다)$"), "OBL"),
@@ -743,7 +681,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("decl", format!(r"{VG}(?:한다|된다|진다|있다|없다|이다|본다|둔다|따른다|갖는다|가진다|받는다|잃는다|든다|된다|른다|친다|낸다|합니다|됩니다|입니다|습니다|다)$"), "DECL"),
         ("order", format!(r"{VG}(?:하라|여라|어라|아라)$"), "OBL"),
         ("def2_nom", r"(?P<v>)(?:을|를)?\s*말함$".into(), "DEF"),
-        ("proh_nom", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*됨$"), "PROH"),
+        ("proh_nom", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*(?:아니|안)\s*됨$"), "PROH"),
         ("proh2_nom", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*못함$"), "PROH"),
         ("obl_nom", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*함$"), "OBL"),
         ("noperm_nom", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를)?\s*수\s*없음$"), "NOPOWER"),
@@ -764,6 +702,52 @@ pub struct Pred {
     pub pre: String,
     pub verb: String,
     pub deleg: Option<String>,
+    /// 남이 하게 하는 꼴(`…하게/하도록 하여야 한다`). `verb` 는 시킨 행위다(#49).
+    pub caus: bool,
+}
+
+/// `감경`·`면제` 의 목적어가 형벌인가(`형을 감경할 수 있다`). 수수료·시험·의무 등의 감면은 벌칙이 아니다(#49).
+static PENAL_OBJ_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
+    r"(?:(?:^|\s)형|(?:벌금|징역|금고|자유|재산|사|본|부가)형|벌금|징역|금고|구류|과료|처벌|형벌|형의\s*집행)$",
+    r"|(?:(?:^|\s)형[을의]|벌금|징역|금고|처벌).*\s(?:이|(?:그|형의)\s*(?:일부|전부|집행))$")));
+
+/// `취소하지 아니할 수 있다` 의 `취소하지`.
+static NEG_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|\s)(?P<v>\S+)지(?:는|도)?$"));
+
+/// `조사하게 할`, `참여할 수 있도록 하여야`, `출입하지 못하게 할` 에서 시킨 행위.
+static CAUS_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:^|\s)(?P<v>\S+지\s+(?:못하|아니하|않)|\S+\s+수\s+(?:있|없)|\S+?)(?P<e>게|도록)$")
+});
+
+/// `공정하게 하여야 한다` 처럼 `-게` 가 하는 모양을 꾸미는 말일 수 있는 형용사 어간. 시키는 꼴로 보지 않는다.
+const MANNER_STEMS: &[&str] = &[
+    "공정하", "공평하", "신속하", "명확하", "정확하", "명료하", "명백하", "뚜렷하", "투명하", "성실하", "원활하", "적정하", "적절하",
+    "적합하", "안전하", "충분하", "철저하", "청결하", "상세하", "동일하", "균일하", "단일하", "편리하", "불리하", "유리하", "곤란하",
+    "용이하", "간소하", "간결하", "간이하", "단정하", "온화하", "엄숙하", "신중하", "확실하", "견고하", "부실하", "급하", "문란하",
+    "위태롭", "자유롭", "쉽", "어렵", "다르", "같", "맞", "높", "낮", "좁", "넓", "크", "작", "가깝", "가볍", "무겁", "둥글",
+];
+
+/// 서술어 앞의 `…지 아니할`, `…하게 할` 을 서술어로 되돌린다(#49).
+fn absorb_aux(p: &mut Pred) {
+    if p.mode == "PERM" && matches!(p.verb.as_str(), "아니" | "않") {
+        if let Some((at, v)) = py::search(&NEG_STEM_RX, &p.pre).map(|m| (m.get(0).unwrap().start(), m["v"].to_string())) {
+            p.pre = strip(&p.pre[..at]).to_string();
+            p.verb = v;
+            p.mode = "PERM_NEG";
+        }
+    }
+    if matches!(p.mode, "OBL" | "PERM" | "PERM_NEG" | "PROH" | "NOPOWER") && matches!(p.verb.as_str(), "" | "하") {
+        let Some(m) = py::search(&CAUS_RX, &p.pre) else { return };
+        let (at, v, ge) = (m.get(0).unwrap().start(), m["v"].to_string(), &m["e"] == "게");
+        // 시장에게 할 수 있다
+        let manner = |v: &str| v.ends_with('에') || MANNER_STEMS.contains(&v.rsplit('·').next().unwrap_or(v));
+        if ge && manner(&v) {
+            return;
+        }
+        p.pre = strip(&p.pre[..at]).to_string();
+        p.verb = v;
+        p.caus = true;
+    }
 }
 
 /// `_PRED_JOSA_RESTORE_RX.match(c, pos)`: `\s*(을|를|으로|로|에)(?=\s)`.
@@ -812,6 +796,9 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
     for r in PRED_RX.iter() {
         let Some(m) = py::search(&r.rx, c) else { continue };
         let st = m.get(0).unwrap().start();
+        if r.name == "penalty2" && !m[0].contains("병과") && !py::is_match(&PENAL_OBJ_RX, strip(&c[..st])) {
+            continue;
+        }
         let mut pre = c[..st].to_string();
         if let Some(j) = josa_restore(c, st) {
             if !pre.is_empty() && !pre.ends_with(' ') {
@@ -824,7 +811,9 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
         if r.name == "def" {
             pre = c[..m.get(0).unwrap().end()].to_string();
         }
-        return Some(Pred { rule: r.name, mode: r.mode, pre: strip(&pre).to_string(), verb, deleg });
+        let mut p = Pred { rule: r.name, mode: r.mode, pre: strip(&pre).to_string(), verb, deleg, caus: false };
+        absorb_aux(&mut p);
+        return Some(p);
     }
     None
 }

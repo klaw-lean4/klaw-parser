@@ -14,6 +14,7 @@ pub mod kterm;
 pub mod lexer;
 #[macro_use]
 pub mod py;
+mod brackets;
 pub mod prov;
 mod pytables;
 pub mod sentence_ir;

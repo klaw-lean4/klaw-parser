@@ -122,7 +122,7 @@ fn is_advw_exact(w: &str) -> bool {
         "즉시" | "미리" | "지체" | "함께" | "더불어" | "아울러" | "나란히" | "달리"
             | "별도로" | "따로" | "직접" | "다시" | "각각" | "모두" | "같이" | "매년"
             | "매월" | "매일" | "지체없이" | "지체 없이" | "반드시" | "우선" | "우선적으로"
-            | "최대한" | "성실히" | "공정하게" | "신속히" | "신속하게" | "또한" | "다만"
+            | "최대한" | "성실히" | "공정하게" | "신속히" | "신속하게" | "또한" | "다만" | "하여금"
             | "이미" | "계속" | "계속하여" | "특히" | "항상" | "수시로" | "정기적으로"
             | "적극" | "적극적으로" | "서로" | "상호" | "언제나" | "그러나" | "그러므로"
             | "누구에게나" | "어디서나" | "어디에나" | "어디까지나" | "어느때나" | "얼마나" | "너무나" | "더구나"
@@ -342,6 +342,14 @@ fn is_verb_end(c: char) -> bool {
     )
 }
 
+/// `승인하였을`·`있을`·`받을` 처럼 `을` 이 목적격 조사가 아니라 어미인가(#50).
+/// 받침 ㅆ 으로 끝나는 이름은 없고, `is_verb_end` 의 글자로 끝나는 말 뒤의 `을` 도 어미다.
+/// 이름과 헷갈리는 한 글자 어간(`마을`·`실을`)은 넣지 않는다.
+fn is_verb_eul(stem: &str) -> bool {
+    let last = stem.chars().next_back().unwrap_or(' ');
+    batchim(last) == 20 || is_verb_end(last) || matches!(stem, "입" | "믿" | "남" | "들" | "덮" | "막" | "갚")
+}
+
 #[inline]
 fn is_ambig_suf(suf: &str) -> bool {
     matches!(suf, "이" | "가" | "과" | "와" | "도" | "만" | "로" | "의")
@@ -445,6 +453,20 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
             }
             if suf == "은" && stem_b == 0 {
                 return one("ADNW", w);
+            }
+            if suf == "을" && !stem.ends_with('⟧') {
+                if is_verb_eul(stem) {
+                    return one("ADNW", w);
+                }
+                // 적을(敵을) 이롭게 / 이익이 적을 때
+                if stem == "적" {
+                    return vec![("ADNW", w.to_string()), ("OBJ", stem.to_string())];
+                }
+            }
+            // '누구든지'는 '모든 사람'을 뜻하는 주제어다. '또는'(CONJNO) 읽기를 함께 내면 뒤 명사와 묶는 쪽이
+            // 더 싸서 주체가 사라진다. 나열('사람이든지 법인이든지')에는 두 읽기가 다 필요하다 (#43).
+            if suf == "든지" && stem == "누구" {
+                return one("TOP", stem);
             }
             if suf == "이든지" || suf == "든지" {
                 return vec![("CONJNO", stem.to_string()), ("TOP", stem.to_string())];
@@ -766,7 +788,7 @@ mod tests {
     ];
     const ADVW_REF: &[&str] = &[
         "즉시", "미리", "지체", "함께", "더불어", "아울러", "나란히", "달리", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
-        "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
+        "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한", "하여금",
         "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호",
         "언제나", "그러나", "그러므로",
         "누구에게나", "어디서나", "어디에나", "어디까지나", "어느때나", "얼마나", "너무나", "더구나",
@@ -866,8 +888,19 @@ mod tests {
                 if suf == "은" && batchim(stem_last) == 0 {
                     return one("ADNW", w);
                 }
+                if suf == "을" && !stem.ends_with('⟧') {
+                    if batchim(stem_last) == 20
+                        || VERB_END_REF.contains(stem_last)
+                        || ["입", "믿", "남", "들", "덮", "막", "갚"].contains(&stem)
+                    {
+                        return one("ADNW", w);
+                    }
+                    if stem == "적" {
+                        return vec![("ADNW", w.to_string()), ("OBJ", stem.to_string())];
+                    }
+                }
                 out.insert((tag, stem.to_string()));
-                if suf == "이든지" || suf == "든지" {
+                if (suf == "이든지" || suf == "든지") && w != "누구든지" {
                     out.insert(("CONJNO", stem.to_string()));
                 }
                 if compound_top_alt(suf) {
@@ -1037,10 +1070,10 @@ mod tests {
             compute_tags("사람이든지"),
             vec![("CONJNO", "사람".to_string()), ("TOP", "사람".to_string())]
         );
-        assert_eq!(
-            compute_tags("누구든지"),
-            vec![("CONJNO", "누구".to_string()), ("TOP", "누구".to_string())]
-        );
+        // '누구든지'는 나열이 아니라 주제어이므로 TOP 하나만 낸다. #5 는 CONJNO 도 정답으로 고정했으나,
+        // 그러면 뒤 명사와 '또는'으로 묶여 규범의 주체가 사라진다 (#43).
+        assert_eq!(compute_tags("누구든지"), vec![("TOP", "누구".to_string())]);
+        assert_eq!(compute_tags("누구든지"), compute_tags_regex_ref("누구든지"));
         // 음성 대조: 어절 자체가 '이든지', '거나', 또는 빈 문자열이어도 패닉/오분류 없이 처리되고 레퍼런스와 일치한다.
         assert_eq!(compute_tags("하든지"), vec![("CONVW", "하든지".to_string())]);
         assert_eq!(compute_tags("이든지"), vec![("CONVW", "이든지".to_string())]);
