@@ -73,6 +73,7 @@ pub const EARLEY_CFG_FILES: &[&str] = &[
 pub const EVAL_IR_PREFIX: &str = "KSEM_L3_EVAL";
 pub const EVAL_IR_FILES: &[&str] = &[
     "src/analyze.rs",
+    "src/topic.rs",
     "src/eval.rs",
     "src/sentence_ir.rs",
     "src/prov.rs",

@@ -1585,6 +1585,7 @@ pub(crate) fn analyze_cleaned_text_with_table(t: &str, table: &kterm::TermTable)
         }
     }
     let _ = &PROVISO;
+    crate::topic::inherit(&mut out);
     out
 }
 

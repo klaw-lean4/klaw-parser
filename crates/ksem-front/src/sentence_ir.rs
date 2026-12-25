@@ -551,7 +551,8 @@ fn ir_dict_to_clause_reading(
             })
         }
         _ => {
-            let subject = v_str(ir.get("subj"))
+            // 이어받은 주체(#47)는 v1 에 구분할 칸이 없으므로 싣지 않는다. 원문에 있던 주체만 내보낸다.
+            let subject = v_str(ir.get("subj").filter(|_| ir.get(crate::topic::FROM_KEY).is_none()))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
