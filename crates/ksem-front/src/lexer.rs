@@ -452,7 +452,7 @@ static CLAUSE_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
 /// CLAUSE_END_FIX: 연결 어미를 종결형으로. 모두 `…$` 꼴이라 끝 글자 비교로 옮긴다.
 /// 마지막 `(\S)며$` → `\1다` 등은 앞 글자가 공백 아닐 때 일반화한다.
 fn clause_end_fix(p: &str) -> String {
-    const FIX: [(&str, &str); 72] = [
+    const FIX: [(&str, &str); 74] = [
         ("아니하며", "아니한다"), ("아니하고", "아니한다"), ("아니하나", "아니한다"), ("아니하지만", "아니한다"),
         ("아니하거나", "아니한다"), ("아니하므로", "아니한다"), ("않으며", "않는다"), ("않고", "않는다"),
         ("않으나", "않는다"), ("않지만", "않는다"), ("않거나", "않는다"), ("않으므로", "않는다"),
@@ -471,6 +471,7 @@ fn clause_end_fix(p: &str) -> String {
         ("였는데", "였다"), ("았는데", "았다"), ("었는데", "었다"),
         ("하거나", "한다"), ("되거나", "된다"), ("있거나", "있다"), ("없거나", "없다"), ("이거나", "이다"),
         ("인바", "이다"),
+        ("으로 보며", "으로 본다"), ("로 보며", "로 본다"),
     ];
     for (suf, rep) in FIX {
         if let Some(head) = p.strip_suffix(suf) {
@@ -659,8 +660,8 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("noapply", r"(?P<v>)(?:을|를|은|는)?\s*적용하지\s*(?:아니한다|아니합니다|않습니다)$".into(), "NOAPPLY"),
         ("apply", r"(?P<v>)(?:을|를)?\s*(?:준용|적용)(?:한다|합니다)$".into(), "APPLY"),
         ("follow", r"(?P<v>)에\s*(?:따른다|따릅니다)$".into(), "FOLLOW"),
-        ("deem", r"(?P<v>)(?:으로|로)\s*(?:본다|봅니다)$".into(), "DEEM"),
-        ("presume", r"(?P<v>)(?:으로|로)?\s*추정(?:한다|합니다)$".into(), "PRESUME"),
+        ("deem", r"(?P<v>)(?:으로|로)\s*(?:본다|봅니다|봄|(?:간주|의제)(?:한다|합니다|된다|됩니다|함))$".into(), "DEEM"),
+        ("presume", r"(?P<v>)(?:으로|로)?\s*추정(?:한다|합니다|된다|됩니다|함|됨)$".into(), "PRESUME"),
         ("penalty", r"(?P<v>)에\s*처(?:한다|합니다)$".into(), "PENALTY"),
         ("penalty2", r"(?P<v>)(?:을|를)\s*(?:(?:감경|면제)하거나\s*(?:이를\s*)?|(?:감경|면제)\s*또는\s*)?(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
         ("fine", r"(?P<v>)과태료를\s*부과(?:한다|합니다|·징수(?:한다|합니다))$".into(), "SANCTION"),
@@ -770,8 +771,13 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
     while let Some(head) = c.strip_suffix("[수식]") {
         c = head.trim_end_matches([' ', '.', ',', ';', '·', '`', '"', '\'', '”', '’', '」', '』']);
     }
+    // 명사형 `…으로/로 봄` 만 서술어 끝말로 허용한다(맨 명사 `봄` 오탐 차단, #58).
+    let deem_nom = c
+        .strip_suffix('봄')
+        .is_some_and(|head| head.trim_end_matches(is_space).ends_with('로'));
     if c.is_empty()
-        || !(c.ends_with('다')
+        || !(deem_nom
+            || c.ends_with('다')
             || c.ends_with('라')
             || c.ends_with('함')
             || c.ends_with('됨')
