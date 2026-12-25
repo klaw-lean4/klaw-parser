@@ -132,7 +132,6 @@ klaw-rec·klaw-sem 은 이 크레이트를 라이브러리로 씁니다: `--kiwi
 | `KLAW_KIWI_MODEL` | `src/kiwi.rs` | `--kiwi-model` 미지정 시 사용할 Kiwi 모델 디렉터리 경로 |
 | `KLAW_KNP_CACHE` | `src/store.rs` | `knp.sqlite` 캐시 파일 경로 (`0`/`off`/`false`/`none` 등일 때 캐시 비활성화) |
 | `XDG_CACHE_HOME`, `HOME` | `src/store.rs` | `KLAW_KNP_CACHE` 미설정 시 기본 캐시 경로(`$XDG_CACHE_HOME/klaw/knp.sqlite` 또는 `$HOME/.cache/klaw/knp.sqlite`; 상대 경로는 무시) |
-| `KLAW_GPU_BIN` | `src/lib.rs` | GPU CYK 배치 커널 보조 바이너리(`klaw-gpu`) 경로 지정 (미설정 시 CPU CYK 사용) |
 | `KLAW_REQUIRE_KIWI` | `scripts/check.sh` | `1`로 설정 시 `scripts/check.sh` 의 `libkiwi` 실행 스모크에서 라이브러리·모델 부재 시 `SKIPPED` 대신 즉시 실패 처리 |
 
 ## 현행 검증
