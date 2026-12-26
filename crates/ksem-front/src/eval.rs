@@ -271,9 +271,22 @@ impl Default for Store {
 
 const CMP_CACHE: usize = 4096;
 
+/// 목적어가 임자 아닌 서술어에 붙는 읽기에 더하는 비용.
+///
+/// 읽기는 요소 수가 적을수록 싸서, "결과를 홈페이지를 통하여 공표하여야"의 `결과를` 이 `통하여` 에 딸려 가고
+/// `공표` 의 목적어가 비었다. 바르게 가른 읽기는 요소가 한두 개 많으므로 그 차이보다 크게 둔다.
+/// 다른 읽기가 없으면 그대로 남으므로 이 비용 때문에 실패가 생기지는 않는다.
+const STRAY_OBJ_COST: i32 = 4;
+
+/// `A를 기준으로`·`A를 대상으로` 처럼 `하여` 없이도 앞 목적어를 받는 이름. 이 뒤의 목적어는 둘째가 아니다.
+const ROLE_NOUNS: &[&str] = &[
+    "기준", "대상", "이유", "목적", "근거", "토대", "조건", "원칙", "중심", "바탕", "전제", "내용", "계기", "매개",
+    "단위", "한도", "담보", "상대", "주축", "기초", "수단", "업", "주제", "소재", "모델", "모범",
+];
+
 #[derive(Default)]
 pub struct Kw {
-    pub leaf: Vid, pub of: Vid, pub md: Vid, pub gen: Vid, pub and: Vid, pub or: Vid,
+    pub leaf: Vid, pub adn: Vid, pub of: Vid, pub md: Vid, pub gen: Vid, pub and: Vid, pub or: Vid,
     pub adv: Vid, pub cond: Vid, pub exc: Vid, pub obj: Vid, pub dat: Vid, pub from: Vid, pub until: Vid,
     pub ins: Vid, pub nom: Vid, pub top: Vid, pub com: Vid,
     or_words: [Vid; 5],
@@ -284,7 +297,7 @@ impl Kw {
     pub fn new(st: &mut Store) -> Kw {
         let t = &*TABLES;
         let mut k = Kw {
-            leaf: st.s("leaf"), of: st.s("of"), md: st.s("mod"), gen: st.s("gen"), and: st.s("and"), or: st.s("or"),
+            leaf: st.s("leaf"), adn: st.s("adn"), of: st.s("of"), md: st.s("mod"), gen: st.s("gen"), and: st.s("and"), or: st.s("or"),
             adv: st.s("ADV"), cond: st.s("COND"), exc: st.s("EXC"), obj: st.s("OBJ"), dat: st.s("DAT"),
             from: st.s("FROM"), until: st.s("UNTIL"),
             ins: st.s("INS"), nom: st.s("NOM"), top: st.s("TOP"), com: st.s("COM"),
@@ -336,6 +349,25 @@ pub fn josa_for(k: &Kw, kind: Vid, t: &str) -> &'static str {
     }
 }
 
+/// 이름 덩이 + `의`. 나열이면 `[A 및 B]의` 로 묶어 적는다.
+fn gen_text(st: &Store, k: &Kw, sb: &mut String, v: Vid) -> bool {
+    let mut bracket = false;
+    if let Some(e) = st.elems(v) {
+        if e.is_empty() {
+            return false;
+        }
+        bracket = e[0] == k.and || e[0] == k.or;
+    }
+    if bracket {
+        sb.push('[');
+    }
+    if !np_str(st, k, sb, v, false) {
+        return false;
+    }
+    sb.push_str(if bracket { "]의" } else { "의" });
+    true
+}
+
 /// `np_str` (top_req: 결과가 str 이어야 하는 자리인가 — 'leaf' 는 v[1] 을 그대로 돌려주므로).
 pub fn np_str(st: &Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> bool {
     if let Some(es) = st.elems(v) {
@@ -353,20 +385,10 @@ pub fn np_str(st: &Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> boo
             if es.len() != 3 {
                 return false;
             }
-            let mut bracket = false;
-            if let Some(e1) = st.elems(es[1]) {
-                if e1.is_empty() {
-                    return false;
-                }
-                bracket = e1[0] == k.and || e1[0] == k.or;
-            }
-            if bracket {
-                sb.push('[');
-            }
-            if !np_str(st, k, sb, es[1], false) {
+            if !gen_text(st, k, sb, es[1]) {
                 return false;
             }
-            sb.push_str(if bracket { "]의 " } else { "의 " });
+            sb.push(' ');
             return np_str(st, k, sb, es[2], false);
         }
         if t0 == k.and || t0 == k.or {
@@ -608,6 +630,65 @@ impl Eval<'_> {
         r
     }
 
+    /// 이름 덩이가 제 목적어를 받는 꼴인가: `기준`(으로)처럼 구실을 나타내는 이름이거나 `착공하기`·`갖추었음`·`충족하는지`.
+    fn takes_obj(&self, tag: Vid, mut v: Vid) -> bool {
+        // 머리말은 맨 뒤 이름이다. `Elems` 의 값은 묶음 구조 그대로다.
+        while let Some(&[_, _, tail]) = self.st.elems(v) {
+            v = tail;
+        }
+        let Some(&[_, leaf]) = self.st.elems(v) else { return false };
+        let Some(text) = self.st.str_of(leaf) else { return false };
+        let head = text.rsplit(' ').next().unwrap_or(text).trim_end_matches([')', ']']);
+        (tag == self.k.ins && ROLE_NOUNS.contains(&head)) || is_verbal_noun(head)
+    }
+
+    /// 딸린 말 가운데 아직 임자를 못 만난 목적어가 있는가.
+    fn has_open_obj(&self, args: Vid) -> bool {
+        let mut open = false;
+        for &a in self.st.elems(args).unwrap_or(&[]) {
+            let Some(&[t, v]) = self.st.elems(a) else { continue };
+            if t == self.k.adv {
+                continue;
+            }
+            if open && self.takes_obj(t, v) {
+                open = false;
+            }
+            open |= t == self.k.obj;
+        }
+        open
+    }
+
+    fn is_obj(&self, a: Vid) -> bool {
+        self.st.elems(a).is_some_and(|e| e.len() == 2 && e[0] == self.k.obj)
+    }
+
+    /// 규칙 비용. 목적어가 임자가 아닌 서술어에 붙는 두 경우에 비용을 더한다.
+    /// 1. 서술어 하나에 목적어가 둘
+    /// 2. `없이`·`이내에`·`안전하게`·`지정된` 처럼 목적어를 받지 않는 말에 목적어가 붙음
+    fn rule_cost(&self, ri: usize, kids: Vid) -> i32 {
+        let c = self.t.cost[ri];
+        let bad = match (self.t.obj_check[ri], self.st.elems(kids)) {
+            (ObjCheck::Cons, Some(&[args, arg])) => {
+                self.is_obj(arg)
+                    && self.has_open_obj(args)
+                    && !self.st.elems(arg).is_some_and(|e| self.takes_obj(e[0], e[1]))
+            }
+            (ObjCheck::Pred, Some(&[args, pred])) => {
+                self.has_open_obj(args)
+                    && self.st.str_of(pred).is_some_and(|w| match no_object(w) {
+                        NoObj::No => false,
+                        NoObj::Yes => true,
+                        // `절차를 따라` 는 맞고 `결과를 영에 따라` 는 아니다.
+                        NoObj::UnlessAdjacent => {
+                            !self.st.elems(args).and_then(|e| e.last()).is_some_and(|&a| self.is_obj(a))
+                        }
+                    })
+            }
+            _ => false,
+        };
+        if bad { c + STRAY_OBJ_COST } else { c }
+    }
+
     fn apply(&mut self, ri: usize, kids: Vid) -> Option<Vid> {
         // 우변은 짧다(규칙 우변 상한). 할당 없이 앞 3개만 옮겨 둔다(의미 함수는 그 이상을 보지 않음).
         let mut ks = [0 as Vid; 3];
@@ -628,18 +709,47 @@ impl Eval<'_> {
             OP_TAG1 => {
                 if n != 1 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0]])) }
             }
+            OP_ARG_TEXT => {
+                if n != 1 {
+                    return None;
+                }
+                let mut sb = std::mem::take(&mut self.sbuf);
+                sb.clear();
+                let text = np_str(self.st, k, &mut sb, ks[0], true).then(|| self.st.s(&sb));
+                self.sbuf = sb;
+                let leaf = self.st.tup(&[k.leaf, text?]);
+                Some(self.st.tup(&[k.rule_tag[ri].unwrap(), leaf]))
+            }
             OP_TAG2 => {
                 if n != 2 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0], ks[1]])) }
             }
             OP_CONS => if n != 2 { None } else { self.st.append1(ks[0], ks[1]) },
+            // 이름 앞 꾸밈말은 한 줄의 글로 이어 둔다. 꾸밈말끼리 묶는 순서는 결과 글에 남지 않는데, 구조로 두면
+            // "제3조 각 호의 사항"처럼 같은 글이 되는 후보 여럿이 K-최선 자리를 차지해 다른 읽기를 밀어낸다.
             OP_PRE_TAG => {
                 if n != 2 {
-                    None
-                } else {
-                    let t = k.rule_tag[ri].unwrap();
-                    let p = self.st.tup(&[t, ks[1]]);
-                    self.st.append1(ks[0], p)
+                    return None;
                 }
+                let prev = match self.st.elems(ks[0])? {
+                    [] => None,
+                    &[p] => Some(self.st.elems(p)?[1]),
+                    _ => return None,
+                };
+                let is_gen = k.rule_tag[ri].unwrap() == k.gen;
+                let mut sb = std::mem::take(&mut self.sbuf);
+                sb.clear();
+                let ok = {
+                    let st = &*self.st;
+                    let head = prev.is_none_or(|p| st.put_str(&mut sb, p, true) && {
+                        sb.push(' ');
+                        true
+                    });
+                    head && if is_gen { gen_text(st, k, &mut sb, ks[1]) } else { st.put_str(&mut sb, ks[1], false) }
+                };
+                let text = ok.then(|| self.st.s(&sb));
+                self.sbuf = sb;
+                let p = self.st.tup(&[k.adn, text?]);
+                Some(self.st.tup(&[p]))
             }
             OP_NP_HEAD => {
                 if n < 2 {
@@ -1138,11 +1248,10 @@ impl Eval<'_> {
         let edges = self.dag.sym_nodes[sid].clone();
         if edges.len() == 1 {
             let (ri, iid) = edges[0];
-            let rc = self.t.cost[ri];
             match iid {
                 None => {
                     return match self.apply(ri, self.st.empty) {
-                        Some(v) => vec![CV { cost: rc, vid: v }],
+                        Some(v) => vec![CV { cost: self.t.cost[ri], vid: v }],
                         None => vec![],
                     };
                 }
@@ -1154,7 +1263,7 @@ impl Eval<'_> {
                     }
                     if iv.len() == 1 {
                         return match self.apply(ri, iv[0].vid) {
-                            Some(v) => vec![CV { cost: iv[0].cost + rc, vid: v }],
+                            Some(v) => vec![CV { cost: iv[0].cost + self.rule_cost(ri, iv[0].vid), vid: v }],
                             None => vec![],
                         };
                     }
@@ -1163,12 +1272,11 @@ impl Eval<'_> {
         }
         let mut cands: Vec<(i32, usize, usize, Vid)> = Vec::new();
         for &(ri, iid) in &edges {
-            let rc = self.t.cost[ri];
             match iid {
-                None => cands.push((rc, ri, 0, self.st.empty)),
+                None => cands.push((self.t.cost[ri], ri, 0, self.st.empty)),
                 Some(i) => {
                     for (idx, x) in self.eval_item(i).sl().iter().enumerate() {
-                        cands.push((x.cost + rc, ri, idx, x.vid));
+                        cands.push((x.cost + self.rule_cost(ri, x.vid), ri, idx, x.vid));
                     }
                 }
             }

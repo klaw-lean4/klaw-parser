@@ -314,6 +314,63 @@ fn matches_tag_na_adnw(w: &str) -> bool {
     )
 }
 
+/// `갖춘`·`마친`·`시킨` 처럼 `하다`·`되다` 가 아닌 용언의 `-ㄴ` 관형형.
+/// 받침 ㄴ 으로 끝나는 이름(`기관`·`장관`)이 많아 닫힌 목록으로 둔다.
+#[inline]
+fn matches_tag_nieun_adnw(w: &str) -> bool {
+    const ENDS: &[&str] = &[
+        "갖춘", "맞춘", "낮춘", "늦춘", "멈춘", "감춘", "가진", "지닌", "마친", "거친", "끼친", "합친", "해친", "다친", "그친",
+        "입힌", "밝힌", "맞힌", "저지른", "치른", "시킨", "일으킨", "벗어난", "태어난", "나타난", "버린", "빌린", "알린",
+        "내린", "늘린", "빌려준", "내준", "알려준", "낸", "없앤", "세운", "바꾼", "거둔", "넘긴", "맡긴", "옮긴", "남긴",
+        "숨긴", "높인", "줄인", "붙인", "들인", "가져온", "정해진", "정하여진", "이루어진", "주어진", "만들어진",
+    ];
+    matches!(w, "뺀" | "둔" | "쓴" | "미친" | "만든" | "올린" | "열린") || ENDS.iter().any(|e| w.ends_with(e))
+}
+
+/// 받침 ㄹ 로 끝나지만 `-ㄹ` 관형형(`할`·`될`)이 아닌 이름인가: `10일`·`시설`·`비율`·`개발`.
+/// 품사 표는 이런 말도 관형형 후보로 내므로 "신청서를 10일 이내에"의 `10일` 이 `신청서를` 을 제 목적어로 가져간다.
+/// 용언에도 흔한 끝 글자(`일`·`질`·`실`·`물`·`밀`)는 이름이 분명한 꼴만 받는다.
+#[inline]
+fn is_rieul_noun(w: &str) -> bool {
+    let mut it = w.chars().rev();
+    let (Some(last), Some(prev)) = (it.next(), it.next()) else { return false };
+    match last {
+        '설' | '술' | '결' | '율' | '률' | '별' | '월' | '출' | '절' | '철' | '벌' | '굴' | '발' | '활' | '탈' | '달' | '멸' => true,
+        '일' => prev.is_numeric() || prev == '⟧' || matches!(prev, '휴' | '요' | '생' | '준' | '행' | '정' | '작' | '료' | '당' | '제'),
+        '질' => matches!(prev, '물' | '품' | '재' | '성' | '수' | '토' | '변'),
+        '실' => !matches!(prev, '모' | '계' | '으'),
+        '물' => prev != '머',
+        '밀' => matches!(prev, '비' | '정'),
+        _ => false,
+    }
+}
+
+/// 이음 어미로 끝난 용언인가. 쉼표가 붙은 `작성하고,`·`두며,` 와 `하되`·`알면서` 를 본다.
+/// `신고,`·`보고,` 같은 이름 나열을 용언으로 읽지 않도록 `고,` 앞은 용언 어간 글자만 받는다.
+#[inline]
+fn matches_tag_link_convw(w: &str) -> bool {
+    let base = w.strip_suffix(',').unwrap_or(w);
+    if ["하되", "되되", "두되", "적되", "받되", "이되", "으되", "면서"]
+        .iter()
+        .any(|e| base.ends_with(e))
+    {
+        return true;
+    }
+    if base.len() == w.len() || base == "그리고" {
+        return false;
+    }
+    base.ends_with('며')
+        || is_convw_exact(base)
+        || matches_tag_convw(base)
+        || base.strip_suffix('고').and_then(|p| p.chars().next_back()).is_some_and(|c| {
+            matches!(
+                c,
+                '하' | '되' | '두' | '받' | '듣' | '적' | '내' | '니' | '리' | '이' | '우' | '주' | '지' | '찍' | '추' | '치'
+                    | '키' | '히' | '긋' | '있' | '없' | '않' | '얻' | '넣' | '놓' | '맺' | '묻'
+            )
+        })
+}
+
 #[inline]
 fn is_quote_close(c: char) -> bool {
     matches!(
@@ -432,10 +489,10 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if matches_tag_condv(w) {
         return one("CONDV", w);
     }
-    if matches_tag_convw(w) {
+    if matches_tag_convw(w) || matches_tag_link_convw(w) {
         return one("CONVW", w);
     }
-    if matches_tag_adnw(w) || matches_tag_na_adnw(w) || matches_tag_quote_adnw(w) {
+    if matches_tag_nieun_adnw(w) || matches_tag_adnw(w) || matches_tag_na_adnw(w) || matches_tag_quote_adnw(w) {
         return one("ADNW", w);
     }
     for &(suf, tag) in PARTICLES {
@@ -644,13 +701,15 @@ pub const OP_ADV_COM: u8 = 24;
 pub const OP_NP_JOSA_CONJ: u8 = 25;
 pub const OP_RELCL_CONJ: u8 = 26;
 pub const OP_ADV_CONJ2O: u8 = 27;
+/// 딸린 말(`Arg`)로 쓰인 이름 덩이. 글로 바꿔 두어, 묶는 순서만 다른 같은 글이 K-최선 자리를 나눠 차지하지 않게 한다.
+pub const OP_ARG_TEXT: u8 = 28;
 
 fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
     match name {
         "empty" => (OP_EMPTY, None),
         "seq" | "id" | "id_elem" | "adv_elem" | "sentence" => (OP_ID1, None),
         "sentence_conjw" => (OP_ID2, None),
-        _ if name.starts_with("arg_") => (OP_TAG1, Some(name[4..].to_string())),
+        _ if name.starts_with("arg_") => (OP_ARG_TEXT, Some(name[4..].to_string())),
         "advw" | "advw_elem" | "relcl_elem" => (OP_TAG1, Some("ADV".into())),
         "conjno_elem" => (OP_TAG1, Some("BARE".into())),
         "subj" | "nom" | "obj" | "dat" | "from" | "until" | "ins" | "bare" | "com" | "cond" => {
@@ -699,12 +758,76 @@ fn rule_cost(sem: &str) -> i32 {
     }
 }
 
+/// 목적어의 임자를 어디서 살피는 규칙인가.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ObjCheck {
+    None,
+    /// 딸린 말을 하나 더 모은다(`Args → Args Arg`, `Elems → Elems Elem`).
+    Cons,
+    /// 딸린 말과 서술어를 묶는다(`RelCl → Args ADNW` 등).
+    Pred,
+}
+
+/// 목적어를 받지 않는 말인가.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NoObj {
+    No,
+    Yes,
+    /// 목적어가 바로 앞에 있을 때만 받는다.
+    UnlessAdjacent,
+}
+
+/// 목적어를 받지 않는 `…하다` 의 어간(형용사와 자동사). `제출하다` 따위와 끝 글자로는 가를 수 없어 닫힌 목록으로 둔다.
+const NO_OBJ_HADA: &[&str] = &[
+    "원활", "부당", "적정", "안전", "명확", "성실", "분명", "적절", "신속", "부실", "현저", "공정", "균등", "건전", "정확",
+    "명백", "편리", "심각", "충실", "긴급", "불리", "유리", "과다", "과도", "위험", "용이", "정당", "투명", "적법", "동일",
+    "곤란", "가능", "불가능", "적합", "부적합", "상세", "엄격", "엄정", "철저", "공평", "평등", "문란", "완전", "간편",
+    "간결", "견고", "청결", "선명", "온전", "타당", "합당", "충분", "불충분", "불편", "쾌적", "다양", "풍부", "균일",
+    "유사", "특별", "불투명", "불명확", "부적절", "부적정", "불공정", "불성실", "허술", "소홀", "필요", "불필요", "중요",
+    "중대", "상당", "일정", "특수", "해당", "속", "종사", "근무", "재직", "소재", "존재", "발생", "거주", "참석", "출석",
+];
+
+/// 용언을 이름으로 바꾼 말인가(`착공하기`·`보직함`·`갖추었음`·`충족하는지`). 이런 말은 제 목적어를 받는다.
+pub fn is_verbal_noun(w: &str) -> bool {
+    const ENDS: &[&str] = &[
+        "하기", "되기", "받기", "않기", "얻기", "막기", "듣기", "돕기", "높이기", "줄이기", "시키기", "추기", "마치기", "거치기",
+        "미치기", "리기", "우기", "하지", "되지", "받지", "추지", "치지", "넘지", "두지", "하고자", "받고자", "여야", "해야",
+        "아야", "어야", "춰야", "쳐야", "려야", "였음", "었음", "았음", "있음", "없음", "않음", "받음",
+        "는지", "은지", "인지", "한지", "할지", "는가", "인가",
+    ];
+    const HAM_NOUNS: &[&str] = &["포함", "보관함", "우편함", "사서함", "투표함", "군함", "결함"];
+    ENDS.iter().any(|e| w.ends_with(e)) || (w.ends_with('함') && !HAM_NOUNS.iter().any(|n| w.ends_with(n)))
+}
+
+/// 동작이 아니라 상태·때·자리·근거를 나타내어 목적어를 받지 않는 말.
+pub fn no_object(w: &str) -> NoObj {
+    if matches!(w, "따라" | "따른" | "따라서" | "따라서는") {
+        return NoObj::UnlessAdjacent;
+    }
+    let closed = matches!(
+        w,
+        "없이" | "관계없이" | "상관없이" | "의하여" | "의하여는" | "의한" | "의거하여" | "기초하여" | "근거하여" | "비추어"
+            | "관하여" | "관하여는" | "관하여만" | "관해서는" | "관해서만" | "관한"
+            | "대하여" | "대하여는" | "대하여만" | "대하여서만" | "대해" | "대해만" | "대해서" | "대해서는" | "대해서만" | "대한"
+            | "관련하여는" | "관련하여서는" | "관련해서" | "관련해서는" | "한하여" | "해당하는" | "불구하고"
+            | "이내에" | "이외에" | "외에" | "내에" | "후에" | "전에" | "전까지" | "이후에" | "동안" | "동안에" | "사이에"
+            | "범위에서" | "범위에서는" | "있어" | "있어서" | "있어서는" | "있는" | "없는"
+            | "쉽게" | "어렵게" | "크게" | "작게" | "높게" | "낮게" | "적게" | "다르게" | "새롭게" | "자유롭게" | "위태롭게"
+    );
+    let passive = ["된", "되는", "될", "되어", "되며", "되면", "되도록", "되게", "되던"].iter().any(|s| w.ends_with(s));
+    let hada = ["하게", "한", "하여", "하면", "하거나", "하고", "하며", "하도록", "할", "하는", "하던"]
+        .iter()
+        .any(|e| w.strip_suffix(e).is_some_and(|s| NO_OBJ_HADA.contains(&s)));
+    if closed || passive || hada || is_rieul_noun(w) { NoObj::Yes } else { NoObj::No }
+}
+
 pub struct Tables {
     pub grammar: Grammar,
     pub sym_id: HashMap<String, usize>,
     pub cost: Vec<i32>,
     pub op: Vec<u8>,
     pub tag: Vec<Option<String>>,
+    pub obj_check: Vec<ObjCheck>,
 }
 
 pub const K: usize = 12;
@@ -766,7 +889,15 @@ fn build() -> Tables {
         op.push(o);
         tag.push(t);
     }
-    Tables { grammar, sym_id, cost, op, tag }
+    let obj_check = g
+        .iter()
+        .map(|r| match r.sem.as_str() {
+            "cons" => ObjCheck::Cons,
+            "relcl" | "adv" | "condv" | "exc" => ObjCheck::Pred,
+            _ => ObjCheck::None,
+        })
+        .collect();
+    Tables { grammar, sym_id, cost, op, tag, obj_check }
 }
 
 #[cfg(test)]
@@ -810,6 +941,13 @@ mod tests {
         r"^(?:끝|지|어긋|만|나타|드러|일어|벗어|태어|늘어|불어|살아|깨어|피어|솟아|생겨|물러|밀려|끌려|쫓겨|빠져|흘러|새어|배어|묻어|튀어|번져|퍼져|거듭|생각|기억|고장|사고|바닥|조각|빛|소리|냄새)(?:나는|나던)$"
     ));
     static TAG_QUOTE_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re("[\"\u{201d}\u{2019}'」』⟩〉》»⟧](?:이라는|라는)$"));
+    static TAG_LINK_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:(?:하|되|두|적|받|이|으)되|면서),?$"));
+    static TAG_LINK_COMMA_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(
+        r"(?:며|(?:하여|되어)|하여서|하고서|도록|[하되]게|함으로써|하지\s*아니하고|(?<=\S)(?<![선증근퇴제철전검논관구탈과동])거나|[가-힣]+으나|(?:아니|가능|불가피|필요|적합|상당|충분|유효|명백|타당|달리|그러|정당|동일|유사|불가능|곤란|미흡)하나|(?:어긋|나타|드러|만|떠|태어|일어|벗어|살아|되살아|생겨|지|끝)나|(?:하|되|있|없)든지|^이든지|[하되두받듣적내니리이우주지찍추치키히긋있없않얻넣놓맺묻]고)$"
+    ));
+    static TAG_NIEUN_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(
+        r"(?:[갖맞낮늦멈감]춘|가진|지닌|[마거끼합해다그]친|[입밝맞]힌|저지른|치른|시킨|일으킨|벗어난|태어난|나타난|[버빌알내늘]린|빌려준|내준|알려준|낸|없앤|세운|바꾼|거둔|[넘맡옮남숨]긴|[높줄붙들]인|가져온|정해진|정하여진|이루어진|주어진|만들어진)$|^(?:뺀|둔|쓴|미친|만든|올린|열린)$"
+    ));
     static TAG_HAN_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
     static TAG_CONV_SHORT_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
 
@@ -864,7 +1002,11 @@ mod tests {
             return vec![("CONDW", stripped)];
         }
         if py::is_match(&TAG_CONDV_RX_REF, w) { return one("CONDV", w); }
-        if py::is_match(&TAG_CONVW_RX_REF, w) { return one("CONVW", w); }
+        if py::is_match(&TAG_CONVW_RX_REF, w) || py::is_match(&TAG_LINK_RX_REF, w) { return one("CONVW", w); }
+        if let Some(b) = w.strip_suffix(',') {
+            if CONVW_REF.contains(&b) || (py::is_match(&TAG_LINK_COMMA_RX_REF, b) && b != "그리고") { return one("CONVW", w); }
+        }
+        if py::is_match(&TAG_NIEUN_RX_REF, w) { return one("ADNW", w); }
         if py::is_match(&TAG_ADNW_RX_REF, w)
             || py::is_match(&TAG_NA_ADNW_RX_REF, w)
             || py::is_match(&TAG_QUOTE_ADNW_RX_REF, w)
@@ -969,7 +1111,8 @@ mod tests {
             "하는", "되는", "있는", "없는", "받는", "않는", "아니하는", "하던", "되던", "된", "될",
             "하였던", "아니한", "않은", "이라는", "라는", "한", "인", "던", "을", "를", "은", "이", "가",
             "과", "와", "도", "만", "로", "의", "으로", "에서", "에서는", "으로부터", "여", "어", "아", "게", "고", "며",
-            "든지", "이든지",
+            "든지", "이든지", "하고,", "하며,", "하여,", "하되", "두되,", "거나,", "으며,", "이고,", "보고,", "신고,", "고,", "따라,",
+            "받고,", "그리고,", "면서", "빌려", "고려", "하려", "갖춘", "가진", "마친", "시킨", "기관", "장관", "해진", "정해진", "올린",
         ];
         for s in stems {
             for t in tails {

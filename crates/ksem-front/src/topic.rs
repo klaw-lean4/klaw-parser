@@ -413,18 +413,49 @@ fn agent_heads(subj: &str) -> Option<Vec<String>> {
     (!heads.is_empty()).then_some(heads)
 }
 
+/// 나열을 어디까지 묶었는지만 다른 주체를 같게 보려고 괄호와 이음말 표기를 지운 글.
+/// `(국가 및 지방자치단체)` 와 `국가와 지방자치단체` 가 같아진다. 견줄 때만 쓰고 결과에는 넣지 않는다.
+fn ungrouped(subj: &str) -> String {
+    let s: String = subj.chars().filter(|c| !matches!(c, '(' | ')' | '[' | ']')).collect();
+    let words: Vec<&str> = split_ws(&s);
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if matches!(*w, "및" | "그리고") {
+            out.push('&');
+        } else if matches!(*w, "또는" | "혹은") {
+            out.push('|');
+        } else if let Some(stem) = w.strip_suffix(['와', '과']).filter(|x| !x.is_empty() && i + 1 < words.len()) {
+            out.push_str(stem);
+            out.push('&');
+        } else if let Some(stem) = w.strip_suffix("이나").or_else(|| w.strip_suffix('나')).filter(|x| !x.is_empty() && i + 1 < words.len()) {
+            out.push_str(stem);
+            out.push('|');
+        } else {
+            out.push_str(w);
+            out.push(' ');
+        }
+    }
+    out.replace(" &", "&").replace(" |", "|")
+}
+
 /// 이 절에서 뒤 절에 넘길 주제. 원문에 `은`·`는`·`누구든지` 로 드러난 행위자일 때만 넘긴다.
 fn topic_of(r: &V) -> Option<Topic> {
     let list = irs(r);
-    let raw_subj = str_of(list.first()?, "subj");
-    if raw_subj.is_empty()
-        || !list
-            .iter()
-            .all(|ir| str_of(ir, "subj") == raw_subj && !has_other_subject(ir))
+    let first_subj = str_of(list.first()?, "subj");
+    let flat = ungrouped(first_subj);
+    if first_subj.is_empty()
+        || !list.iter().all(|ir| {
+            let s = str_of(ir, "subj");
+            (s == first_subj || ungrouped(s) == flat) && !has_other_subject(ir)
+        })
     {
         return None;
     }
-    let heads = agent_heads(raw_subj)?;
+    // 묶음만 다른 동점 읽기 가운데 머리말이 모두 행위자인 첫 읽기를 쓴다.
+    let (raw_subj, heads) = list.iter().find_map(|ir| {
+        let s = str_of(ir, "subj");
+        Some((s, agent_heads(s)?))
+    })?;
     let first = &list[0];
     if str_of(first, "obj").is_empty() && py::is_match(&PATIENT_VERB_RX, str_of(first, "verb")) {
         return None;

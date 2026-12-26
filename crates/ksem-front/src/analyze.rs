@@ -102,6 +102,9 @@ fn str_or_repr(st: &mut Store, v: Vid) -> String {
     sb
 }
 
+/// 최소 비용이 아닌 읽기(`alt`)는 싼 것부터 이만큼만 싣는다. 참고용이라 다 실으면 출력만 두 배로 커진다.
+const ALT_MAX: usize = 4;
+
 struct Ir {
     mode: String,
     subj: Option<String>,
@@ -786,7 +789,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
         return (false, with(&base, vec![("rule", V::s(p.rule)), ("mod", V::s(p.mode)), ("reason", V::s("boundaryMismatch"))]));
     }
     let readings: Vec<V> = top_irs.iter().map(|r| r.to_v()).collect();
-    let alts: Vec<V> = irs.iter().filter(|r| r.cost != best).map(|r| r.to_v()).collect();
+    let alts: Vec<V> = irs.iter().filter(|r| r.cost != best).take(ALT_MAX).map(|r| r.to_v()).collect();
     (true, with(&base, vec![("rule", V::s(p.rule)), ("mod", V::s(p.mode)), ("readings", V::i(readings.len() as i64)),
         ("ir", V::List(readings)), ("alt", V::List(alts)), ("readings_truncated", V::Bool(trunc))]))
 }
