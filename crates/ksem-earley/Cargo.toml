@@ -1,8 +1,19 @@
 [package]
 name = "ksem-earley"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+publish = false
+license.workspace = true
 description = "ksem 문장 문법의 Earley 인식기와 공유 포리스트(_ksem_fast.c 포팅)"
-license = "Apache-2.0"
+autobins = false
+
+[lib]
+name = "ksem_earley"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ksem-earley"
+path = "src/bin/ksem-earley.rs"
 
 [dependencies]

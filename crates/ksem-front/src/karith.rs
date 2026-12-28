@@ -3,7 +3,8 @@ use crate::dict;
 use crate::py::{self, decimal_value, is_space, re, re_full, split_ws, strip, V};
 use fancy_regex::Regex;
 use num_bigint::BigInt;
-use num_rational::BigRational;
+
+type BigRational = num_rational::Ratio<BigInt>;
 use num_traits::{One, ToPrimitive, Zero};
 use std::sync::LazyLock;
 

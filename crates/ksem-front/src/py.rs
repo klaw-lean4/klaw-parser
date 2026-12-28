@@ -182,7 +182,7 @@ pub fn find_at<'t>(rx: &fancy_regex::Regex, s: &'t str, pos: usize) -> Option<fa
 }
 
 /// `rx.search(s)`.
-pub fn search<'t>(rx: &fancy_regex::Regex, s: &'t str) -> Option<fancy_regex::Captures<'t>> {
+pub fn search<'t>(rx: &fancy_regex::Regex, s: &'t str) -> Option<fancy_regex::Captures<'t, str>> {
     rx.captures(s).expect("정규식 실행")
 }
 
@@ -191,7 +191,7 @@ pub fn is_match(rx: &fancy_regex::Regex, s: &str) -> bool {
 }
 
 /// `rx.sub(f, s, count)` (count 0 = 전부). 빈 일치는 이 단계의 정규식에서 나오지 않는다.
-pub fn sub_fn<F: FnMut(&fancy_regex::Captures) -> String>(rx: &fancy_regex::Regex, s: &str, count: usize, mut f: F) -> String {
+pub fn sub_fn<F: FnMut(&fancy_regex::Captures<'_, str>) -> String>(rx: &fancy_regex::Regex, s: &str, count: usize, mut f: F) -> String {
     let mut out = String::new();
     let mut last = 0;
     let mut n = 0;

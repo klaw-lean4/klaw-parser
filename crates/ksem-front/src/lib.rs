@@ -14,9 +14,11 @@ pub mod kterm;
 pub mod lexer;
 #[macro_use]
 pub mod py;
+mod brackets;
 pub mod prov;
 mod pytables;
 pub mod sentence_ir;
+mod topic;
 
 pub use analyze::{
     analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item,

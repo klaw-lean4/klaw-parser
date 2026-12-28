@@ -551,7 +551,8 @@ fn ir_dict_to_clause_reading(
             })
         }
         _ => {
-            let subject = v_str(ir.get("subj"))
+            // 이어받은 주체(#47)는 v1 에 구분할 칸이 없으므로 싣지 않는다. 원문에 있던 주체만 내보낸다.
+            let subject = v_str(ir.get("subj").filter(|_| ir.get(crate::topic::FROM_KEY).is_none()))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
@@ -587,6 +588,10 @@ fn ir_dict_to_clause_reading(
             }
             if let Some(vb) = verb {
                 pieces.push(vb.to_string());
+                if matches!(ir.get("caus"), Some(V::Bool(true))) {
+                    // 시키는 꼴은 스키마에 칸이 없으므로 글에 드러낸다(#49).
+                    pieces.push("(하게 함)".to_string());
+                }
             }
             let consequence = if !pieces.is_empty() {
                 pieces.join(" ")
