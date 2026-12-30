@@ -1279,12 +1279,17 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
         tag_pins = sorted(n for n, s in ws_deps.items() if isinstance(s, dict) and "tag" in s)
         assert len(tag_pins) == 1, f"expected exactly 1 git `tag` pin in root Cargo.toml, got {len(tag_pins)}"
         name = tag_pins[0]
+        esc_name = re.escape(name)
+        key_token = rf'(?:{esc_name}|"{esc_name}"|\'{esc_name}\')'
         tag_token = r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')'
-        inline_re = re.compile(rf'^([ \t]*{re.escape(name)}[ \t]*=[ \t]*\{{[^\n}}]*?){tag_token}', re.MULTILINE)
+        inline_re = re.compile(rf'^([ \t]*{key_token}[ \t]*=[ \t]*\{{[^\n}}]*?){tag_token}', re.MULTILINE)
         updated, n = inline_re.subn(lambda m: m.group(1) + repl, toml_text, count=1)
         if n == 0:
+            dotted_re = re.compile(rf'^([ \t]*{key_token}[ \t]*\.[ \t]*){tag_token}', re.MULTILINE)
+            updated, n = dotted_re.subn(lambda m: m.group(1) + repl, toml_text, count=1)
+        if n == 0:
             table_re = re.compile(
-                rf'(^\[workspace\.dependencies\.{re.escape(name)}\][ \t]*(?:#[^\n]*)?\n(?:[^\[\n][^\n]*\n)*?[ \t]*){tag_token}',
+                rf'(^\[[ \t]*workspace[ \t]*\.[ \t]*dependencies[ \t]*\.[ \t]*{key_token}[ \t]*\][ \t]*(?:#[^\n]*)?\n(?:[^\[\n][^\n]*\n)*?[ \t]*){tag_token}',
                 re.MULTILINE,
             )
             updated, n = table_re.subn(lambda m: m.group(1) + repl, toml_text, count=1)
@@ -1470,6 +1475,96 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
         assert "no-op" in str(exc), f"unexpected no-op failure: {exc}"
     else:
         raise AssertionError("helper must reject an identical (no-op) tag-pin rewrite")
+
+    # POS: quoted/dotted/table-header key spellings of the single git `tag` pin must rewrite
+    # through sub_single_root_tag exactly like the bare inline form (valid TOML spellings).
+    pin_name = next(
+        n
+        for n, s in tomllib.loads(orig_rtoml)["workspace"]["dependencies"].items()
+        if isinstance(s, dict) and "tag" in s
+    )
+    pin_spec = tomllib.loads(orig_rtoml)["workspace"]["dependencies"][pin_name]
+
+    def _toml_scalar(value) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, str):
+            return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        if isinstance(value, list):
+            return "[" + ", ".join(_toml_scalar(v) for v in value) + "]"
+        raise AssertionError(f"unsupported root Cargo.toml dependency value: {type(value).__name__}")
+
+    pin_pairs = [(k, _toml_scalar(v)) for k, v in pin_spec.items()]
+    assert any(k == "tag" for k, _ in pin_pairs)
+    pin_tag_token = re.search(r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')', orig_rtoml).group(0)
+    esc_pin = re.escape(pin_name)
+    pin_key_re = rf'(?:{esc_pin}|"{esc_pin}"|\'{esc_pin}\')'
+    # Strip the live pin definition (bare/quoted inline, dotted, or quoted table) so each
+    # key-spelling fixture below is built from a spelling-independent base manifest.
+    kept_lines = []
+    rtoml_lines = orig_rtoml.splitlines(keepends=True)
+    idx = 0
+    while idx < len(rtoml_lines):
+        line = rtoml_lines[idx]
+        if re.match(rf"^[ \t]*{pin_key_re}[ \t]*=[ \t]*\{{[^\n]*\}}[ \t]*\n?$", line):
+            idx += 1
+            continue
+        if re.match(rf"^[ \t]*{pin_key_re}[ \t]*\.[ \t]*[A-Za-z0-9_'-]+[ \t]*=", line):
+            idx += 1
+            continue
+        if re.match(rf"^\[[ \t]*workspace[ \t]*\.[ \t]*dependencies[ \t]*\.[ \t]*{pin_key_re}[ \t]*\]", line):
+            idx += 1
+            while idx < len(rtoml_lines) and not rtoml_lines[idx].lstrip().startswith("["):
+                idx += 1
+            continue
+        kept_lines.append(line)
+        idx += 1
+    pin_stripped_rtoml = "".join(kept_lines)
+    assert "tag" not in tomllib.loads(pin_stripped_rtoml).get("workspace", {}).get("dependencies", {}).get(pin_name, {})
+    ws_header = re.search(r"(?m)^\[workspace\.dependencies\][ \t]*\n", pin_stripped_rtoml)
+    assert ws_header is not None, "root Cargo.toml must keep a [workspace.dependencies] header"
+    inline_body = ", ".join(f"{k} = {v}" for k, v in pin_pairs)
+    dotted_body = "\n".join(f"{pin_name}.{k} = {v}" for k, v in pin_pairs) + "\n"
+    quoted_dotted_body = "\n".join(f'"{pin_name}".{k} = {v}' for k, v in pin_pairs) + "\n"
+    subtable_body = "\n".join(f"{k} = {v}" for k, v in pin_pairs) + "\n"
+    key_spelling_rtomls = {
+        "quoted inline double": pin_stripped_rtoml[: ws_header.end()]
+        + f'"{pin_name}" = {{ {inline_body} }}\n'
+        + pin_stripped_rtoml[ws_header.end() :],
+        "quoted inline single": pin_stripped_rtoml[: ws_header.end()]
+        + f"'{pin_name}' = {{ {inline_body} }}\n"
+        + pin_stripped_rtoml[ws_header.end() :],
+        "dotted key": pin_stripped_rtoml[: ws_header.end()]
+        + dotted_body
+        + pin_stripped_rtoml[ws_header.end() :],
+        "quoted dotted key": pin_stripped_rtoml[: ws_header.end()]
+        + quoted_dotted_body
+        + pin_stripped_rtoml[ws_header.end() :],
+        "table header bare": pin_stripped_rtoml
+        + f"\n[workspace.dependencies.{pin_name}]\n"
+        + subtable_body,
+        "quoted table header double": pin_stripped_rtoml
+        + f'\n[workspace.dependencies."{pin_name}"]\n'
+        + subtable_body,
+        "quoted table header single": pin_stripped_rtoml
+        + f"\n[workspace.dependencies.'{pin_name}']\n"
+        + subtable_body,
+    }
+    for key_label, key_rtoml in key_spelling_rtomls.items():
+        assert key_rtoml != pin_stripped_rtoml, f"{key_label} fixture must re-insert the git `tag` pin"
+        assert tomllib.loads(key_rtoml)["workspace"]["dependencies"][pin_name].get("tag") == sole_tag_value, (
+            f"{key_label} fixture must keep the git `tag` pin parseable"
+        )
+        rewritten = sub_single_root_tag(key_rtoml, f'rev = "{rev_hex}"')
+        assert rewritten == key_rtoml.replace(pin_tag_token, f'rev = "{rev_hex}"', 1), (
+            f"{key_label} spelling must rewrite the `tag` pin to the requested replacement"
+        )
+        assert "tag" not in tomllib.loads(rewritten)["workspace"]["dependencies"][pin_name], (
+            f"{key_label} rewrite must remove the `tag` pin"
+        )
+        rtoml.write_text(rewritten, encoding="utf-8")
+        assert check_repo(base) == [], f"{key_label} rewritten rev pin must pass check_repo: {check_repo(base)}"
+    rtoml.write_text(orig_rtoml, encoding="utf-8")
 
     cargo_cfg = base / ".cargo" / "config.toml"
     cargo_cfg.parent.mkdir(parents=True, exist_ok=True)
