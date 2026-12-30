@@ -234,7 +234,22 @@ ALLOWED_DEP_ENTRY_KEYS = {
     "open-pull-requests-limit",
     "commit-message",
     "groups",
+    "ignore",
 }
+# klaw-spec#45 allowlist extension (parity with klaw-gov supply-chain-check).
+DEPENDABOT_ALLOWED_DAYS = {
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+}
+DEPENDABOT_ALLOWED_UPDATE_TYPES = {"minor", "patch"}
+DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES = {"klaw-*", "ksem-*"}
+DEPENDABOT_ALLOWED_TIMEZONES = {"Asia/Seoul"}
+SCHEDULE_TIME_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 ALLOWED_WS_ROOT_DEP_KEYS = {
     "version",
     "features",
@@ -804,6 +819,8 @@ def check_dependabot_text(dtxt: str) -> list[str]:
     in_groups = None
     cur_group = None
     in_patterns = None
+    in_update_types = None
+    in_ignore = None
     for lineno, raw in enumerate(dtxt.splitlines(), 1):
         leading = len(raw) - len(raw.lstrip(" \t"))
         if "\t" in raw[:leading]:
@@ -821,6 +838,7 @@ def check_dependabot_text(dtxt: str) -> list[str]:
         if leading == 0:
             in_updates = False
             in_sched = in_commit_msg = in_groups = cur_group = in_patterns = None
+            in_update_types = in_ignore = None
             kv = split_yaml_kv(trimmed)
             if kv is None:
                 errs.append(f"dependabot.yml:{lineno}: malformed top-level line")
@@ -839,6 +857,10 @@ def check_dependabot_text(dtxt: str) -> list[str]:
             continue
         if in_patterns is not None and leading <= in_patterns:
             in_patterns = None
+        if in_update_types is not None and leading <= in_update_types:
+            in_update_types = None
+        if in_ignore is not None and leading <= in_ignore:
+            in_ignore = None
         if cur_group is not None and leading <= cur_group[1]:
             cur_group = None
         if in_groups is not None and leading <= in_groups:
@@ -856,6 +878,36 @@ def check_dependabot_text(dtxt: str) -> list[str]:
                     continue
                 entries[-1]["groups"].setdefault(cur_group[0], set()).add(unquote_scalar(item))
                 continue
+            if in_update_types is not None and leading > in_update_types and cur_group is not None and entries:
+                if split_yaml_kv(item) is not None:
+                    errs.append(f"dependabot.yml:{lineno}: update-types item must be scalar `{trimmed}`")
+                    continue
+                ut = unquote_scalar(item)
+                if ut not in DEPENDABOT_ALLOWED_UPDATE_TYPES:
+                    errs.append(
+                        f"dependabot.yml:{lineno}: `groups.<name>.update-types` value `{ut}` "
+                        "is not allowed (allowlist: minor, patch; major forbidden)"
+                    )
+                else:
+                    entries[-1]["update_types"].setdefault(cur_group[0], set()).add(ut)
+                continue
+            if in_ignore is not None and leading > in_ignore and entries:
+                ikv = split_yaml_kv(item)
+                if ikv is None or ikv[0] != "dependency-name":
+                    errs.append(
+                        f"dependabot.yml:{lineno}: `ignore` item must be `- dependency-name: ...` "
+                        f"(allowlist: dependency-name): `{trimmed}`"
+                    )
+                    continue
+                dep_name = unquote_scalar(ikv[1])
+                if dep_name not in DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES:
+                    errs.append(
+                        f"dependabot.yml:{lineno}: `ignore.dependency-name` value `{dep_name}` "
+                        "is not allowed (allowlist: klaw-*, ksem-*)"
+                    )
+                else:
+                    entries[-1]["ignore"].add(dep_name)
+                continue
             kv = split_yaml_kv(item)
             if kv is not None and kv[0] == "package-ecosystem":
                 if update_dash_indent is None:
@@ -872,11 +924,17 @@ def check_dependabot_text(dtxt: str) -> list[str]:
                         "interval": "",
                         "limit": None,
                         "prefix": "",
+                        "day": "",
+                        "time": "",
+                        "timezone": "",
                         "groups": {},
+                        "update_types": {},
+                        "ignore": set(),
                         "seen_keys": {"package-ecosystem"},
                     }
                 )
                 in_sched = in_commit_msg = in_groups = cur_group = in_patterns = None
+                in_update_types = in_ignore = None
                 continue
             errs.append(f"dependabot.yml:{lineno}: invalid list item `{trimmed}`")
             continue
@@ -890,6 +948,27 @@ def check_dependabot_text(dtxt: str) -> list[str]:
         if in_sched is not None and leading > in_sched:
             if k == "interval" and not cur["interval"]:
                 cur["interval"] = v
+            elif k == "day" and not cur["day"]:
+                cur["day"] = v
+                if v not in DEPENDABOT_ALLOWED_DAYS:
+                    errs.append(
+                        f"dependabot.yml:{lineno}: `schedule.day` value `{v}` is not allowed "
+                        "(allowlist: monday..sunday lowercase)"
+                    )
+            elif k == "time" and not cur["time"]:
+                cur["time"] = v
+                if not SCHEDULE_TIME_RE.fullmatch(v):
+                    errs.append(
+                        f"dependabot.yml:{lineno}: `schedule.time` value `{v}` must be 24h "
+                        "`HH:MM` in 00:00..23:59"
+                    )
+            elif k == "timezone" and not cur["timezone"]:
+                cur["timezone"] = v
+                if v not in DEPENDABOT_ALLOWED_TIMEZONES:
+                    errs.append(
+                        f"dependabot.yml:{lineno}: `schedule.timezone` value `{v}` is not allowed "
+                        "(allowlist: Asia/Seoul)"
+                    )
             else:
                 errs.append(f"dependabot.yml:{lineno}: unsupported or duplicate schedule key `{k}`")
             continue
@@ -902,11 +981,22 @@ def check_dependabot_text(dtxt: str) -> list[str]:
         if in_groups is not None and leading > in_groups:
             if cur_group is None and v == "":
                 cur_group = (k, leading)
+                if k in cur["groups"]:
+                    errs.append(f"dependabot.yml:{lineno}: duplicate group `{k}`")
                 cur["groups"].setdefault(k, set())
+                cur["update_types"].setdefault(k, set())
             elif cur_group is not None and leading > cur_group[1] and k == "patterns" and v == "":
                 in_patterns = leading
+            elif cur_group is not None and leading > cur_group[1] and k == "update-types" and v == "":
+                in_update_types = leading
             else:
                 errs.append(f"dependabot.yml:{lineno}: unsupported groups entry `{trimmed}`")
+            continue
+        if in_ignore is not None and leading > in_ignore:
+            errs.append(
+                f"dependabot.yml:{lineno}: `ignore` item only allows `- dependency-name: ...` "
+                f"(additional keys forbidden): `{trimmed}`"
+            )
             continue
 
         if leading != entry_indent:
@@ -929,8 +1019,10 @@ def check_dependabot_text(dtxt: str) -> list[str]:
             in_sched = leading
         elif k == "commit-message" and v == "":
             in_commit_msg = leading
-        elif k == "groups" and v == "" and cur["eco"] == "cargo":
+        elif k == "groups" and v == "":
             in_groups = leading
+        elif k == "ignore" and v == "":
+            in_ignore = leading
         else:
             errs.append(f"dependabot.yml:{lineno}: invalid value for `{k}`: `{v}`")
 
@@ -955,8 +1047,17 @@ def check_dependabot_text(dtxt: str) -> list[str]:
             errs.append(f"dependabot.yml: `{req_eco}` must set commit-message.prefix={req_prefix}")
         if req_eco == "cargo":
             pats = ent["groups"].get("rustcrypto-digest", set())
-            if set(ent["groups"].keys()) != {"rustcrypto-digest"} or not ({"sha2", "md-5"} <= pats):
+            if "rustcrypto-digest" not in ent["groups"] or not ({"sha2", "md-5"} <= pats):
                 errs.append("dependabot.yml: cargo missing rustcrypto-digest group (sha2, md-5)")
+        for gname, gpats in ent["groups"].items():
+            if not gpats:
+                errs.append(f"dependabot.yml: group `{gname}` has no patterns")
+            for ut in ent["update_types"].get(gname, set()):
+                if ut not in DEPENDABOT_ALLOWED_UPDATE_TYPES:
+                    errs.append(
+                        f"dependabot.yml: group `{gname}` update-types `{ut}` not allowed "
+                        "(allowlist: minor, patch)"
+                    )
     return errs
 
 def check_repo(base: pathlib.Path) -> list[str]:
@@ -1547,6 +1648,147 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     )
     ci.write_text(orig_ci, encoding="utf-8")
 
+    # Positive control 5: klaw-spec#45 extended allowlist (schedule day/time/timezone,
+    # groups update-types minor/patch, ignore dependency-name klaw-*/ksem-*) must pass
+    extended_dep = (
+        "version: 2\n"
+        "updates:\n"
+        '  - package-ecosystem: "cargo"\n'
+        '    directory: "/"\n'
+        '    target-branch: "develop"\n'
+        "    schedule:\n"
+        '      interval: "weekly"\n'
+        '      day: "monday"\n'
+        '      time: "09:00"\n'
+        '      timezone: "Asia/Seoul"\n'
+        "    open-pull-requests-limit: 3\n"
+        "    commit-message:\n"
+        '      prefix: "chore(deps)"\n'
+        "    groups:\n"
+        "      rustcrypto-digest:\n"
+        "        patterns:\n"
+        '          - "sha2"\n'
+        '          - "md-5"\n'
+        "      minor-and-patch:\n"
+        "        patterns:\n"
+        '          - "*"\n'
+        "        update-types:\n"
+        '          - "minor"\n'
+        '          - "patch"\n'
+        "    ignore:\n"
+        '      - dependency-name: "klaw-*"\n'
+        '  - package-ecosystem: "github-actions"\n'
+        '    directory: "/"\n'
+        '    target-branch: "develop"\n'
+        "    schedule:\n"
+        '      interval: "weekly"\n'
+        '      day: "monday"\n'
+        '      time: "09:00"\n'
+        '      timezone: "Asia/Seoul"\n'
+        "    open-pull-requests-limit: 3\n"
+        "    commit-message:\n"
+        '      prefix: "ci(deps)"\n'
+        "    groups:\n"
+        "      minor-and-patch:\n"
+        "        patterns:\n"
+        '          - "*"\n'
+        "        update-types:\n"
+        '          - "minor"\n'
+        '          - "patch"\n'
+    )
+    dep.write_text(extended_dep, encoding="utf-8")
+    assert check_repo(base) == [], f"extended allowlist dependabot must pass: {check_repo(base)}"
+    dep.write_text(orig_dep, encoding="utf-8")
+
+    # Neg 10: klaw-spec#45 allowlist violations must fail closed
+    allowlist_neg = [
+        (
+            "update-types major",
+            extended_dep.replace('- "minor"', '- "major"', 1),
+            "update-types",
+        ),
+        (
+            "timezone UTC",
+            extended_dep.replace('timezone: "Asia/Seoul"', 'timezone: "UTC"', 1),
+            "schedule.timezone",
+        ),
+        (
+            "time not two-digit",
+            extended_dep.replace('time: "09:00"', 'time: "9:00"', 1),
+            "schedule.time",
+        ),
+        (
+            "day uppercase",
+            extended_dep.replace('day: "monday"', 'day: "Monday"', 1),
+            "schedule.day",
+        ),
+        (
+            "ignore bad dependency",
+            extended_dep.replace('dependency-name: "klaw-*"', 'dependency-name: "other-*"', 1),
+            "ignore.dependency-name",
+        ),
+        (
+            "ignore extra key",
+            extended_dep.replace(
+                '      - dependency-name: "klaw-*"\n',
+                '      - dependency-name: "klaw-*"\n        versions: ">=1"\n',
+                1,
+            ),
+            "additional keys forbidden",
+        ),
+        (
+            "ignore scalar",
+            extended_dep.replace(
+                '    ignore:\n      - dependency-name: "klaw-*"\n',
+                '    ignore: "klaw-*"\n',
+                1,
+            ),
+            "invalid value for `ignore`",
+        ),
+        (
+            "unknown schedule key",
+            extended_dep.replace(
+                '      timezone: "Asia/Seoul"\n',
+                '      timezone: "Asia/Seoul"\n      cron: "* * * * *"\n',
+                1,
+            ),
+            "unsupported or duplicate schedule key `cron`",
+        ),
+        (
+            "unknown group key",
+            extended_dep.replace(
+                "      minor-and-patch:\n",
+                "      minor-and-patch:\n        exclude-patterns:\n          - \"foo\"\n",
+                1,
+            ),
+            "unsupported groups entry",
+        ),
+        (
+            "flow update-types",
+            extended_dep.replace(
+                "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "        update-types: [\"minor\", \"patch\"]\n",
+                1,
+            ),
+            "flow collection forbidden",
+        ),
+        (
+            "duplicate group",
+            extended_dep.replace(
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n      minor-and-patch:\n        patterns:\n          - \"sha2\"\n",
+                1,
+            ),
+            "duplicate group",
+        ),
+    ]
+    for label, bad_dep, needle in allowlist_neg:
+        assert bad_dep != extended_dep, f"allowlist NEG `{label}` mutation must not be a no-op"
+        dep.write_text(bad_dep, encoding="utf-8")
+        errs = check_repo(base)
+        assert any(needle in e for e in errs), f"allowlist NEG `{label}` expected `{needle}`, got {errs}"
+    dep.write_text(orig_dep, encoding="utf-8")
+
     # Guard: production root Cargo.toml tag-pin rewrites must stay wired through sub_single_root_tag
     check_sh_src = (root / "scripts" / "check.sh").read_text(encoding="utf-8")
     for wiring in (
@@ -1560,7 +1802,7 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
         "raw re.subn(count=1) tag-pin rewrite must not return to production check.sh"
     )
 
-print("supply-chain & manifest pin check: OK (4 POS + 24 NEG controls + tag-pin helper guards verified)")
+print("supply-chain & manifest pin check: OK (5 POS + 35 NEG controls + tag-pin helper guards verified)")
 PY
 
 echo "CHECK OK"
