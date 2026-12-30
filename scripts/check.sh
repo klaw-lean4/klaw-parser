@@ -1274,9 +1274,13 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     assert check_repo(base) == [], f"digest-pinned container/services must pass: {check_repo(base)}"
     ci.write_text(orig_ci, encoding="utf-8")
 
+    def sub_single_root_tag(toml_text: str, repl: str) -> str:
+        updated, n = re.subn(r'tag = "[^"]+"', repl, toml_text)
+        assert n == 1 and updated != toml_text, f"expected exactly 1 git `tag` pin in root Cargo.toml, got {n}"
+        return updated
+
     # Positive control 4: 40-char git rev pin in root Cargo.toml and bounded Dependabot limit 3 must pass
-    rev_rtoml, nrev = re.subn(r'tag = "[^"]+"', f'rev = "{"a1b2c3d4" * 5}"', orig_rtoml, count=1)
-    assert nrev == 1 and rev_rtoml != orig_rtoml
+    rev_rtoml = sub_single_root_tag(orig_rtoml, f'rev = "{"a1b2c3d4" * 5}"')
     rtoml.write_text(rev_rtoml, encoding="utf-8")
     dep.write_text(orig_dep.replace("open-pull-requests-limit: 5", "open-pull-requests-limit: 3"), encoding="utf-8")
     assert check_repo(base) == [], f"40-char git rev and limit 3 must pass: {check_repo(base)}"
@@ -1394,11 +1398,16 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
         encoding="utf-8",
     )
     assert any("[patch] source override is forbidden" in e for e in check_repo(base)), "[patch.crates-io] must fail"
-    branch_rtoml, nbr = re.subn(r'tag = "[^"]+"', 'branch = "main"', orig_rtoml, count=1)
-    assert nbr == 1 and branch_rtoml != orig_rtoml
+    branch_rtoml = sub_single_root_tag(orig_rtoml, 'branch = "main"')
     rtoml.write_text(branch_rtoml, encoding="utf-8")
     assert any("mutable git `branch` is forbidden" in e for e in check_repo(base)), "mutable git branch must fail"
     rtoml.write_text(orig_rtoml, encoding="utf-8")
+    dup_tag_rtoml = orig_rtoml + 'klaw-dup = { git = "https://github.com/klaw-lean4/klaw-ingest.git", tag = "v0.1.2" }\n'
+    try:
+        sub_single_root_tag(dup_tag_rtoml, 'branch = "main"')
+        raise AssertionError("duplicate git `tag` pins in root Cargo.toml must fail single-tag assert")
+    except AssertionError as exc:
+        assert "got 2" in str(exc), f"unexpected duplicate-tag failure: {exc}"
 
     cargo_cfg = base / ".cargo" / "config.toml"
     cargo_cfg.parent.mkdir(parents=True, exist_ok=True)
