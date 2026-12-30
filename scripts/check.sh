@@ -1275,8 +1275,21 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     ci.write_text(orig_ci, encoding="utf-8")
 
     def sub_single_root_tag(toml_text: str, repl: str) -> str:
-        updated, n = re.subn(r'tag = "[^"]+"', repl, toml_text)
-        assert n == 1 and updated != toml_text, f"expected exactly 1 git `tag` pin in root Cargo.toml, got {n}"
+        ws_deps = tomllib.loads(toml_text).get("workspace", {}).get("dependencies", {})
+        tag_pins = sorted(n for n, s in ws_deps.items() if isinstance(s, dict) and "tag" in s)
+        assert len(tag_pins) == 1, f"expected exactly 1 git `tag` pin in root Cargo.toml, got {len(tag_pins)}"
+        name = tag_pins[0]
+        tag_token = r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')'
+        inline_re = re.compile(rf'^([ \t]*{re.escape(name)}[ \t]*=[ \t]*\{{[^\n}}]*?){tag_token}', re.MULTILINE)
+        updated, n = inline_re.subn(lambda m: m.group(1) + repl, toml_text, count=1)
+        if n == 0:
+            table_re = re.compile(
+                rf'(^\[workspace\.dependencies\.{re.escape(name)}\][ \t]*(?:#[^\n]*)?\n(?:[^\[\n][^\n]*\n)*?[ \t]*){tag_token}',
+                re.MULTILINE,
+            )
+            updated, n = table_re.subn(lambda m: m.group(1) + repl, toml_text, count=1)
+        assert n == 1, f"could not rewrite the `tag` pin of `{name}` in root Cargo.toml (matched {n})"
+        assert updated != toml_text, "tag pin rewrite was a no-op: replacement equals the matched `tag = ...` token"
         return updated
 
     # Positive control 4: 40-char git rev pin in root Cargo.toml and bounded Dependabot limit 3 must pass
@@ -1402,12 +1415,61 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     rtoml.write_text(branch_rtoml, encoding="utf-8")
     assert any("mutable git `branch` is forbidden" in e for e in check_repo(base)), "mutable git branch must fail"
     rtoml.write_text(orig_rtoml, encoding="utf-8")
-    dup_tag_rtoml = orig_rtoml + 'klaw-dup = { git = "https://github.com/klaw-lean4/klaw-ingest.git", tag = "v0.1.2" }\n'
+    dup_tag_rtoml = orig_rtoml.replace(
+        "[workspace.dependencies]\n",
+        "[workspace.dependencies]\n"
+        'klaw-dup = { git = "https://github.com/klaw-lean4/klaw-ingest.git", tag = "v0.1.2" }\n',
+        1,
+    )
+    assert dup_tag_rtoml != orig_rtoml
     try:
         sub_single_root_tag(dup_tag_rtoml, 'branch = "main"')
-        raise AssertionError("duplicate git `tag` pins in root Cargo.toml must fail single-tag assert")
     except AssertionError as exc:
         assert "got 2" in str(exc), f"unexpected duplicate-tag failure: {exc}"
+    else:
+        raise AssertionError("duplicate git `tag` pins in root Cargo.toml must fail single-tag assert")
+    dup_table_rtoml = (
+        orig_rtoml
+        + '\n[workspace.dependencies.klaw-dup]\ngit = "https://github.com/klaw-lean4/klaw-ingest.git"\ntag = "v0.1.2"\n'
+    )
+    try:
+        sub_single_root_tag(dup_table_rtoml, 'branch = "main"')
+    except AssertionError as exc:
+        assert "got 2" in str(exc), f"unexpected duplicate-table failure: {exc}"
+    else:
+        raise AssertionError("duplicate git `tag` pins in a dependency sub-table must fail single-tag assert")
+    sole_tag_value = next(
+        s["tag"]
+        for s in tomllib.loads(orig_rtoml)["workspace"]["dependencies"].values()
+        if isinstance(s, dict) and "tag" in s
+    )
+    tight_tag = f'tag="{sole_tag_value}"'
+    sq_tag = f"tag = '{sole_tag_value}'"
+    tight_rtoml, ntight = re.subn(r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')', tight_tag, orig_rtoml, count=1)
+    sq_rtoml, nsq = re.subn(r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')', sq_tag, orig_rtoml, count=1)
+    assert ntight == 1 and nsq == 1 and tight_rtoml != sq_rtoml
+    rev_hex = "a1b2c3d4" * 5
+    assert sub_single_root_tag(tight_rtoml, f'rev = "{rev_hex}"') == tight_rtoml.replace(tight_tag, f'rev = "{rev_hex}"')
+    assert sub_single_root_tag(sq_rtoml, f'rev = "{rev_hex}"') == sq_rtoml.replace(sq_tag, f'rev = "{rev_hex}"')
+    rtoml.write_text(sq_rtoml, encoding="utf-8")
+    assert check_repo(base) == [], f"single-quoted git tag pin must pass check_repo: {check_repo(base)}"
+    rtoml.write_text(orig_rtoml, encoding="utf-8")
+    no_tag_rtoml, n0 = re.subn(
+        r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')', f'rev = "{rev_hex}"', orig_rtoml, count=1
+    )
+    assert n0 == 1 and no_tag_rtoml != orig_rtoml
+    try:
+        sub_single_root_tag(no_tag_rtoml, 'branch = "main"')
+    except AssertionError as exc:
+        assert "got 0" in str(exc), f"unexpected zero-tag failure: {exc}"
+    else:
+        raise AssertionError("zero git `tag` pins in root Cargo.toml must fail single-tag assert")
+    try:
+        sub_single_root_tag(orig_rtoml, re.search(r'\btag[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')', orig_rtoml).group(0))
+    except AssertionError as exc:
+        assert "no-op" in str(exc), f"unexpected no-op failure: {exc}"
+    else:
+        raise AssertionError("helper must reject an identical (no-op) tag-pin rewrite")
 
     cargo_cfg = base / ".cargo" / "config.toml"
     cargo_cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -1485,7 +1547,20 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
     )
     ci.write_text(orig_ci, encoding="utf-8")
 
-print("supply-chain & manifest pin check: OK (4 POS + 24 NEG controls verified)")
+    # Guard: production root Cargo.toml tag-pin rewrites must stay wired through sub_single_root_tag
+    check_sh_src = (root / "scripts" / "check.sh").read_text(encoding="utf-8")
+    for wiring in (
+        r"rev_rtoml = sub_single_root_tag\(orig_rtoml,",
+        r"branch_rtoml = sub_single_root_tag\(orig_rtoml,",
+    ):
+        assert re.search(rf"(?m)^[ \t]+{wiring}", check_sh_src), (
+            f"production tag-pin rewrite must call sub_single_root_tag on a code line: missing `{wiring}`"
+        )
+    assert "re.subn(r'tag = \"" not in check_sh_src, (
+        "raw re.subn(count=1) tag-pin rewrite must not return to production check.sh"
+    )
+
+print("supply-chain & manifest pin check: OK (4 POS + 24 NEG controls + tag-pin helper guards verified)")
 PY
 
 echo "CHECK OK"
