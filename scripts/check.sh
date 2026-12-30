@@ -981,6 +981,8 @@ def check_dependabot_text(dtxt: str) -> list[str]:
         if in_groups is not None and leading > in_groups:
             if cur_group is None and v == "":
                 cur_group = (k, leading)
+                if k in cur["groups"]:
+                    errs.append(f"dependabot.yml:{lineno}: duplicate group `{k}`")
                 cur["groups"].setdefault(k, set())
                 cur["update_types"].setdefault(k, set())
             elif cur_group is not None and leading > cur_group[1] and k == "patterns" and v == "":
@@ -1770,6 +1772,15 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
             ),
             "flow collection forbidden",
         ),
+        (
+            "duplicate group",
+            extended_dep.replace(
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n      minor-and-patch:\n        patterns:\n          - \"sha2\"\n",
+                1,
+            ),
+            "duplicate group",
+        ),
     ]
     for label, bad_dep, needle in allowlist_neg:
         assert bad_dep != extended_dep, f"allowlist NEG `{label}` mutation must not be a no-op"
@@ -1791,7 +1802,7 @@ with tempfile.TemporaryDirectory(prefix="klaw-parser-sc-") as td:
         "raw re.subn(count=1) tag-pin rewrite must not return to production check.sh"
     )
 
-print("supply-chain & manifest pin check: OK (5 POS + 34 NEG controls + tag-pin helper guards verified)")
+print("supply-chain & manifest pin check: OK (5 POS + 35 NEG controls + tag-pin helper guards verified)")
 PY
 
 echo "CHECK OK"
